@@ -22,7 +22,7 @@ Issues = "https://github.com/dcajacob/ssync/issues"
 [project.optional-dependencies]
 space = []
 ground = [
-    "rich>=14.3.3",
+    "textual>=8.2.8",
 ]
 
 [project.scripts]
@@ -33,7 +33,7 @@ ssyncd = "ssync.space_sync.cli:ssyncd_main"
 dev = [
     "mypy>=1.18.2",
     "pytest>=8.0.0",
-    "rich>=14.3.3",
+    "textual>=8.2.8",
     "ruff>=0.13.0",
     "tqdm>=4.67.3",
 ]

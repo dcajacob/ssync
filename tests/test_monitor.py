@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import socket
+import time
+from collections import deque
 from pathlib import Path
 
-from rich.console import Console
+import pytest
+from textual.widgets import DataTable, Static
 
 from ssync.space_sync.monitor import (
-    _CLEAR_CONFIRM_KEY,
     _FILE_COLUMN_WIDTH,
+    MonitorApp,
     TransferSnapshot,
     _autoselect_active_transfer_index,
     _autoselect_new_transfer_index,
@@ -18,9 +23,7 @@ from ssync.space_sync.monitor import (
     _format_transfer_file_name,
     _merge_monitor_ipc_events,
     _read_transfer_snapshots,
-    _render_monitor,
     _stabilize_overall_mode,
-    _visible_transfer_window,
 )
 
 
@@ -411,9 +414,7 @@ def test_reset_baseline_prevents_pre_reset_repairs_from_resurrecting() -> None:
     }
     cumulative_repairs = 0
 
-    backfill_baseline_by_id = {
-        s.transfer_id_hex: s.backfill_chunks for s in snapshots
-    }
+    backfill_baseline_by_id = {s.transfer_id_hex: s.backfill_chunks for s in snapshots}
     last_backfill_by_id = dict(backfill_baseline_by_id)
 
     assert last_backfill_by_id == {"aaa": 5, "bbb": 3}
@@ -452,53 +453,6 @@ def test_reset_preserves_last_backfill_for_immediate_retirement() -> None:
     assert cumulative_repairs == 0
 
 
-def test_visible_transfer_window_follows_selection() -> None:
-    assert _visible_transfer_window(0, selected_index=0) == (0, 0)
-    assert _visible_transfer_window(3, selected_index=1) == (0, 3)
-    assert _visible_transfer_window(8, selected_index=0) == (0, 5)
-    assert _visible_transfer_window(8, selected_index=4) == (0, 5)
-    assert _visible_transfer_window(8, selected_index=5) == (1, 6)
-    assert _visible_transfer_window(8, selected_index=7) == (3, 8)
-
-
-def test_render_monitor_limits_active_transfer_rows_to_five() -> None:
-    snapshots = [
-        TransferSnapshot(
-            transfer_id_hex=f"id{i:02d}",
-            file_name=f"file-{i}.bin",
-            file_size=1024,
-            total_chunks=16,
-            chunk_size=64,
-            received_chunks=min(i + 1, 16),
-            range_count=1,
-            received_ranges=[(0, min(i + 1, 16))],
-            stream_cursor_chunk=min(i, 15),
-        )
-        for i in range(7)
-    ]
-    console = Console(record=True, width=140)
-    console.print(
-        _render_monitor(
-            output_dir=Path("/tmp/rx"),
-            snapshots=snapshots,
-            throughput_bps={},
-            selected_index=6,
-            completed_count=0,
-            completed_size=0,
-        )
-    )
-    rendered = console.export_text()
-
-    assert "file-0.bin" not in rendered
-    assert "file-1.bin" not in rendered
-    assert "file-2.bin" in rendered
-    assert "file-3.bin" in rendered
-    assert "file-4.bin" in rendered
-    assert "file-5.bin" in rendered
-    assert "file-6.bin" in rendered
-    assert "(3-7/7)" in rendered
-
-
 def test_format_transfer_file_name_scrolls_only_when_highlighted() -> None:
     long_name = "abcdefghijklmnopqrstuvwxyz0123456789-extra-long.bin"
 
@@ -527,25 +481,6 @@ def test_format_transfer_file_name_scrolls_only_when_highlighted() -> None:
     assert "\n" not in scrolled_b.plain
 
 
-def test_render_monitor_shows_clear_help_and_status_message() -> None:
-    console = Console(record=True, width=140)
-    console.print(
-        _render_monitor(
-            output_dir=Path("/tmp/rx"),
-            snapshots=[],
-            throughput_bps={},
-            selected_index=0,
-            completed_count=0,
-            completed_size=0,
-            status_message=("Press x again to clear", "yellow"),
-        )
-    )
-    rendered = console.export_text()
-    assert f"{_CLEAR_CONFIRM_KEY}=clear received dir" in rendered
-    assert "Press x again to clear" in rendered
-
-
-
 def test_merge_monitor_ipc_terminal_event_removes_snapshot() -> None:
     snapshot = TransferSnapshot(
         transfer_id_hex="abc123",
@@ -563,3 +498,175 @@ def test_merge_monitor_ipc_terminal_event_removes_snapshot() -> None:
         [{"type": "transfer_terminal", "transfer_id_hex": "abc123"}],
     )
     assert merged == []
+
+
+def _write_monitor_journal(output_dir: Path, counts: list[int]) -> None:
+    output_dir.mkdir(exist_ok=True)
+    (output_dir / ".ssync-journal.json").write_text(
+        json.dumps(
+            {
+                "transfers": [
+                    {
+                        "transfer_id_hex": f"id{i}",
+                        "manifest": {
+                            "file_name": f"file-{i}.bin",
+                            "file_size": 1024,
+                            "chunk_size": 64,
+                            "total_chunks": 16,
+                        },
+                        "received_ranges": [[0, count]],
+                        "last_chunk_seen": count - 1,
+                        "backfill_chunks": count,
+                    }
+                    for i, count in enumerate(counts)
+                ]
+            }
+        )
+    )
+
+
+def test_textual_monitor_refresh_navigation_and_resize(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [1] * 7)
+        app = MonitorApp(tmp_path, refresh_interval_s=0.1)
+        async with app.run_test(size=(140, 45)) as pilot:
+            table = app.query_one(DataTable)
+            assert table.row_count == 7
+            assert app.selected_index == 6  # New transfers select the latest candidate.
+            await pilot.press(*(["k"] * 6))
+            assert app.selected_index == 0
+            await pilot.press(*(["j"] * 6))
+            assert app.selected_index == 6
+            assert table.cursor_row == 6
+            assert table.scroll_y > 0
+            assert "file-6.bin" in str(app.query_one("#detail", Static).render())
+            await pilot.press("up", "k")
+            assert app.selected_index == 4
+            _write_monitor_journal(tmp_path, [2] * 7)
+            await pilot.pause(0.2)
+            assert app.selected_index == 4
+            assert "2/16" in str(table.get_cell("id4", "Chunks"))
+            assert app.throughput_bps["id4"] > 0
+            app.transfer_history["id4"] = deque([(time.monotonic() - 5, 128)])
+            app.refresh_transfers()
+            assert app.throughput_bps["id4"] == 0
+            _write_monitor_journal(tmp_path, [2] * 8)
+            app.refresh_transfers()
+            assert app.selected_index == 7
+            await pilot.press("k")
+            journal = tmp_path / ".ssync-journal.json"
+            raw = json.loads(journal.read_text())
+            raw["transfers"].pop(0)
+            journal.write_text(json.dumps(raw))
+            app.refresh_transfers()
+            assert app.snapshots[app.selected_index].transfer_id_hex == "id6"
+            await pilot.resize_terminal(60, 24)
+            await pilot.pause()
+            assert app.query_one("#detail", Static).size.width <= 60
+            # Mouse/native table selection updates the selected detail too.
+            table.move_cursor(row=1)
+            await pilot.pause()
+            assert app.selected_index == 1
+            await pilot.press("q")
+        assert not app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_textual_monitor_reset_and_retirement(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [5, 3])
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test() as pilot:
+            await pilot.press("r")
+            assert app.backfill_baseline_by_id == {"id0": 5, "id1": 3}
+            assert "Counters reset" in str(app.query_one("#status", Static).render())
+            _write_monitor_journal(tmp_path, [7, 3])
+            app.refresh_transfers()
+            _write_monitor_journal(tmp_path, [])
+            app.refresh_transfers()
+            assert app.cumulative_repairs == 2
+            assert app.query_one(DataTable).row_count == 0
+            assert "No active transfer" in str(app.query_one("#detail", Static).render())
+            await pilot.press("r")
+            assert app.cumulative_repairs == 0
+
+    asyncio.run(scenario())
+
+
+def test_textual_monitor_clear_requires_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[Path] = []
+    monkeypatch.setattr("ssync.space_sync.monitor.write_clear_request", requests.append)
+
+    async def scenario() -> None:
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test() as pilot:
+            await pilot.press("x")
+            assert requests == []
+            assert "Press x again" in str(app.query_one("#status", Static).render())
+            app.clear_armed_until_s = 0  # Expired confirmation must re-arm.
+            await pilot.press("x")
+            assert requests == []
+            await pilot.press("r", "x")  # Reset disarms pending confirmation.
+            assert requests == []
+            await pilot.press("x")
+            assert requests == [tmp_path]
+            assert "Clear requested" in str(app.query_one("#status", Static).render())
+            app.status_message_until_s = 0
+            app.refresh_transfers()
+            assert app.status_message is None
+
+    asyncio.run(scenario())
+
+
+def test_textual_monitor_clear_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_clear(_path: Path) -> None:
+        raise OSError("read-only output")
+
+    monkeypatch.setattr("ssync.space_sync.monitor.write_clear_request", fail_clear)
+
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [3])
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test() as pilot:
+            await pilot.press("x", "x")
+            assert app.query_one(DataTable).row_count == 1
+            assert "Clear failed" in str(app.query_one("#status", Static).render())
+            assert app.clear_armed_until_s == 0
+
+    asyncio.run(scenario())
+
+
+def test_textual_monitor_ipc_lifecycle(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [1])
+        path = tmp_path / "monitor.sock"
+        app = MonitorApp(tmp_path, refresh_interval_s=0.1, monitor_ipc_socket=path)
+        async with app.run_test() as pilot:
+            assert path.exists()
+            assert app.ipc_sock is not None
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                sender.sendto(
+                    json.dumps(
+                        {"type": "beacon_rx", "transfer_id_hex": "id0", "ts_s": 42.0}
+                    ).encode(),
+                    str(path),
+                )
+            # Read the event synchronously so a subsequent journal refresh cannot replace it.
+            app.refresh_transfers()
+            assert app.snapshots[0].last_beacon_rx_s == 42.0
+            await pilot.press("q")
+        assert not path.exists()
+        assert app.ipc_sock is None
+        # An existing monitor's socket belongs to that monitor and must survive shutdown.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as owner:
+            owner.bind(str(path))
+            second = MonitorApp(tmp_path, monitor_ipc_socket=path)
+            async with second.run_test():
+                assert second.ipc_sock is None
+            assert path.exists()
+
+    asyncio.run(scenario())

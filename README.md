@@ -7,7 +7,7 @@ local transfer monitor. It is intended for protocol experimentation and testing,
 not flight-qualified or production-critical delivery.
 
 The transport has no third-party runtime dependencies. The optional ground
-profile adds Rich for the monitor. Both profiles include `ssync` and `ssyncd` and
+profile adds Textual for the monitor. Both profiles include `ssync` and `ssyncd` and
 can send or receive. The supported runtime is **Linux, Python 3.13 or 3.14**.
 
 There is no built-in authentication, encryption, congestion control, or FEC.
@@ -51,6 +51,10 @@ hashes. Stop the receiver with Ctrl-C. To inspect transfers while it is running:
 .venv/bin/ssync monitor --output-dir ./demo-output
 ```
 
+The Textual monitor supports Up/Down or j/k to select a transfer, r to reset
+repair counters, x twice within three seconds to request a receiver clear, and
+q to quit. The transfer table scrolls, and the hole map adapts to the terminal.
+
 On a second host, explicitly bind the receiver to an address on the controlled
 network and use that address as `--dest-host`. UDP return traffic uses the sender's
 advertised ephemeral reply port; account for it in network policy and captures.
@@ -59,10 +63,10 @@ advertised ephemeral reply port; account for it in network policy and captures.
 
 ```bash
 python3 -m pip install '.[space]'   # no third-party runtime dependencies
-python3 -m pip install '.[ground]'  # adds Rich for the monitor
+python3 -m pip install '.[ground]'  # adds Textual for the monitor
 ```
 
-A plain install is minimal, like `space`. Running the monitor without Rich reports
+A plain install is minimal, like `space`. Running the monitor without Textual reports
 how to install the ground extra. The project does not yet designate a public
 package-index release channel. Use a reviewed checkout or the exact artifact
 from an announced release; do not infer package-index ownership from the name.
@@ -82,7 +86,7 @@ archive. To install a local wheel without an index:
 python3 -m pip install --no-index './dist/ssync-0.1.0-py3-none-any.whl[space]'
 ```
 
-Ground installs additionally need Rich and its dependencies, either from an index
+Ground installs additionally need Textual and its dependencies, either from an index
 or a prepared local wheelhouse. Make and uv are not needed on the target host.
 
 ## Send files and directories

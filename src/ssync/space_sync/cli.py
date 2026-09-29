@@ -2115,10 +2115,10 @@ def _run_monitor(args: argparse.Namespace) -> int:
     try:
         from .monitor import run_monitor_tui
     except ModuleNotFoundError as exc:
-        if exc.name != "rich":
+        if exc.name not in {"textual", "rich"}:
             raise
         print(
-            "monitor error: Rich is required for the ground monitor. "
+            "monitor error: Textual is required for the ground monitor. "
             "Install ssync with the 'ground' extra (ssync[ground]).",
             file=sys.stderr,
         )

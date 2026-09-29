@@ -74,7 +74,7 @@ jobs:
           import os
 
           is_ground = os.environ["SSYNC_PROFILE"] == "ground"
-          assert (importlib.util.find_spec("rich") is not None) == is_ground
+          assert (importlib.util.find_spec("textual") is not None) == is_ground
           if is_ground:
               from ssync.space_sync.monitor import run_monitor_tui
           PY

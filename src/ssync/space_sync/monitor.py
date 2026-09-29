@@ -3,43 +3,34 @@ from __future__ import annotations
 import json
 import math
 import os
-import select
 import socket
-import sys
-import termios
 import time
-import tty
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
-from rich.console import Group
-from rich.live import Live
-from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import VerticalScroll
+from textual.widgets import DataTable, Footer, Static
 
 from .output_dir import write_clear_request
 from .storage import STATE_DIR
 
-_TermiosAttrs = list[int | list[bytes | int]]
 _RATE_WINDOW_S = 3.0
 _DETAIL_MAP_WIDTH = 96
 _DETAIL_MAP_HEIGHT = 18
 _COMPLETED_SCAN_ACTIVE_INTERVAL_S = 5.0
 _COMPLETED_SCAN_IDLE_INTERVAL_S = 15.0
-_INPUT_POLL_INTERVAL_S = 0.03
 _MODE_FEEDBACK_STICKY_S = 30.0
 _BEACON_LINK_STATE_FEEDBACK_THRESHOLD_MS = 5000
 _MODE_MIN_SWITCH_DWELL_S = 2.0
 _BEACON_FLASH_WINDOW_S = 0.6
 _IPC_MAX_EVENTS_PER_REFRESH = 512
-_MAX_VISIBLE_TRANSFERS = 5
 _FILE_COLUMN_WIDTH = 40
 _FILE_SCROLL_GAP = 6
 _FILE_SCROLL_STEP_S = 0.2
-_SELECTED_ROW_STYLE = "bold white on dark_blue"
 _CLEAR_CONFIRM_KEY = "x"
 _CLEAR_CONFIRM_WINDOW_S = 3.0
 _STATUS_MESSAGE_TTL_S = 3.0
@@ -532,20 +523,6 @@ def _autoselect_new_transfer_index(
     return clamped_selected
 
 
-def _visible_transfer_window(
-    total_transfers: int,
-    *,
-    selected_index: int,
-    max_visible: int = _MAX_VISIBLE_TRANSFERS,
-) -> tuple[int, int]:
-    if total_transfers <= 0 or max_visible <= 0:
-        return (0, 0)
-    visible = min(total_transfers, max_visible)
-    clamped_selected = max(0, min(selected_index, total_transfers - 1))
-    start = max(0, min(clamped_selected - visible + 1, total_transfers - visible))
-    return (start, start + visible)
-
-
 def _format_transfer_file_name(
     file_name: str,
     *,
@@ -560,222 +537,6 @@ def _format_transfer_file_name(
     offset = int(now_s / _FILE_SCROLL_STEP_S) % len(scroll_text)
     visible = (scroll_text + scroll_text)[offset : offset + width]
     return Text(visible, no_wrap=True)
-
-
-def _render_monitor(
-    *,
-    output_dir: Path,
-    snapshots: list[TransferSnapshot],
-    throughput_bps: dict[str, float],
-    selected_index: int,
-    completed_count: int,
-    completed_size: int,
-    cumulative_repairs: int = 0,
-    backfill_baseline_by_id: dict[str, int] | None = None,
-    overall_mode: tuple[str, str] | None = None,
-    status_message: tuple[str, str] | None = None,
-) -> Group:
-    if overall_mode is None:
-        overall_mode_label, overall_mode_style = _estimate_overall_mode(snapshots)
-    else:
-        overall_mode_label, overall_mode_style = overall_mode
-    summary = Text()
-    summary.append("active=", style="bold")
-    summary.append(str(len(snapshots)), style="cyan")
-    summary.append("  completed_files=", style="bold")
-    summary.append(str(completed_count), style="cyan")
-    summary.append("  completed_bytes=", style="bold")
-    summary.append(_format_bytes(completed_size), style="cyan")
-    _baselines = backfill_baseline_by_id or {}
-    active_backfill = sum(
-        max(0, s.backfill_chunks - _baselines.get(s.transfer_id_hex, 0)) for s in snapshots
-    )
-    total_backfill = cumulative_repairs + active_backfill
-    if total_backfill > 0 or cumulative_repairs > 0:
-        summary.append("  repairs=", style="bold")
-        summary.append(str(total_backfill), style="red")
-        if cumulative_repairs > 0 and active_backfill > 0:
-            summary.append(f" (file={active_backfill} prev={cumulative_repairs})", style="grey70")
-    summary.append("  mode=", style="bold")
-    summary.append(overall_mode_label, style=overall_mode_style)
-    now_s = time.monotonic()
-    beacon_rx_active = any(
-        snapshot.last_beacon_rx_s > 0
-        and (now_s - snapshot.last_beacon_rx_s) <= _BEACON_FLASH_WINDOW_S
-        for snapshot in snapshots
-    )
-    beacon_tx_active = any(
-        snapshot.last_beacon_tx_s > 0
-        and (now_s - snapshot.last_beacon_tx_s) <= _BEACON_FLASH_WINDOW_S
-        for snapshot in snapshots
-    )
-    beacon_summary = Text("beacons: ", style="grey62")
-    beacon_summary.append("S->R ", style="grey62")
-    beacon_summary.append("●", style="bold green" if beacon_rx_active else "grey35")
-    beacon_summary.append("   ", style="grey62")
-    beacon_summary.append("R->S ", style="grey62")
-    beacon_summary.append("●", style="bold cyan" if beacon_tx_active else "grey35")
-
-    table = Table(expand=True)
-    table.add_column("File", width=_FILE_COLUMN_WIDTH, no_wrap=True, overflow="crop")
-    table.add_column("ID", width=10, no_wrap=True)
-    table.add_column("Progress", width=22)
-    table.add_column("Chunks", justify="right", no_wrap=True)
-    table.add_column("Rate", justify="right", no_wrap=True)
-    table.add_column("Ranges", justify="right", no_wrap=True)
-
-    visible_start, visible_end = _visible_transfer_window(
-        len(snapshots),
-        selected_index=selected_index,
-    )
-
-    for index in range(visible_start, visible_end):
-        snapshot = snapshots[index]
-        percent = snapshot.progress_ratio * 100.0
-        rate_bps = throughput_bps.get(snapshot.transfer_id_hex, 0.0)
-        is_selected = index == selected_index
-        table.add_row(
-            _format_transfer_file_name(
-                snapshot.file_name or "<unknown>",
-                highlighted=is_selected,
-                now_s=now_s,
-            ),
-            snapshot.transfer_id_hex[:8],
-            _progress_bar(20, snapshot.progress_ratio),
-            f"{snapshot.received_chunks}/{snapshot.total_chunks} ({percent:5.1f}%)",
-            _format_bps(rate_bps),
-            str(snapshot.range_count),
-            style=_SELECTED_ROW_STYLE if is_selected else "",
-        )
-
-    if not snapshots:
-        table.add_row("No active transfers", "-", "-", "-", "-", "-")
-
-    help_line = Text(
-        f"q=quit  r=reset counters  {_CLEAR_CONFIRM_KEY}=clear received dir",
-        style="grey62",
-    )
-    header_items: list[Text] = [
-        Text("Space Sync Receiver Monitor", style="bold"),
-        Text(f"output_dir={output_dir}", style="grey70"),
-        summary,
-        beacon_summary,
-    ]
-    if status_message is not None:
-        header_items.append(Text(status_message[0], style=status_message[1]))
-    header_items.append(help_line)
-    header = Panel(
-        Group(*header_items),
-        border_style="blue",
-        padding=(0, 1),
-    )
-    list_panel = Panel(
-        table,
-        border_style="cyan",
-        padding=(0, 1),
-        title=(
-            "Active Transfers "
-            f"({visible_start + 1}-{visible_end}/{len(snapshots)}) "
-            "(Up/Down or j/k to select)"
-            if snapshots
-            else "Active Transfers (Up/Down or j/k to select)"
-        ),
-    )
-
-    selected = snapshots[selected_index] if snapshots else None
-    if selected is None:
-        detail_group = Group(Text("No active transfer selected.", style="grey62"))
-    else:
-        detail_header = Text()
-        detail_header.append(selected.file_name or "<unknown>", style="bold")
-        detail_header.append(f"  id={selected.transfer_id_hex[:8]}  ", style="grey70")
-        detail_header.append(
-            f"{selected.received_chunks}/{selected.total_chunks} chunks  "
-            f"{selected.progress_ratio * 100.0:5.1f}%",
-            style="cyan",
-        )
-        selected_repairs = max(
-            0, selected.backfill_chunks - _baselines.get(selected.transfer_id_hex, 0)
-        )
-        if selected_repairs > 0:
-            detail_header.append(f"  repairs={selected_repairs}", style="red")
-        detail_map = _build_hole_map_2d(
-            selected,
-            width=_DETAIL_MAP_WIDTH,
-            height=_DETAIL_MAP_HEIGHT,
-        )
-        legend = Text("Legend: ▣ cursor  █ full  ▒ partial  · missing", style="grey62")
-        detail_group = Group(detail_header, detail_map, legend)
-
-    detail_panel = Panel(
-        detail_group,
-        border_style="magenta",
-        padding=(0, 1),
-        title="Selected Transfer Hole Map (2D)",
-    )
-    return Group(header, list_panel, detail_panel)
-
-
-class _KeyReader:
-    def __init__(self) -> None:
-        self._fd = sys.stdin.fileno() if sys.stdin.isatty() else None
-        self._saved_attrs: _TermiosAttrs | None = None
-
-    def __enter__(self) -> _KeyReader:
-        if self._fd is None:
-            return self
-        self._saved_attrs = cast(_TermiosAttrs, termios.tcgetattr(self._fd))
-        tty.setcbreak(self._fd)
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        if self._fd is None or self._saved_attrs is None:
-            return
-        termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved_attrs)
-
-    def poll(self, timeout_s: float = 0.0) -> str | None:
-        if self._fd is None:
-            return None
-        ready, _, _ = select.select([self._fd], [], [], max(0.0, timeout_s))
-        if not ready:
-            return None
-        try:
-            value = os.read(self._fd, 1)
-        except OSError:
-            return None
-        if not value:
-            return None
-        if value == b"\x1b":
-            sequence = b""
-            deadline = time.monotonic() + 0.05
-            while True:
-                timeout_s = max(0.0, deadline - time.monotonic())
-                more_ready, _, _ = select.select([self._fd], [], [], timeout_s)
-                if not more_ready:
-                    break
-                try:
-                    sequence += os.read(self._fd, 1)
-                except OSError:
-                    break
-                if len(sequence) >= 2:
-                    break
-            if sequence.startswith(b"[A"):
-                return "up"
-            if sequence.startswith(b"[B"):
-                return "down"
-            return None
-        decoded = value.decode(errors="ignore")
-        if decoded.lower() in {"q"}:
-            return "quit"
-        if decoded.lower() in {"k"}:
-            return "up"
-        if decoded.lower() in {"j"}:
-            return "down"
-        if decoded.lower() in {"r"}:
-            return "reset"
-        if decoded.lower() in {_CLEAR_CONFIRM_KEY}:
-            return "clear"
-        return None
 
 
 def _open_monitor_ipc_socket(path: Path | None) -> socket.socket | None:
@@ -793,212 +554,362 @@ def _open_monitor_ipc_socket(path: Path | None) -> socket.socket | None:
         return None
 
 
+class MonitorApp(App[int]):
+    """Receiver dashboard with Textual-managed input, layout, and refreshes."""
+
+    TITLE = "Space Sync Receiver Monitor"
+    ENABLE_COMMAND_PALETTE = False
+    CSS = """
+    Screen { layout: vertical; }
+    #dashboard { height: 1fr; }
+    #summary { height: auto; border: round $primary; padding: 0 1; }
+    #transfers { height: 9; border: round $secondary; }
+    #detail { height: auto; min-height: 7; border: round $accent; padding: 0 1; }
+    #status { height: auto; padding: 0 1; }
+    """
+    BINDINGS = [
+        Binding("q", "quit", "Quit", priority=True),
+        Binding("r", "reset_counters", "Reset counters", priority=True),
+        Binding("x", "clear_received", "Clear received dir", priority=True),
+        Binding("up,k", "select_transfer(-1)", "Previous", show=False, priority=True),
+        Binding("down,j", "select_transfer(1)", "Next", show=False, priority=True),
+    ]
+
+    def __init__(
+        self,
+        output_dir: Path,
+        refresh_interval_s: float = 0.2,
+        monitor_ipc_socket: Path | None = None,
+    ) -> None:
+        super().__init__()
+        self.output_dir = output_dir
+        self.refresh_interval_s = max(0.1, refresh_interval_s)
+        self.monitor_ipc_socket = monitor_ipc_socket
+        self.ipc_sock: socket.socket | None = None
+        self.transfer_history: dict[str, deque[tuple[float, int]]] = {}
+        self.throughput_bps: dict[str, float] = {}
+        self.completed_count = 0
+        self.completed_size = 0
+        self.last_completed_scan_s = 0.0
+        self.selected_index = 0
+        self.snapshots: list[TransferSnapshot] = []
+        self.previous_active_ids: set[str] = set()
+        self.last_backfill_by_id: dict[str, int] = {}
+        self.backfill_baseline_by_id: dict[str, int] = {}
+        self.cumulative_repairs: int = 0
+        self.displayed_mode: tuple[str, str] = ("IDLE", "grey58")
+        self.displayed_mode_since_s = time.monotonic()
+        self.last_feedback_seen_s = float("-inf")
+        self.clear_armed_until_s = 0.0
+        self.status_message: tuple[str, str] | None = None
+        self.status_message_until_s = 0.0
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="dashboard"):
+            yield Static(id="summary", markup=False)
+            yield DataTable(id="transfers", cursor_type="row", zebra_stripes=True)
+            yield Static(id="detail", markup=False)
+        yield Static(id="status", markup=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.ipc_sock = _open_monitor_ipc_socket(self.monitor_ipc_socket)
+        table = self.query_one(DataTable)
+        table.border_title = "Active Transfers (Up/Down or j/k to select)"
+        for label, width in [
+            ("File", 40),
+            ("ID", 10),
+            ("Progress", 22),
+            ("Chunks", 24),
+            ("Rate", 14),
+            ("Ranges", 8),
+        ]:
+            table.add_column(label, key=label, width=width)
+        self.query_one("#detail", Static).border_title = "Selected Transfer Hole Map (2D)"
+        table.focus()
+        self.refresh_transfers()
+        self.set_interval(self.refresh_interval_s, self.refresh_transfers)
+
+    def on_unmount(self) -> None:
+        self.close_ipc()
+
+    def close_ipc(self) -> None:
+        if self.ipc_sock is not None:
+            self.ipc_sock.close()
+            self.ipc_sock = None
+            if self.monitor_ipc_socket is not None:
+                try:
+                    self.monitor_ipc_socket.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def refresh_transfers(self) -> None:
+        now = time.monotonic()
+        selected_id = (
+            self.snapshots[self.selected_index].transfer_id_hex if self.snapshots else None
+        )
+        self.snapshots = _read_transfer_snapshots(self.output_dir)
+        self.snapshots = _merge_monitor_ipc_events(
+            self.snapshots,
+            _drain_monitor_ipc_events(self.ipc_sock),
+        )
+        activity_bytes: dict[str, int] = {}
+        scan_interval_s = (
+            _COMPLETED_SCAN_ACTIVE_INTERVAL_S if self.snapshots else _COMPLETED_SCAN_IDLE_INTERVAL_S
+        )
+        if self.last_completed_scan_s <= 0 or now - self.last_completed_scan_s >= scan_interval_s:
+            self.completed_count, self.completed_size = _count_completed_files(self.output_dir)
+            self.last_completed_scan_s = now
+        if self.snapshots:
+            self.selected_index = max(0, min(self.selected_index, len(self.snapshots) - 1))
+        else:
+            self.selected_index = 0
+        active_ids = {snapshot.transfer_id_hex for snapshot in self.snapshots}
+        new_active_ids = active_ids - self.previous_active_ids
+        for snapshot in self.snapshots:
+            sample = (
+                now,
+                snapshot.received_chunks * snapshot.chunk_size,
+            )
+            history = self.transfer_history.setdefault(snapshot.transfer_id_hex, deque())
+            latest_bytes = history[-1][1] if history else None
+            history.append(sample)
+            if latest_bytes is not None:
+                delta = sample[1] - latest_bytes
+                if delta > 0:
+                    activity_bytes[snapshot.transfer_id_hex] = delta
+            cutoff = now - _RATE_WINDOW_S
+            while len(history) > 2 and history[0][0] < cutoff:
+                history.popleft()
+            if len(history) >= 2:
+                oldest_time_s, oldest_bytes = history[0]
+                newest_time_s, newest_bytes = history[-1]
+                delta_s = newest_time_s - oldest_time_s
+                delta_bytes = newest_bytes - oldest_bytes
+                self.throughput_bps[snapshot.transfer_id_hex] = 0.0
+                if delta_s > 0 and delta_bytes > 0:
+                    self.throughput_bps[snapshot.transfer_id_hex] = (delta_bytes * 8) / delta_s
+        stale_ids = [item for item in self.transfer_history if item not in active_ids]
+        for stale_id in stale_ids:
+            self.transfer_history.pop(stale_id, None)
+            self.throughput_bps.pop(stale_id, None)
+            raw = self.last_backfill_by_id.pop(stale_id, 0)
+            baseline = self.backfill_baseline_by_id.pop(stale_id, 0)
+            self.cumulative_repairs += max(0, raw - baseline)
+        for snapshot in self.snapshots:
+            self.last_backfill_by_id[snapshot.transfer_id_hex] = snapshot.backfill_chunks
+        self.selected_index = _autoselect_new_transfer_index(
+            self.snapshots,
+            selected_index=self.selected_index,
+            new_transfer_ids=new_active_ids,
+            activity_bytes=activity_bytes,
+            throughput_bps=self.throughput_bps,
+        )
+        self.previous_active_ids = active_ids
+        candidate_mode = _estimate_overall_mode(self.snapshots)
+        (
+            self.displayed_mode,
+            self.displayed_mode_since_s,
+            self.last_feedback_seen_s,
+        ) = _stabilize_overall_mode(
+            displayed_mode=self.displayed_mode,
+            candidate_mode=candidate_mode,
+            now_s=now,
+            displayed_since_s=self.displayed_mode_since_s,
+            last_feedback_seen_s=self.last_feedback_seen_s,
+        )
+
+        if not new_active_ids and selected_id is not None:
+            for index, snapshot in enumerate(self.snapshots):
+                if snapshot.transfer_id_hex == selected_id:
+                    self.selected_index = index
+                    break
+        if self.status_message is not None and now >= self.status_message_until_s:
+            self.status_message = None
+        self.update_dashboard()
+
+    def action_select_transfer(self, delta: int) -> None:
+        self.selected_index = max(0, min(self.selected_index + delta, len(self.snapshots) - 1))
+        self.update_dashboard()
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        # Resolve the stable row key, since queued events can outlive a refresh.
+        for index, snapshot in enumerate(self.snapshots):
+            if snapshot.transfer_id_hex == event.row_key.value:
+                if index != self.selected_index:
+                    self.selected_index = index
+                    self.update_dashboard()
+                break
+
+    def action_reset_counters(self) -> None:
+        self.cumulative_repairs = 0
+        self.backfill_baseline_by_id = {
+            s.transfer_id_hex: s.backfill_chunks for s in self.snapshots
+        }
+        self.last_backfill_by_id = dict(self.backfill_baseline_by_id)
+        self.clear_armed_until_s = 0.0
+        self.status_message = ("Counters reset", "cyan")
+        self.status_message_until_s = time.monotonic() + _STATUS_MESSAGE_TTL_S
+        self.update_dashboard()
+
+    def action_clear_received(self) -> None:
+        now = time.monotonic()
+        if now <= self.clear_armed_until_s:
+            try:
+                write_clear_request(self.output_dir)
+            except (OSError, ValueError) as exc:
+                self.status_message = (f"Clear failed: {exc}", "bold red")
+            else:
+                self.transfer_history.clear()
+                self.throughput_bps.clear()
+                self.snapshots = []
+                self.previous_active_ids.clear()
+                self.last_backfill_by_id.clear()
+                self.backfill_baseline_by_id.clear()
+                self.cumulative_repairs = 0
+                self.completed_count = 0
+                self.completed_size = 0
+                self.last_completed_scan_s = 0.0
+                self.selected_index = 0
+                self.status_message = (
+                    "Clear requested; the running receiver will process it",
+                    "bold green",
+                )
+            self.clear_armed_until_s = 0.0
+            self.status_message_until_s = now + _STATUS_MESSAGE_TTL_S
+        else:
+            self.clear_armed_until_s = now + _CLEAR_CONFIRM_WINDOW_S
+            self.status_message = (
+                f"Press {_CLEAR_CONFIRM_KEY} again within "
+                f"{_CLEAR_CONFIRM_WINDOW_S:.0f}s to clear {self.output_dir}",
+                "bold yellow",
+            )
+            self.status_message_until_s = self.clear_armed_until_s
+        self.update_dashboard()
+
+    def update_dashboard(self) -> None:
+        summary = Text()
+        summary.append("active=", style="bold")
+        summary.append(str(len(self.snapshots)), style="cyan")
+        summary.append("  completed_files=", style="bold")
+        summary.append(str(self.completed_count), style="cyan")
+        summary.append("  completed_bytes=", style="bold")
+        summary.append(_format_bytes(self.completed_size), style="cyan")
+        _baselines = self.backfill_baseline_by_id or {}
+        active_backfill = sum(
+            max(0, s.backfill_chunks - _baselines.get(s.transfer_id_hex, 0)) for s in self.snapshots
+        )
+        total_backfill = self.cumulative_repairs + active_backfill
+        if total_backfill > 0 or self.cumulative_repairs > 0:
+            summary.append("  repairs=", style="bold")
+            summary.append(str(total_backfill), style="red")
+            if self.cumulative_repairs > 0 and active_backfill > 0:
+                summary.append(
+                    f" (file={active_backfill} prev={self.cumulative_repairs})", style="grey70"
+                )
+        summary.append("  mode=", style="bold")
+        summary.append(self.displayed_mode[0], style=self.displayed_mode[1])
+        now_s = time.monotonic()
+        beacon_rx_active = any(
+            snapshot.last_beacon_rx_s > 0
+            and (now_s - snapshot.last_beacon_rx_s) <= _BEACON_FLASH_WINDOW_S
+            for snapshot in self.snapshots
+        )
+        beacon_tx_active = any(
+            snapshot.last_beacon_tx_s > 0
+            and (now_s - snapshot.last_beacon_tx_s) <= _BEACON_FLASH_WINDOW_S
+            for snapshot in self.snapshots
+        )
+        beacon_summary = Text("beacons: ", style="grey62")
+        beacon_summary.append("S->R ", style="grey62")
+        beacon_summary.append("●", style="bold green" if beacon_rx_active else "grey35")
+        beacon_summary.append("   ", style="grey62")
+        beacon_summary.append("R->S ", style="grey62")
+        beacon_summary.append("●", style="bold cyan" if beacon_tx_active else "grey35")
+
+        header = Text(self.TITLE + "\n", style="bold")
+        header.append(f"output_dir={self.output_dir}\n", style="grey70")
+        header.append(summary)
+        header.append("\n")
+        header.append(beacon_summary)
+        self.query_one("#summary", Static).update(header)
+        message, style = self.status_message or ("", "")
+        self.query_one("#status", Static).update(Text(message, style=style))
+
+        table = self.query_one(DataTable)
+        ids = [snapshot.transfer_id_hex for snapshot in self.snapshots]
+        existing_ids = [key.value for key in table.rows]
+        # Keep rows in place for normal refreshes, preserving focus and scroll position.
+        if ids != existing_ids:
+            with table.prevent(DataTable.RowHighlighted):
+                table.clear()
+                for transfer_id in ids:
+                    table.add_row(*([""] * 6), key=transfer_id)
+        table.border_subtitle = f"{len(ids)} active"
+        for index, snapshot in enumerate(self.snapshots):
+            cells = [
+                _format_transfer_file_name(
+                    snapshot.file_name, highlighted=index == self.selected_index, now_s=now_s
+                ),
+                Text(snapshot.transfer_id_hex[:8]),
+                _progress_bar(20, snapshot.progress_ratio),
+                Text(
+                    f"{snapshot.received_chunks}/{snapshot.total_chunks} "
+                    f"({snapshot.progress_ratio * 100:5.1f}%)"
+                ),
+                Text(_format_bps(self.throughput_bps.get(snapshot.transfer_id_hex, 0.0))),
+                Text(str(snapshot.range_count)),
+            ]
+            for column, value in zip(table.columns, cells, strict=True):
+                table.update_cell(snapshot.transfer_id_hex, column, value)
+        with table.prevent(DataTable.RowHighlighted):
+            table.move_cursor(row=self.selected_index)
+        self.update_detail()
+
+    def on_resize(self) -> None:
+        if self.query("#detail"):
+            self.call_after_refresh(self.update_detail)
+
+    def update_detail(self) -> None:
+        detail = self.query_one("#detail", Static)
+        if not self.snapshots:
+            detail.update(Text("No active transfer selected.", style="grey62"))
+            return
+        selected = self.snapshots[self.selected_index]
+        text = Text(selected.file_name or "<unknown>", style="bold")
+        text.append(f"  id={selected.transfer_id_hex[:8]}  ", style="grey70")
+        text.append(
+            f"{selected.received_chunks}/{selected.total_chunks} chunks  "
+            f"{selected.progress_ratio * 100:5.1f}%",
+            style="cyan",
+        )
+        repairs = max(
+            0,
+            selected.backfill_chunks
+            - self.backfill_baseline_by_id.get(selected.transfer_id_hex, 0),
+        )
+        if repairs:
+            text.append(f"  repairs={repairs}", style="red")
+        text.append("\n")
+        text.append(
+            _build_hole_map_2d(
+                selected,
+                width=max(16, min(_DETAIL_MAP_WIDTH, detail.content_size.width)),
+                height=max(4, min(_DETAIL_MAP_HEIGHT, self.size.height - 20)),
+            )
+        )
+        text.append("\nLegend: ▣ cursor  █ full  ▒ partial  · missing", style="grey62")
+        detail.update(text)
+
+
 def run_monitor_tui(
     output_dir: Path,
     refresh_interval_s: float,
     monitor_ipc_socket: Path | None = None,
 ) -> int:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    refresh_interval_s = max(0.1, refresh_interval_s)
-    transfer_history: dict[str, deque[tuple[float, int]]] = {}
-    throughput_bps: dict[str, float] = {}
-    completed_count = 0
-    completed_size = 0
-    last_completed_scan_s = 0.0
-    selected_index = 0
-    snapshots: list[TransferSnapshot] = []
-    previous_active_ids: set[str] = set()
-    last_backfill_by_id: dict[str, int] = {}
-    backfill_baseline_by_id: dict[str, int] = {}
-    cumulative_repairs: int = 0
-    displayed_mode: tuple[str, str] = ("IDLE", "grey58")
-    displayed_mode_since_s = time.monotonic()
-    last_feedback_seen_s = float("-inf")
-    next_refresh_s = 0.0
-    render_needed = True
-    clear_armed_until_s = 0.0
-    status_message: tuple[str, str] | None = None
-    status_message_until_s = 0.0
-    ipc_sock = _open_monitor_ipc_socket(monitor_ipc_socket)
-    with _KeyReader() as keys:
-        try:
-            with Live(auto_refresh=False, screen=True) as live:
-                while True:
-                    now = time.monotonic()
-                    if now >= next_refresh_s:
-                        snapshots = _read_transfer_snapshots(output_dir)
-                        snapshots = _merge_monitor_ipc_events(
-                            snapshots,
-                            _drain_monitor_ipc_events(ipc_sock),
-                        )
-                        activity_bytes: dict[str, int] = {}
-                        scan_interval_s = (
-                            _COMPLETED_SCAN_ACTIVE_INTERVAL_S
-                            if snapshots
-                            else _COMPLETED_SCAN_IDLE_INTERVAL_S
-                        )
-                        if (
-                            last_completed_scan_s <= 0
-                            or now - last_completed_scan_s >= scan_interval_s
-                        ):
-                            completed_count, completed_size = _count_completed_files(output_dir)
-                            last_completed_scan_s = now
-                        if snapshots:
-                            selected_index = max(0, min(selected_index, len(snapshots) - 1))
-                        else:
-                            selected_index = 0
-                        active_ids = {snapshot.transfer_id_hex for snapshot in snapshots}
-                        new_active_ids = active_ids - previous_active_ids
-                        for snapshot in snapshots:
-                            sample = (
-                                now,
-                                snapshot.received_chunks * snapshot.chunk_size,
-                            )
-                            history = transfer_history.setdefault(snapshot.transfer_id_hex, deque())
-                            latest_bytes = history[-1][1] if history else None
-                            history.append(sample)
-                            if latest_bytes is not None:
-                                delta = sample[1] - latest_bytes
-                                if delta > 0:
-                                    activity_bytes[snapshot.transfer_id_hex] = delta
-                            cutoff = now - _RATE_WINDOW_S
-                            while len(history) > 2 and history[0][0] < cutoff:
-                                history.popleft()
-                            if len(history) >= 2:
-                                oldest_time_s, oldest_bytes = history[0]
-                                newest_time_s, newest_bytes = history[-1]
-                                delta_s = newest_time_s - oldest_time_s
-                                delta_bytes = newest_bytes - oldest_bytes
-                                if delta_s > 0 and delta_bytes > 0:
-                                    throughput_bps[snapshot.transfer_id_hex] = (
-                                        delta_bytes * 8
-                                    ) / delta_s
-                        stale_ids = [item for item in transfer_history if item not in active_ids]
-                        for stale_id in stale_ids:
-                            transfer_history.pop(stale_id, None)
-                            throughput_bps.pop(stale_id, None)
-                            raw = last_backfill_by_id.pop(stale_id, 0)
-                            baseline = backfill_baseline_by_id.pop(stale_id, 0)
-                            cumulative_repairs += max(0, raw - baseline)
-                        for snapshot in snapshots:
-                            last_backfill_by_id[snapshot.transfer_id_hex] = snapshot.backfill_chunks
-                        selected_index = _autoselect_new_transfer_index(
-                            snapshots,
-                            selected_index=selected_index,
-                            new_transfer_ids=new_active_ids,
-                            activity_bytes=activity_bytes,
-                            throughput_bps=throughput_bps,
-                        )
-                        previous_active_ids = active_ids
-                        candidate_mode = _estimate_overall_mode(snapshots)
-                        (
-                            displayed_mode,
-                            displayed_mode_since_s,
-                            last_feedback_seen_s,
-                        ) = _stabilize_overall_mode(
-                            displayed_mode=displayed_mode,
-                            candidate_mode=candidate_mode,
-                            now_s=now,
-                            displayed_since_s=displayed_mode_since_s,
-                            last_feedback_seen_s=last_feedback_seen_s,
-                        )
-                        next_refresh_s = now + refresh_interval_s
-                        render_needed = True
-                    if status_message is not None and time.monotonic() >= status_message_until_s:
-                        status_message = None
-                        render_needed = True
-                    poll_timeout_s = (
-                        0.0
-                        if render_needed
-                        else min(
-                            _INPUT_POLL_INTERVAL_S,
-                            max(0.0, next_refresh_s - time.monotonic()),
-                        )
-                    )
-                    key = keys.poll(timeout_s=poll_timeout_s)
-                    if key == "quit":
-                        return 0
-                    if key == "reset":
-                        cumulative_repairs = 0
-                        backfill_baseline_by_id = {
-                            s.transfer_id_hex: s.backfill_chunks for s in snapshots
-                        }
-                        last_backfill_by_id = dict(backfill_baseline_by_id)
-                        clear_armed_until_s = 0.0
-                        status_message = ("Counters reset", "cyan")
-                        status_message_until_s = time.monotonic() + _STATUS_MESSAGE_TTL_S
-                        render_needed = True
-                    if key == "clear":
-                        now_s = time.monotonic()
-                        if now_s <= clear_armed_until_s:
-                            try:
-                                write_clear_request(output_dir)
-                            except (OSError, ValueError) as exc:
-                                status_message = (f"Clear failed: {exc}", "bold red")
-                            else:
-                                transfer_history.clear()
-                                throughput_bps.clear()
-                                snapshots = []
-                                previous_active_ids = set()
-                                last_backfill_by_id = {}
-                                backfill_baseline_by_id = {}
-                                cumulative_repairs = 0
-                                completed_count = 0
-                                completed_size = 0
-                                last_completed_scan_s = 0.0
-                                selected_index = 0
-                                next_refresh_s = 0.0
-                                status_message = (
-                                    "Clear requested; the running receiver will process it",
-                                    "bold green",
-                                )
-                            clear_armed_until_s = 0.0
-                            status_message_until_s = time.monotonic() + _STATUS_MESSAGE_TTL_S
-                        else:
-                            clear_armed_until_s = now_s + _CLEAR_CONFIRM_WINDOW_S
-                            status_message = (
-                                f"Press {_CLEAR_CONFIRM_KEY} again within "
-                                f"{_CLEAR_CONFIRM_WINDOW_S:.0f}s to clear {output_dir}",
-                                "bold yellow",
-                            )
-                            status_message_until_s = clear_armed_until_s
-                        render_needed = True
-                    if key == "up":
-                        selected_index -= 1
-                        render_needed = True
-                    elif key == "down":
-                        selected_index += 1
-                        render_needed = True
-                    if snapshots:
-                        selected_index = max(0, min(selected_index, len(snapshots) - 1))
-                    else:
-                        selected_index = 0
-                    if not render_needed:
-                        continue
-                    live.update(
-                        _render_monitor(
-                            output_dir=output_dir,
-                            snapshots=snapshots,
-                            throughput_bps=throughput_bps,
-                            selected_index=selected_index,
-                            completed_count=completed_count,
-                            completed_size=completed_size,
-                            cumulative_repairs=cumulative_repairs,
-                            backfill_baseline_by_id=backfill_baseline_by_id,
-                            overall_mode=displayed_mode,
-                            status_message=status_message,
-                        ),
-                        refresh=True,
-                    )
-                    render_needed = False
-        finally:
-            if ipc_sock is not None:
-                try:
-                    if monitor_ipc_socket is not None and monitor_ipc_socket.exists():
-                        monitor_ipc_socket.unlink()
-                except OSError:
-                    pass
-                try:
-                    ipc_sock.close()
-                except OSError:
-                    pass
+    app = MonitorApp(output_dir, refresh_interval_s, monitor_ipc_socket)
+    try:
+        return app.run() or 0
+    finally:
+        app.close_ipc()

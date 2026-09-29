@@ -20,7 +20,7 @@ def _run_without_site_packages(
         "import sys\n"
         f"sys.path.insert(0, {str(_SOURCE_DIR)!r})\n"
         "from ssync.space_sync import cli\n"
-        "assert 'rich' not in sys.modules\n"
+        "assert 'textual' not in sys.modules\n"
         "assert 'ssync.space_sync.monitor' not in sys.modules\n"
         "raise SystemExit(getattr(cli, sys.argv[1])(sys.argv[2:]))\n"
     )
@@ -65,13 +65,13 @@ def test_space_sync_dry_run_without_third_party_packages(tmp_path: Path) -> None
     assert "would_send=1" in result.stdout
 
 
-def test_monitor_without_rich_reports_ground_extra(tmp_path: Path) -> None:
+def test_monitor_without_textual_reports_ground_extra(tmp_path: Path) -> None:
     output_dir = tmp_path / "received"
     result = _run_without_site_packages(
         tmp_path, "main", ["monitor", "--output-dir", str(output_dir)]
     )
     assert result.returncode == 2
-    assert "Rich is required" in result.stderr
+    assert "Textual is required" in result.stderr
     assert "ssync[ground]" in result.stderr
     assert "Traceback" not in result.stderr
     assert not output_dir.exists()
