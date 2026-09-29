@@ -1,0 +1,27 @@
+# Security policy
+
+This project is experimental and has no production security support commitment.
+The supported review target is the latest announced experimental release, or
+current development code before the first release.
+
+Do not expose ssync directly to untrusted networks. It has no built-in peer
+identity, authentication, confidentiality, or anti-replay protocol. Operate it
+inside an access-controlled network or authenticated encapsulation, as an
+unprivileged user, with a private receiver directory. Untrusted local users must
+not be able to alter or rename receiver directories or internal state. Hashes
+verify content consistency, not sender identity.
+
+## Reporting a vulnerability
+
+Use GitHub's **Security → Report a vulnerability** on this repository when that
+private reporting option is enabled. If it is unavailable, open an issue asking
+for a private contact channel **without exploit details, affected private data,
+or reproduction payloads**. The maintainer should arrange a private channel
+before receiving sensitive material. Do not assume a public issue is private.
+
+Include the affected revision, impact, prerequisites, and a minimal isolated
+reproduction. Do not test against third-party or operational receivers.
+
+The release checklist requires verifying a working private reporting route
+before public announcement. This file does not imply that GitHub account-level
+settings have already been changed.

@@ -1,71 +1,58 @@
 from __future__ import annotations
 
-import json
-import logging
 import shutil
-import time
 from pathlib import Path
 
-_CLEAR_REQUEST_FILE = ".ssync-clear-request.json"
+from .storage import STATE_DIR, ReceiverStorage
 
 
 def clear_request_path(output_dir: Path) -> Path:
-    return output_dir / _CLEAR_REQUEST_FILE
+    return output_dir / STATE_DIR / "clear-request"
 
 
 def write_clear_request(output_dir: Path) -> Path:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    path = clear_request_path(output_dir)
-    path.write_text(json.dumps({"ts_s": time.monotonic()}), encoding="utf-8")
-    return path
+    storage = ReceiverStorage(output_dir)
+    with storage.open(f"{STATE_DIR}/clear-request", "wb", internal=True):
+        pass
+    return clear_request_path(output_dir)
 
 
 def consume_clear_request(output_dir: Path) -> bool:
-    path = clear_request_path(output_dir)
-    if not path.exists():
-        return False
+    storage = ReceiverStorage(output_dir)
     try:
-        path.unlink()
-    except OSError:
+        with storage.open(f"{STATE_DIR}/clear-request", internal=True):
+            pass
+        storage.unlink(f"{STATE_DIR}/clear-request")
+    except FileNotFoundError:
         return False
     return True
 
 
-logger = logging.getLogger(__name__)
-
-
 def clear_output_dir(output_dir: Path) -> tuple[int, int]:
+    """Clear payloads, preserving the private state directory and receiver lock.
+
+    The receiver calls this while holding its transfer/finalization lock.
+    Offline callers must ensure no receiver is running.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     resolved = output_dir.resolve()
-    home_dir = Path.home().resolve()
-    
-    if resolved == Path(resolved.anchor):
-        raise ValueError("refusing to clear filesystem root")
-    if resolved == home_dir:
-        raise ValueError("refusing to clear the home directory")
-    
-    removed_files = 0
-    removed_dirs = 0
-    
-    try:
-        for child in output_dir.iterdir():
-            try:
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child)
-                    removed_dirs += 1
-                    logger.debug(f"Removed directory: {child}")
-                else:
-                    child.unlink()
-                    removed_files += 1
-                    logger.debug(f"Removed file: {child}")
-            except Exception as e:
-                logger.warning(f"Failed to remove {child}: {e}")
-                raise
-    except Exception:
-        # Re-raise any exceptions that occurred during iteration
-        raise
-    
-    logger.info(
-        f"Cleared output directory: {removed_files} files, {removed_dirs} directories removed"
-    )
-    return removed_files, removed_dirs
+    if output_dir.is_symlink() or resolved in {Path(resolved.anchor), Path.home().resolve()}:
+        raise ValueError("refusing to clear unsafe output directory")
+    files = directories = 0
+    storage = ReceiverStorage(output_dir)
+    with storage.parent("placeholder", internal=True) as (fd, _):
+        import os
+
+        for name in os.listdir(fd):
+            if name == STATE_DIR:
+                continue
+            import stat
+
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(name, dir_fd=fd)
+                directories += 1
+            else:
+                os.unlink(name, dir_fd=fd)
+                files += 1
+    return files, directories

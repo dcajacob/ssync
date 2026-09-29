@@ -18,15 +18,7 @@ UP_JITTER=""
 UP_LOSS=""
 UP_CORRUPT=""
 
-if ! command -v tc >/dev/null 2>&1; then
-  echo "missing required command: tc" >&2
-  exit 2
-fi
-
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "apply_tc_profile.sh requires root (run with sudo)." >&2
-  exit 2
-fi
+SHOW_ONLY=0
 
 set_profile_defaults() {
   case "${PROFILE}" in
@@ -88,6 +80,10 @@ set_profile_defaults() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --show)
+        SHOW_ONLY=1
+        shift
+        ;;
       --profile)
         PROFILE="$2"
         shift 2
@@ -158,8 +154,27 @@ apply_direction() {
     corrupt "${corrupt}"
 }
 
+# Resolve the selected profile before applying defaults, then apply explicit overrides.
+parse_args "$@"
 set_profile_defaults
 parse_args "$@"
+
+if [[ "${SHOW_ONLY}" == "1" ]]; then
+  echo "profile=${PROFILE} down_rate=${DOWN_RATE} down_delay=${DOWN_DELAY} down_loss=${DOWN_LOSS} up_rate=${UP_RATE} up_delay=${UP_DELAY} up_loss=${UP_LOSS}"
+  exit 0
+fi
+
+if ! command -v tc >/dev/null 2>&1; then
+  echo "missing required command: tc" >&2
+  exit 2
+fi
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "apply_tc_profile.sh requires root (run with sudo)." >&2
+  exit 2
+fi
+
+
 
 apply_direction "${NS_TX}" "${VETH_TX}" "${DOWN_RATE}" "${DOWN_DELAY}" "${DOWN_JITTER}" "${DOWN_LOSS}" "${DOWN_CORRUPT}"
 apply_direction "${NS_RX}" "${VETH_RX}" "${UP_RATE}" "${UP_DELAY}" "${UP_JITTER}" "${UP_LOSS}" "${UP_CORRUPT}"

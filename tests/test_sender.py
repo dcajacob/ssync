@@ -378,9 +378,10 @@ def test_send_file_open_loop_resends_tail_chunks(tmp_path: Path) -> None:
     finally:
         monkeypatch.undo()
 
-    assert result.completed is True
+    assert result.transmission_complete is True
+    assert result.completed is False
+    assert result.outcome == "sent_unconfirmed"
     assert sent_data_indexes == [0, 1, 2, 1, 2]
-
 
 
 def test_send_file_revisit_mode_repairs_without_initial_data(tmp_path: Path) -> None:
@@ -462,7 +463,7 @@ def test_send_file_revisit_mode_repairs_without_initial_data(tmp_path: Path) -> 
             source_path,
             "127.0.0.1",
             9000,
-            transfer_id=b"\xAB" * 16,
+            transfer_id=b"\xab" * 16,
             send_initial_data=False,
             max_repair_rounds_override=2,
         )
@@ -473,7 +474,7 @@ def test_send_file_revisit_mode_repairs_without_initial_data(tmp_path: Path) -> 
     assert sent_data_indexes == [0]
 
 
-def test_send_file_zero_chunk_fast_path_skips_feedback_wait(tmp_path: Path) -> None:
+def test_send_file_zero_chunk_requires_feedback(tmp_path: Path) -> None:
     source_path = tmp_path / "empty.bin"
     source_path.write_bytes(b"")
     sender = SpaceSyncSender(
@@ -505,7 +506,7 @@ def test_send_file_zero_chunk_fast_path_skips_feedback_wait(tmp_path: Path) -> N
             return len(payload)
 
         def recvfrom(self, _size: int) -> tuple[bytes, tuple[str, int]]:
-            raise AssertionError("zero-chunk fast path must not enter feedback recv loop")
+            raise BlockingIOError
 
     monkeypatch = pytest.MonkeyPatch()
     _shared_fake = FakeSocket()
@@ -515,9 +516,10 @@ def test_send_file_zero_chunk_fast_path_skips_feedback_wait(tmp_path: Path) -> N
     finally:
         monkeypatch.undo()
 
-    assert result.completed is True
+    assert result.completed is False
+    assert result.outcome == "incomplete"
     assert result.total_chunks == 0
-    assert sent_frame_types.count(FrameType.METADATA) == 1
+    assert sent_frame_types.count(FrameType.METADATA) >= 1
     assert FrameType.DATA not in sent_frame_types
 
 
@@ -583,7 +585,7 @@ def test_send_file_feedback_round_budget_stops_primary_attempt(tmp_path: Path) -
             "127.0.0.1",
             9000,
             send_initial_data=False,
-            transfer_id=b"\xCC" * 16,
+            transfer_id=b"\xcc" * 16,
             max_feedback_total_rounds_override=1,
         )
     finally:
@@ -726,7 +728,7 @@ def test_send_file_budget_does_not_interrupt_initial_data_pass(tmp_path: Path) -
     assert sent_data_indexes == list(range(8))
 
 
-def test_send_file_auto_feedback_promotes_on_uplink_packet(tmp_path: Path) -> None:
+def test_send_file_auto_feedback_does_not_promote_on_beacon(tmp_path: Path) -> None:
     source_path = tmp_path / "auto-promote.bin"
     source_path.write_bytes(b"x" * 1024)
     sender = SpaceSyncSender(
@@ -781,7 +783,7 @@ def test_send_file_auto_feedback_promotes_on_uplink_packet(tmp_path: Path) -> No
     finally:
         monkeypatch.undo()
 
-    assert sender._auto_feedback_active is True
+    assert sender._auto_feedback_active is False
 
 
 def test_send_file_auto_feedback_promotion_starts_parallel_repairs(tmp_path: Path) -> None:
@@ -905,7 +907,9 @@ def test_send_file_auto_feedback_demotes_after_idle_timeout(tmp_path: Path) -> N
     finally:
         monkeypatch.undo()
 
-    assert result.completed is True
+    assert result.transmission_complete is True
+    assert result.completed is False
+    assert result.outcome == "sent_unconfirmed"
     assert sender._auto_feedback_active is False
 
 

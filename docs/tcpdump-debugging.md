@@ -28,7 +28,7 @@ uv run ssyncd --bind-host 127.0.0.1 --bind-port 9000 --root-dir ./received
 Terminal B: start capture:
 
 ```bash
-sudo tcpdump -i lo -nn -s 0 -U -w ./ssync-loopback.pcap "udp port 9000 and host 127.0.0.1"
+sudo tcpdump -i lo -nn -s 0 -U -w ./ssync-loopback.pcap "udp and host 127.0.0.1"
 ```
 
 Terminal C: run sender:
@@ -42,8 +42,8 @@ Stop capture with `Ctrl-C` in Terminal B.
 Namespace lab capture (when using `ns_tx`/`ns_rx`):
 
 ```bash
-sudo ip netns exec ns_tx tcpdump -i veth_tx -nn -s 0 -U -w ./ssync-ns-tx.pcap "udp port 9000"
-sudo ip netns exec ns_rx tcpdump -i veth_rx -nn -s 0 -U -w ./ssync-ns-rx.pcap "udp port 9000"
+sudo ip netns exec ns_tx tcpdump -i veth_tx -nn -s 0 -U -w ./ssync-ns-tx.pcap "udp and host 10.23.0.1 and host 10.23.0.2"
+sudo ip netns exec ns_rx tcpdump -i veth_rx -nn -s 0 -U -w ./ssync-ns-rx.pcap "udp and host 10.23.0.1 and host 10.23.0.2"
 ```
 
 ## Inspecting the capture
@@ -70,7 +70,7 @@ Direction hints:
 
 ```bash
 tcpdump -nn -r ./ssync-loopback.pcap "dst port 9000"   # sender -> receiver
-tcpdump -nn -r ./ssync-loopback.pcap "src port 9000"   # receiver -> sender
+tcpdump -nn -r ./ssync-loopback.pcap "not dst port 9000"   # receiver -> sender
 ```
 
 ## Scripted capture
@@ -112,3 +112,7 @@ For namespace-based asymmetric link emulation and `tc -s` stats capture, see
     `STATUS(INCOMPLETE)` with missing ranges, then terminal `STATUS(COMPLETE)`.
   - If return-link impairment is high, increase sender tolerance:
     `--feedback-wait-s 3 --max-feedback-idle-timeouts 10`.
+
+The default receiver response source port may be ephemeral. Capture endpoint
+hosts in both directions rather than restricting capture to port 9000. The
+`not dst port 9000` classification is only for this isolated single-session lab.

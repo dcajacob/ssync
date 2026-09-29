@@ -20,7 +20,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from .output_dir import clear_output_dir, write_clear_request
+from .output_dir import write_clear_request
+from .storage import STATE_DIR
 
 _TermiosAttrs = list[int | list[bytes | int]]
 _RATE_WINDOW_S = 3.0
@@ -94,10 +95,7 @@ def _estimate_overall_mode(
             continue
         if snapshot.last_sender_peer_age_ms < _BEACON_LINK_STATE_FEEDBACK_THRESHOLD_MS:
             return ("FEEDBACK", "magenta")
-    if any(
-        _estimate_transfer_mode(snapshot)[0] == "FEEDBACK"
-        for snapshot in snapshots
-    ):
+    if any(_estimate_transfer_mode(snapshot)[0] == "FEEDBACK" for snapshot in snapshots):
         return ("FEEDBACK", "magenta")
     return ("NO-FEEDBACK", "yellow")
 
@@ -150,19 +148,23 @@ def _safe_float(value: object, default: float = 0.0) -> float:
 
 
 def _read_transfer_snapshots(output_dir: Path) -> list[TransferSnapshot]:
-    journal_path = output_dir / ".ssync-journal.json"
+    journal_path = output_dir / STATE_DIR / "journal.json"
+    if not journal_path.exists():
+        journal_path = output_dir / ".ssync-journal.json"  # read-only legacy display
     if not journal_path.exists():
         return []
     try:
         raw = json.loads(journal_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
+    if not isinstance(raw, dict):
+        return []
     transfers = raw.get("transfers", [])
     if not isinstance(transfers, list):
         return []
     snapshots: list[TransferSnapshot] = []
     for transfer in transfers:
-        if not isinstance(transfer, dict):
+        if not isinstance(transfer, dict) or transfer.get("finalizing"):
             continue
         manifest = transfer.get("manifest", {})
         if not isinstance(manifest, dict):
@@ -286,9 +288,7 @@ def _merge_monitor_ipc_events(
                 stream_cursor_chunk=_safe_int(event.get("stream_cursor_chunk", 0)),
                 last_beacon_tx_s=_safe_float(event.get("last_beacon_tx_s", 0.0)),
                 last_beacon_rx_s=_safe_float(event.get("last_beacon_rx_s", 0.0)),
-                last_sender_peer_age_ms=_safe_int(
-                    event.get("last_sender_peer_age_ms", 0xFFFFFFFF)
-                ),
+                last_sender_peer_age_ms=_safe_int(event.get("last_sender_peer_age_ms", 0xFFFFFFFF)),
                 backfill_chunks=_safe_int(event.get("backfill_chunks", 0)),
             )
             by_id[transfer_id_hex] = current
@@ -311,9 +311,7 @@ def _merge_monitor_ipc_events(
         current.last_sender_peer_age_ms = _safe_int(
             event.get("last_sender_peer_age_ms", current.last_sender_peer_age_ms)
         )
-        current.backfill_chunks = _safe_int(
-            event.get("backfill_chunks", current.backfill_chunks)
-        )
+        current.backfill_chunks = _safe_int(event.get("backfill_chunks", current.backfill_chunks))
     merged = list(by_id.values())
     merged.sort(key=lambda item: (item.file_name, item.transfer_id_hex))
     return merged
@@ -590,8 +588,7 @@ def _render_monitor(
     summary.append(_format_bytes(completed_size), style="cyan")
     _baselines = backfill_baseline_by_id or {}
     active_backfill = sum(
-        max(0, s.backfill_chunks - _baselines.get(s.transfer_id_hex, 0))
-        for s in snapshots
+        max(0, s.backfill_chunks - _baselines.get(s.transfer_id_hex, 0)) for s in snapshots
     )
     total_backfill = cumulative_repairs + active_backfill
     if total_backfill > 0 or cumulative_repairs > 0:
@@ -786,8 +783,8 @@ def _open_monitor_ipc_socket(path: Path | None) -> socket.socket | None:
         return None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            path.unlink()
+        if path.exists() or path.is_symlink():
+            return None
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         sock.bind(str(path))
         sock.setblocking(False)
@@ -910,9 +907,13 @@ def run_monitor_tui(
                     if status_message is not None and time.monotonic() >= status_message_until_s:
                         status_message = None
                         render_needed = True
-                    poll_timeout_s = 0.0 if render_needed else min(
-                        _INPUT_POLL_INTERVAL_S,
-                        max(0.0, next_refresh_s - time.monotonic()),
+                    poll_timeout_s = (
+                        0.0
+                        if render_needed
+                        else min(
+                            _INPUT_POLL_INTERVAL_S,
+                            max(0.0, next_refresh_s - time.monotonic()),
+                        )
                     )
                     key = keys.poll(timeout_s=poll_timeout_s)
                     if key == "quit":
@@ -920,8 +921,7 @@ def run_monitor_tui(
                     if key == "reset":
                         cumulative_repairs = 0
                         backfill_baseline_by_id = {
-                            s.transfer_id_hex: s.backfill_chunks
-                            for s in snapshots
+                            s.transfer_id_hex: s.backfill_chunks for s in snapshots
                         }
                         last_backfill_by_id = dict(backfill_baseline_by_id)
                         clear_armed_until_s = 0.0
@@ -932,9 +932,8 @@ def run_monitor_tui(
                         now_s = time.monotonic()
                         if now_s <= clear_armed_until_s:
                             try:
-                                removed_files, removed_dirs = clear_output_dir(output_dir)
                                 write_clear_request(output_dir)
-                            except ValueError as exc:
+                            except (OSError, ValueError) as exc:
                                 status_message = (f"Clear failed: {exc}", "bold red")
                             else:
                                 transfer_history.clear()
@@ -950,8 +949,7 @@ def run_monitor_tui(
                                 selected_index = 0
                                 next_refresh_s = 0.0
                                 status_message = (
-                                    "Cleared received dir "
-                                    f"({removed_files} file(s), {removed_dirs} dir(s))",
+                                    "Clear requested; the running receiver will process it",
                                     "bold green",
                                 )
                             clear_armed_until_s = 0.0

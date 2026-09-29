@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,7 +21,7 @@ from typing import Any
 from .config_file import detect_cli_command, load_cli_config_defaults
 from .receiver import SpaceSyncReceiver
 from .sender import SpaceSyncSender
-from .types import DEFAULT_CHUNK_SIZE, ReceiverConfig, RemoteFileInfo, SenderConfig
+from .types import DEFAULT_CHUNK_SIZE, ReceiverConfig, RemoteFileInfo, SenderConfig, SendResult
 
 _REVISIT_WORKER_POLL_INTERVAL_S = 0.05
 _DEFAULT_OPEN_LOOP_MAX_ROUNDS = 10
@@ -32,7 +32,7 @@ class _OverrideAppendAction(argparse.Action):
         self,
         parser: argparse.ArgumentParser,
         namespace: argparse.Namespace,
-        values: str | list[str] | None,
+        values: str | Sequence[Any] | None,
         option_string: str | None = None,
     ) -> None:
         marker = f"_{self.dest}_explicit"
@@ -100,6 +100,7 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     recv = subparsers.add_parser("receive", help="Run a Space Sync receiver")
+    _add_receiver_limits(recv, g)
     recv.add_argument("--bind-host", default=g("bind_host", "127.0.0.1"))
     recv.add_argument("--bind-port", type=int, default=g("bind_port", 9000))
     recv.add_argument("--output-dir", type=Path, default=g("output_dir", Path("./received")))
@@ -232,7 +233,7 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
         "--forward-stream-quiet-s",
         type=float,
         default=g("forward_stream_quiet_s", 0.5),
-        help="Seconds of DATA silence before allowing state advertisements during forward streaming",
+        help="Seconds of DATA silence before state advertisements during forward streaming",
     )
     _add_cli_argument(
         recv,
@@ -508,8 +509,21 @@ def _build_ssyncd_parser(config_defaults: dict[str, Any] | None = None) -> argpa
     return parser
 
 
+def _add_receiver_limits(parser: argparse.ArgumentParser, g: Callable[[str, Any], Any]) -> None:
+    parser.add_argument(
+        "--incomplete-retention-s", type=float, default=g("incomplete_retention_s", 86400.0)
+    )
+    for key, default in (
+        ("max_file_size_bytes", 8 * 1024**3),
+        ("max_active_transfers", 64),
+        ("max_active_allocation_bytes", 32 * 1024**3),
+    ):
+        parser.add_argument("--" + key.replace("_", "-"), type=int, default=g(key, default))
+
+
 def _add_server_args(parser: argparse.ArgumentParser, g: Callable[[str, Any], Any]) -> None:
-    parser.add_argument("--bind-host", default=g("bind_host", "0.0.0.0"))
+    _add_receiver_limits(parser, g)
+    parser.add_argument("--bind-host", default=g("bind_host", "127.0.0.1"))
     parser.add_argument("--bind-port", type=int, default=g("bind_port", 9000))
     parser.add_argument(
         "--root-dir",
@@ -652,7 +666,7 @@ def _add_server_args(parser: argparse.ArgumentParser, g: Callable[[str, Any], An
         "--forward-stream-quiet-s",
         type=float,
         default=g("forward_stream_quiet_s", 0.5),
-        help="Seconds of DATA silence before allowing state advertisements during forward streaming",
+        help="Seconds of DATA silence before state advertisements during forward streaming",
     )
     _add_cli_argument(
         parser,
@@ -987,6 +1001,10 @@ def _run_receiver_common(
     pre_metadata_max_pending_transfers: int,
     pre_metadata_ttl_s: float,
     banner: str,
+    incomplete_retention_s: float = 86400.0,
+    max_file_size_bytes: int = 8 * 1024**3,
+    max_active_transfers: int = 64,
+    max_active_allocation_bytes: int = 32 * 1024**3,
 ) -> int:
     resolved_monitor_ipc_socket = monitor_ipc_socket or _default_monitor_ipc_socket_for_dir(
         output_dir
@@ -996,6 +1014,10 @@ def _run_receiver_common(
         bind_port=bind_port,
         config=ReceiverConfig(
             output_dir=output_dir,
+            incomplete_retention_s=incomplete_retention_s,
+            max_file_size_bytes=max_file_size_bytes,
+            max_active_transfers=max_active_transfers,
+            max_active_allocation_bytes=max_active_allocation_bytes,
             enable_feedback=feedback,
             keep_part_files_on_complete=keep_part_files_on_complete,
             status_repeat=max(1, status_repeat),
@@ -1026,7 +1048,11 @@ def _run_receiver_common(
             pre_metadata_ttl_s=max(0.0, pre_metadata_ttl_s),
         ),
     )
-    receiver.start()
+    try:
+        receiver.start()
+    except (OSError, ValueError) as exc:
+        print(f"receiver startup failed: {exc}", file=sys.stderr)
+        return 1
     should_stop = False
 
     def _handle_signal(_signum: int, _frame: object) -> None:
@@ -1037,16 +1063,20 @@ def _run_receiver_common(
     signal.signal(signal.SIGTERM, _handle_signal)
     print(banner)
     try:
-        while not should_stop:
+        while not should_stop and receiver.failure is None:
             time.sleep(0.25)
     finally:
         receiver.stop()
         print("Receiver stopped")
-    return 0
+    return 1 if receiver.failure is not None else 0
 
 
 def _run_receiver(args: argparse.Namespace) -> int:
     return _run_receiver_common(
+        incomplete_retention_s=args.incomplete_retention_s,
+        max_file_size_bytes=args.max_file_size_bytes,
+        max_active_transfers=args.max_active_transfers,
+        max_active_allocation_bytes=args.max_active_allocation_bytes,
         bind_host=args.bind_host,
         bind_port=args.bind_port,
         output_dir=args.output_dir,
@@ -1081,6 +1111,10 @@ def _run_receiver(args: argparse.Namespace) -> int:
 
 def _run_server(args: argparse.Namespace) -> int:
     return _run_receiver_common(
+        incomplete_retention_s=args.incomplete_retention_s,
+        max_file_size_bytes=args.max_file_size_bytes,
+        max_active_transfers=args.max_active_transfers,
+        max_active_allocation_bytes=args.max_active_allocation_bytes,
         bind_host=args.bind_host,
         bind_port=args.bind_port,
         output_dir=args.root_dir,
@@ -1110,9 +1144,18 @@ def _run_server(args: argparse.Namespace) -> int:
         pre_metadata_max_pending_transfers=args.pre_metadata_max_pending_transfers,
         pre_metadata_ttl_s=args.pre_metadata_ttl_s,
         banner=(
-            "Space Sync server listening on "
-            f"{args.bind_host}:{args.bind_port} root={args.root_dir}"
+            f"Space Sync server listening on {args.bind_host}:{args.bind_port} root={args.root_dir}"
         ),
+    )
+
+
+def _transmission_complete(result: Any) -> bool:
+    return bool(getattr(result, "transmission_complete", result.completed))
+
+
+def _outcome(result: Any) -> str:
+    return str(
+        getattr(result, "outcome", "verified_complete" if result.completed else "incomplete")
     )
 
 
@@ -1132,12 +1175,8 @@ def _run_sender(args: argparse.Namespace) -> int:
             drop_every_nth_data=args.drop_every_nth_data,
             drop_rate=max(0.0, min(1.0, args.drop_rate)),
             max_data_rate_bps=max(0, args.max_data_rate_bps),
-            midstream_repair_max_rounds_per_poll=max(
-                0, args.midstream_repair_max_rounds_per_poll
-            ),
-            midstream_repair_max_chunks_per_poll=max(
-                0, args.midstream_repair_max_chunks_per_poll
-            ),
+            midstream_repair_max_rounds_per_poll=max(0, args.midstream_repair_max_rounds_per_poll),
+            midstream_repair_max_chunks_per_poll=max(0, args.midstream_repair_max_chunks_per_poll),
             repair_duplicate_suppression_s=max(0.0, args.repair_duplicate_suppression_s),
             repair_queue_max_pending_requests=max(1, args.repair_queue_max_pending_requests),
             repair_worker_max_chunks_per_burst=max(1, args.repair_worker_max_chunks_per_burst),
@@ -1185,7 +1224,7 @@ def _run_sender(args: argparse.Namespace) -> int:
             destination_port=args.dest_port,
             stop_requested=lambda: should_stop,
         )
-        if not result.completed:
+        if not _transmission_complete(result):
             failed += 1
         entry = {
             "source": str(file_path),
@@ -1194,6 +1233,7 @@ def _run_sender(args: argparse.Namespace) -> int:
             "repaired": result.repaired_chunks,
             "rounds": result.repair_rounds,
             "completed": result.completed,
+            "outcome": _outcome(result),
         }
         results.append(entry)
         if not args.json_output:
@@ -1203,8 +1243,10 @@ def _run_sender(args: argparse.Namespace) -> int:
                 f"rounds={result.repair_rounds} completed={result.completed}"
             )
 
+    if should_stop:
+        failed = max(1, failed)
     if args.json_output:
-        if len(results) == 1:
+        if len(results) == 1 and not should_stop:
             single = results[0]
             print(
                 json.dumps(
@@ -1214,6 +1256,7 @@ def _run_sender(args: argparse.Namespace) -> int:
                         "repaired": single["repaired"],
                         "rounds": single["rounds"],
                         "completed": single["completed"],
+                        "outcome": single["outcome"],
                     }
                 )
             )
@@ -1230,7 +1273,7 @@ def _run_sender(args: argparse.Namespace) -> int:
                     }
                 )
             )
-    return 0 if failed == 0 else 1
+    return 130 if should_stop else 0 if failed == 0 else 1
 
 
 def _parse_destination(destination: str) -> tuple[str, str]:
@@ -1273,18 +1316,18 @@ def _collect_sync_items(
         if not recursive:
             raise ValueError("source is a directory; use -r/--recursive")
         files: list[Path] = []
-        for dirpath, _dirnames, filenames in os.walk(source, onerror=lambda err: print(
-            f'ssync: send_files failed to open "{err.filename}": '
-            f"{err.strerror} ({err.errno})",
-            file=sys.stderr,
-        )):
+
+        def raise_walk_error(error: OSError) -> None:
+            raise ValueError(f"cannot read source directory {error.filename}: {error.strerror}")
+
+        for dirpath, _dirnames, filenames in os.walk(source, onerror=raise_walk_error):
             for fname in filenames:
                 fpath = Path(dirpath) / fname
                 try:
                     if fpath.is_file():
                         files.append(fpath)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    raise ValueError(f"cannot inspect source {fpath}: {exc}") from exc
         files.sort()
         items: list[tuple[Path, str]] = []
         for file_path in files:
@@ -1424,9 +1467,7 @@ def _run_sync(args: argparse.Namespace) -> int:
         for destination in destination_args:
             destination_host, remote_root = _parse_destination(destination)
             if len(sources) > 1 and not remote_root.endswith("/"):
-                raise ValueError(
-                    "destination must end with '/' when syncing multiple source paths"
-                )
+                raise ValueError("destination must end with '/' when syncing multiple source paths")
             destination_items: list[tuple[Path, str]] = []
             for source in sources:
                 source_prefix = source.name if len(sources) > 1 else None
@@ -1469,12 +1510,8 @@ def _run_sync(args: argparse.Namespace) -> int:
             drop_every_nth_data=args.drop_every_nth_data,
             drop_rate=max(0.0, min(1.0, args.drop_rate)),
             max_data_rate_bps=max(0, args.max_data_rate_bps),
-            midstream_repair_max_rounds_per_poll=max(
-                0, args.midstream_repair_max_rounds_per_poll
-            ),
-            midstream_repair_max_chunks_per_poll=max(
-                0, args.midstream_repair_max_chunks_per_poll
-            ),
+            midstream_repair_max_rounds_per_poll=max(0, args.midstream_repair_max_rounds_per_poll),
+            midstream_repair_max_chunks_per_poll=max(0, args.midstream_repair_max_chunks_per_poll),
             repair_duplicate_suppression_s=max(0.0, args.repair_duplicate_suppression_s),
             repair_queue_max_pending_requests=max(1, args.repair_queue_max_pending_requests),
             repair_worker_max_chunks_per_burst=max(1, args.repair_worker_max_chunks_per_burst),
@@ -1498,12 +1535,8 @@ def _run_sync(args: argparse.Namespace) -> int:
     dry_run_count = 0
     should_query_destination = bool(args.skip_unchanged)
     send_file_params = inspect.signature(sender.send_file).parameters
-    supports_sha256_override = (
-        "local_sha256_override" in send_file_params
-        or any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in send_file_params.values()
-        )
+    supports_sha256_override = "local_sha256_override" in send_file_params or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in send_file_params.values()
     )
 
     checksum_prefetch_lock = threading.Lock()
@@ -1527,9 +1560,7 @@ def _run_sync(args: argparse.Namespace) -> int:
         nonlocal checksum_prefetch_inflight
         while not checksum_prefetch_stop.is_set():
             with checksum_prefetch_cv:
-                while (
-                    not checksum_prefetch_queue and not checksum_prefetch_stop.is_set()
-                ):
+                while not checksum_prefetch_queue and not checksum_prefetch_stop.is_set():
                     checksum_prefetch_cv.wait(timeout=0.1)
                 if checksum_prefetch_stop.is_set():
                     break
@@ -1657,14 +1688,13 @@ def _run_sync(args: argparse.Namespace) -> int:
             return
         revisit_sender.config.enable_feedback = False
         revisit_sender.config.auto_feedback_discovery = True
-        revisit_sender._auto_feedback_active = bool(
-            getattr(sender, "_auto_feedback_active", False)
-        )
+        revisit_sender._auto_feedback_active = bool(getattr(sender, "_auto_feedback_active", False))
         revisit_sender._last_auto_uplink_activity_s = getattr(
             sender,
             "_last_auto_uplink_activity_s",
             None,
         )
+
     if args.open_loop_max_rounds < 0:
         print("sync error: --open-loop-max-rounds must be >= 0")
         return 2
@@ -1692,16 +1722,12 @@ def _run_sync(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
 
     collect_item_results = (
-        (not _open_loop_mode_active())
-        or args.dry_run
-        or args.open_loop_max_rounds > 0
+        (not _open_loop_mode_active()) or args.dry_run or args.open_loop_max_rounds > 0
     )
     item_results: list[dict[str, object]] | None = [] if collect_item_results else None
     total_items = sum(len(items) for _, items in sync_plans)
     revisit_enabled = (
-        (not feedback_forced_off)
-        and not args.dry_run
-        and args.revisit_incomplete_passes > 0
+        (not feedback_forced_off) and not args.dry_run and args.revisit_incomplete_passes > 0
     )
     revisit_queue: collections.deque[_RevisitEntry] = collections.deque()
     revisit_active_keys: set[tuple[str, str]] = set()
@@ -1778,19 +1804,23 @@ def _run_sync(args: argparse.Namespace) -> int:
                     revisit_active_keys.discard(revisit_key)
                 continue
             source_file = entry.source_file
-            result = sender_for_attempts.send_file(
-                file_path=source_file,
-                destination_host=destination_host,
-                destination_port=args.dest_port,
-                remote_name=remote_name,
-                stop_requested=lambda: should_stop,
-                transfer_id=transfer_id,
-                send_initial_data=False,
-                max_repair_rounds_override=args.revisit_max_rounds_per_pass,
-                max_feedback_seconds_override=0.0,
-                max_feedback_total_rounds_override=0,
-            )
-            status = "revisit-sent" if result.completed else "revisit-incomplete"
+            try:
+                result = sender_for_attempts.send_file(
+                    file_path=source_file,
+                    destination_host=destination_host,
+                    destination_port=args.dest_port,
+                    remote_name=remote_name,
+                    stop_requested=lambda: should_stop,
+                    transfer_id=transfer_id,
+                    send_initial_data=False,
+                    max_repair_rounds_override=args.revisit_max_rounds_per_pass,
+                    max_feedback_seconds_override=0.0,
+                    max_feedback_total_rounds_override=0,
+                )
+            except (OSError, ValueError) as exc:
+                print(f"ssync: revisit failed for {source_file}: {exc}", file=sys.stderr)
+                result = SendResult("", 0, completed=False, outcome="failed")
+            status = "revisit-sent" if _transmission_complete(result) else "revisit-incomplete"
             item_result = {
                 "status": status,
                 "source": str(source_file),
@@ -1800,6 +1830,7 @@ def _run_sync(args: argparse.Namespace) -> int:
                 "repaired": result.repaired_chunks,
                 "rounds": result.repair_rounds,
                 "completed": result.completed,
+                "outcome": _outcome(result),
                 "revisit_attempt": attempts,
             }
             if item_results is not None:
@@ -1809,12 +1840,19 @@ def _run_sync(args: argparse.Namespace) -> int:
                     f"[{status}] {source_file} -> {destination_host}:{remote_name} "
                     f"completed={result.completed} attempt={attempts}"
                 )
-            if result.completed:
+            if _transmission_complete(result):
                 with counters_lock:
                     sent_count += 1
                 completed_transfers += 1
                 with revisit_lock:
                     revisit_active_keys.discard(revisit_key)
+                continue
+            if _outcome(result) in {"failed", "cancelled", "hash_mismatch"}:
+                with counters_lock:
+                    failed += 1
+                with revisit_lock:
+                    revisit_active_keys.discard(revisit_key)
+                retired_incomplete_transfers += 1
                 continue
             made_feedback_progress = (
                 int(getattr(result, "repair_rounds", 0)) > 0
@@ -1878,6 +1916,8 @@ def _run_sync(args: argparse.Namespace) -> int:
                 else items
             )
             for source_file, remote_name in ordered_items:
+                if should_stop:
+                    break
                 remote_info = None
                 if should_query_destination:
                     try:
@@ -1939,21 +1979,19 @@ def _run_sync(args: argparse.Namespace) -> int:
                                 max_feedback_seconds_override=args.primary_feedback_max_seconds,
                                 max_feedback_total_rounds_override=args.primary_feedback_max_rounds,
                             )
-                    except PermissionError as exc:
+                    except (OSError, ValueError) as exc:
                         print(
-                            f'ssync: send_files failed to open "{source_file}": '
-                            f"{exc.strerror} ({exc.errno})",
+                            f'ssync: send_files failed to open "{source_file}": {exc}',
                             file=sys.stderr,
                         )
-                        skipped_count += 1
-                        continue
+                        result = SendResult("", 0, completed=False, outcome="failed")
                     finally:
                         with revisit_lock:
                             current_primary_revisit_key = None
                         _stop_revisit_worker()
-                    status = "sent" if result.completed else "incomplete"
-                    if not result.completed:
-                        if revisit_enabled:
+                    status = "sent" if _transmission_complete(result) else "incomplete"
+                    if not _transmission_complete(result):
+                        if revisit_enabled and _outcome(result) not in {"failed", "cancelled"}:
                             _enqueue_revisit(
                                 source_file=source_file,
                                 destination_host=destination_host,
@@ -1974,6 +2012,7 @@ def _run_sync(args: argparse.Namespace) -> int:
                         "repaired": result.repaired_chunks,
                         "rounds": result.repair_rounds,
                         "completed": result.completed,
+                        "outcome": _outcome(result),
                     }
                     if _open_loop_mode_active():
                         key = _retransmission_key(
@@ -2023,6 +2062,8 @@ def _run_sync(args: argparse.Namespace) -> int:
     if remaining_revisits:
         failed += remaining_revisits
 
+    if should_stop:
+        failed = max(1, failed)
     if failed:
         if args.json_output:
             print(
@@ -2043,7 +2084,7 @@ def _run_sync(args: argparse.Namespace) -> int:
             )
         else:
             print(f"sync completed with {failed} incomplete transfer(s)")
-        return 1
+        return 130 if should_stop else 1
     if args.json_output:
         print(
             json.dumps(
@@ -2088,16 +2129,41 @@ def _run_monitor(args: argparse.Namespace) -> int:
             output_dir=args.output_dir,
             refresh_interval_s=args.refresh_interval_s,
             monitor_ipc_socket=(
-                args.monitor_ipc_socket
-                or _default_monitor_ipc_socket_for_dir(args.output_dir)
+                args.monitor_ipc_socket or _default_monitor_ipc_socket_for_dir(args.output_dir)
             ),
         )
     except KeyboardInterrupt:
         return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
+    if argv == ["--version"]:
+        from importlib.metadata import version
+
+        print(f"ssync {version('ssync')}")
+        return 0
+    if argv and argv[0] == "config":
+        command = argv[1] if len(argv) > 1 else "sync"
+        defaults = load_cli_config_defaults(command)
+        parser = (
+            _build_ssyncd_parser(defaults)
+            if command in {"server", "ssyncd"}
+            else _build_rsync_parser(defaults)
+            if command == "sync"
+            else _build_parser(defaults)
+        )
+        selected = parser
+        if command not in {"server", "ssyncd", "sync"}:
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    selected = action.choices[command]
+                    break
+        values = {
+            a.dest: a.default for a in selected._actions if a.dest != "help" and a.option_strings
+        }
+        print(json.dumps(values, default=str, indent=2, sort_keys=True))
+        return 0
     if argv and argv[0] == "sync":
         print("sync error: 'ssync sync' is deprecated; use 'ssync <sources> <destination>'")
         return 2
@@ -2132,17 +2198,35 @@ def main(argv: list[str] | None = None) -> int:
     return 1
 
 
-def ssyncd_main(argv: list[str] | None = None) -> int:
+def _ssyncd_main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     try:
         config_defaults = load_cli_config_defaults("ssyncd")
     except ValueError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    if argv == ["--version"]:
+        return _main(["--version"])
     parser = _build_ssyncd_parser(config_defaults)
     args = parser.parse_args(argv)
     _configure_logging(args.log_level)
     return _run_server(args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except (OSError, ValueError) as exc:
+        print(f"ssync: {exc}", file=sys.stderr)
+        return 2
+
+
+def ssyncd_main(argv: list[str] | None = None) -> int:
+    try:
+        return _ssyncd_main(argv)
+    except (OSError, ValueError) as exc:
+        print(f"ssyncd: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

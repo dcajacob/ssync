@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import logging
 import mmap
 import os
 import queue as queue_mod
-import shutil
+import re
 import socket
 import stat
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -29,6 +32,7 @@ from .frames import (
 from .manifest import TransferManifest
 from .output_dir import clear_output_dir, consume_clear_request
 from .ranges import ChunkTracker, limit_ranges_to_chunk_budget, summarize_ranges
+from .storage import STATE_DIR, ReceiverStorage, payload_parts
 from .types import (
     DEFAULT_SOCKET_TIMEOUT,
     TRANSFER_ID_SIZE,
@@ -46,6 +50,8 @@ LOGGER = logging.getLogger(__name__)
 _COMPLETED_HASH_CACHE_MAX_ENTRIES = 4096
 _REPAIR_PROGRESS_EARLY_RELEASE_RATIO = 0.75
 _MONITOR_IPC_MIN_UPDATE_INTERVAL_S = 0.05
+
+
 @dataclass(slots=True)
 class _TransferStateData:
     manifest: TransferManifest
@@ -65,6 +71,7 @@ class _TransferStateData:
     received_count_at_last_request: int = 0
     requested_chunks_at_last_request: int = 0
     last_activity_s: float = 0.0
+    last_activity_wall_s: float = 0.0
     last_data_s: float = 0.0
     mapped_stream: BinaryIO | None = None
     mapped_file: mmap.mmap | None = None
@@ -94,26 +101,31 @@ class SpaceSyncReceiver:
         self.bind_host = bind_host
         self.bind_port = bind_port
         self.config = config
+        self._storage = ReceiverStorage(config.output_dir)
+        self._root_lock: BinaryIO | None = None
+        self._rx_sock: socket.socket | None = None
+        self.failure: BaseException | None = None
+        self.rejected_packets = 0
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
         self._transfers: dict[bytes, _TransferStateData] = {}
         self._transfer_ids_by_signature: dict[tuple[int, int, bytes, str], bytes] = {}
-        self._completed: list[ReceivedTransferInfo] = []
+        self._completed: deque[ReceivedTransferInfo] = deque(maxlen=1024)
         self._thread: threading.Thread | None = None
         self._maintenance_thread: threading.Thread | None = None
         self._finalize_thread: threading.Thread | None = None
         self._finalize_queue: queue_mod.Queue[
             tuple[socket.socket, _TransferStateData, list[tuple[int, int]]]
         ] = queue_mod.Queue()
-        self._send_queue: queue_mod.Queue[
-            tuple[bytes, tuple[str, int]]
-        ] = queue_mod.Queue(maxsize=4096)
+        self._send_queue: queue_mod.Queue[tuple[bytes, tuple[str, int]]] = queue_mod.Queue(
+            maxsize=4096
+        )
         self._send_thread: threading.Thread | None = None
         self._repair_timer_thread: threading.Thread | None = None
         self._tx_sock: socket.socket | None = None
         self._journal_dirty = False
         self._last_journal_flush_s = 0.0
-        self._completed_hash_cache: dict[Path, tuple[int, int, bytes]] = {}
+        self._completed_hash_cache: dict[Path, tuple[tuple[int, ...], bytes]] = {}
         self._pending_pre_metadata: dict[bytes, _PendingPreMetadata] = {}
         self._pending_pre_metadata_total_bytes = 0
         self._monitor_ipc_send_sock: socket.socket | None = None
@@ -127,7 +139,30 @@ class SpaceSyncReceiver:
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
         if self._thread and self._thread.is_alive():
             return
-        self._load_journal()
+        self._stop_event.clear()
+        self.failure = None
+        try:
+            try:
+                self._root_lock = self._storage.open(
+                    f"{STATE_DIR}/receiver.lock", "xb", internal=True
+                )
+            except FileExistsError:
+                self._root_lock = self._storage.open(
+                    f"{STATE_DIR}/receiver.lock", "r+b", internal=True
+                )
+            fcntl.flock(self._root_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._rx_sock.bind((self.bind_host, self.bind_port))
+            self.bind_port = self._rx_sock.getsockname()[1]
+            self._load_journal()
+        except BaseException:
+            if self._rx_sock is not None:
+                self._rx_sock.close()
+                self._rx_sock = None
+            if self._root_lock is not None:
+                self._root_lock.close()
+                self._root_lock = None
+            raise
         LOGGER.info(
             (
                 "receiver start bind=%s:%d feedback=%s periodic=%.3fs "
@@ -156,15 +191,15 @@ class SpaceSyncReceiver:
             self.config.pre_metadata_max_pending_transfers,
             self.config.pre_metadata_ttl_s,
         )
-        self._thread = threading.Thread(target=self.run, daemon=True)
+        self._thread = threading.Thread(target=lambda: self._supervise(self.run), daemon=True)
         self._thread.start()
         self._maintenance_thread = threading.Thread(
-            target=self._run_maintenance_loop,
+            target=lambda: self._supervise(self._run_maintenance_loop),
             daemon=True,
         )
         self._maintenance_thread.start()
         self._finalize_thread = threading.Thread(
-            target=self._run_finalize_worker,
+            target=lambda: self._supervise(self._run_finalize_worker),
             name="ssync-finalize-worker",
             daemon=True,
         )
@@ -172,27 +207,35 @@ class SpaceSyncReceiver:
         self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._tx_sock.setblocking(False)
         self._send_thread = threading.Thread(
-            target=self._run_send_worker,
+            target=lambda: self._supervise(self._run_send_worker),
             name="ssync-send-worker",
             daemon=True,
         )
         self._send_thread.start()
         if self.config.enable_feedback and self.config.periodic_repair_request_s > 0:
             self._repair_timer_thread = threading.Thread(
-                target=self._run_repair_timer,
+                target=lambda: self._supervise(self._run_repair_timer),
                 name="ssync-repair-timer",
                 daemon=True,
             )
             self._repair_timer_thread.start()
 
+    def _supervise(self, worker: Callable[[], None]) -> None:
+        try:
+            worker()
+        except Exception as exc:
+            self.failure = exc
+            LOGGER.exception("receiver worker failed")
+            self._stop_event.set()
+
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread:
-            self._thread.join(timeout=2.0)
+            self._thread.join()
         if self._maintenance_thread:
-            self._maintenance_thread.join(timeout=2.0)
+            self._maintenance_thread.join()
         if self._finalize_thread:
-            self._finalize_thread.join(timeout=5.0)
+            self._finalize_thread.join()
         if self._repair_timer_thread:
             self._repair_timer_thread.join(timeout=2.0)
         if self._send_thread:
@@ -203,28 +246,39 @@ class SpaceSyncReceiver:
             except OSError:
                 pass
             self._tx_sock = None
-        with self._lock:
-            for transfer in self._transfers.values():
-                self._close_transfer_mmap(transfer)
-            self._flush_journal_locked(force=True)
+        try:
+            with self._lock:
+                for transfer in self._transfers.values():
+                    self._close_transfer_mmap(transfer)
+                self._flush_journal_locked(force=True)
+        finally:
+            if self._root_lock is not None:
+                self._root_lock.close()
+                self._root_lock = None
         if self._monitor_ipc_send_sock is not None:
             try:
                 self._monitor_ipc_send_sock.close()
             except OSError:
                 pass
             self._monitor_ipc_send_sock = None
+        if self._rx_sock is not None:
+            self._rx_sock.close()
+            self._rx_sock = None
+        if self._root_lock is not None:
+            self._root_lock.close()
+            self._root_lock = None
         LOGGER.info("receiver stopped bind=%s:%d", self.bind_host, self.bind_port)
 
     def run(self) -> None:
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        assert self._rx_sock is not None
+        with self._rx_sock as sock:
             if self.config.socket_rcvbuf_bytes > 0:
                 sock.setsockopt(
                     socket.SOL_SOCKET,
                     socket.SO_RCVBUF,
                     self.config.socket_rcvbuf_bytes,
                 )
-            sock.bind((self.bind_host, self.bind_port))
             sock.settimeout(DEFAULT_SOCKET_TIMEOUT)
             if self.config.socket_rcvbuf_bytes > 0:
                 effective = int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
@@ -248,7 +302,11 @@ class SpaceSyncReceiver:
                     continue
                 if frame.frame_type is None:
                     continue
-                self._handle_frame(sock, frame.frame_type, frame.payload, source_addr)
+                try:
+                    self._handle_frame(sock, frame.frame_type, frame.payload, source_addr)
+                except (ValueError, OSError, OverflowError):
+                    self.rejected_packets += 1
+                    LOGGER.debug("rejected packet or per-transfer I/O failure", exc_info=True)
 
     def _run_maintenance_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -257,9 +315,22 @@ class SpaceSyncReceiver:
             with self._lock:
                 active_transfers = list(self._transfers.values())
                 self._evict_expired_pre_metadata_locked()
+                self._expire_incomplete_locked()
                 self._flush_journal_locked(force=False)
                 for transfer in active_transfers:
                     self._flush_transfer_mmap(transfer, force=False)
+
+    def _expire_incomplete_locked(self) -> None:
+        for transfer_id, transfer in list(self._transfers.items()):
+            if (
+                not transfer.finalized
+                and transfer.tracker.missing_ranges()
+                and time.time() - transfer.last_activity_wall_s > self.config.incomplete_retention_s
+            ):
+                self._close_transfer_mmap(transfer)
+                self._storage.unlink(str(transfer.part_path.relative_to(self.config.output_dir)))
+                self._remove_transfer_locked(transfer_id)
+                self._mark_journal_dirty_locked()
 
     def _handle_frame(
         self,
@@ -275,7 +346,11 @@ class SpaceSyncReceiver:
                 return
             if self._maybe_handle_file_info_query(sock, manifest, source_addr):
                 return
-            self._prepare_transfer(sock, manifest, source_addr)
+            try:
+                self._prepare_transfer(sock, manifest, source_addr)
+            except (OSError, ValueError, OverflowError):
+                self.rejected_packets += 1
+                LOGGER.debug("metadata rejected", exc_info=True)
             return
         if frame_type == FrameType.DATA:
             try:
@@ -301,6 +376,7 @@ class SpaceSyncReceiver:
                     return
                 transfer.source_addr = source_addr
                 transfer.last_activity_s = time.monotonic()
+                transfer.last_activity_wall_s = time.time()
                 transfer.last_beacon_rx_s = transfer.last_activity_s
                 transfer.last_sender_peer_age_ms = peer_age
                 self._mark_journal_dirty_locked()
@@ -312,6 +388,17 @@ class SpaceSyncReceiver:
             return
 
     def _prepare_transfer(
+        self, sock: socket.socket, manifest: TransferManifest, source_addr: tuple[str, int]
+    ) -> None:
+        with self._lock:
+            existing = self._transfers.get(manifest.transfer_id)
+            if existing is not None and self._manifest_signature(
+                existing.manifest
+            ) != self._manifest_signature(manifest):
+                return
+            self._prepare_transfer_locked(sock, manifest, source_addr)
+
+    def _prepare_transfer_locked(
         self,
         sock: socket.socket,
         manifest: TransferManifest,
@@ -320,7 +407,8 @@ class SpaceSyncReceiver:
         final_path = self._safe_destination_path(manifest.file_name)
         if final_path is None:
             return
-        final_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._admit_manifest(manifest):
+            return
         if self._is_matching_completed_file(final_path, manifest):
             if self.config.enable_feedback:
                 self._sendto_best_effort(
@@ -342,15 +430,14 @@ class SpaceSyncReceiver:
                 final_path,
             )
             return
-        part_path = self.config.output_dir / f".{manifest.transfer_id.hex()}.part"
+        part_path = self.config.output_dir / STATE_DIR / f".{manifest.transfer_id.hex()}.part"
         buffered_chunks: list[tuple[int, bytes]] = []
         transfer_to_finalize: _TransferStateData | None = None
         with self._lock:
             existing = self._transfers.get(manifest.transfer_id)
             if existing is not None:
-                if (
-                    self._manifest_signature(existing.manifest)
-                    != self._manifest_signature(manifest)
+                if self._manifest_signature(existing.manifest) != self._manifest_signature(
+                    manifest
                 ):
                     # Collision policy: ignore conflicting manifest for same transfer ID.
                     return
@@ -362,19 +449,18 @@ class SpaceSyncReceiver:
             resumed = self._find_transfer_by_manifest_locked(manifest)
             if resumed is not None:
                 previous_transfer_id, transfer = resumed
+                if transfer.finalized:
+                    return
                 if previous_transfer_id != manifest.transfer_id:
                     self._remove_transfer_locked(previous_transfer_id)
                     transfer.manifest = manifest
                     self._transfers[manifest.transfer_id] = transfer
-                    self._transfer_ids_by_signature[
-                        self._manifest_signature(transfer.manifest)
-                    ] = manifest.transfer_id
+                    self._transfer_ids_by_signature[self._manifest_signature(transfer.manifest)] = (
+                        manifest.transfer_id
+                    )
                     self._mark_journal_dirty_locked()
                     LOGGER.debug(
-                        (
-                            "transfer_id=%s resumed_from_transfer_id=%s "
-                            "file=%s received=%d/%d"
-                        ),
+                        ("transfer_id=%s resumed_from_transfer_id=%s file=%s received=%d/%d"),
                         manifest.transfer_id.hex(),
                         previous_transfer_id.hex(),
                         manifest.file_name,
@@ -385,10 +471,27 @@ class SpaceSyncReceiver:
                 transfer.reply_addr = self._reply_addr_for(manifest, source_addr)
                 self._maybe_advertise_receiver_state(sock, transfer)
                 self._publish_transfer_update_locked(transfer, force=True)
+                buffered = self._pop_pre_metadata_buffer_locked(manifest.transfer_id)
+                for index, data in buffered:
+                    self._accept_data(sock, manifest.transfer_id, index, data, source_addr)
                 return
-            if not part_path.exists():
-                with part_path.open("wb") as stream:
-                    stream.truncate(manifest.file_size)
+            if any(t.final_path == final_path for t in self._transfers.values()):
+                return
+            if (
+                len(self._transfers) >= self.config.max_active_transfers
+                or sum(t.manifest.file_size for t in self._transfers.values()) + manifest.file_size
+                > self.config.max_active_allocation_bytes
+            ):
+                self.rejected_packets += 1
+                return
+            relative_part = str(part_path.relative_to(self.config.output_dir))
+            # Orphaned staging files are never trusted as received data.
+            try:
+                stream = self._storage.open(relative_part, "xb", internal=True)
+            except FileExistsError:
+                stream = self._storage.open(relative_part, "r+b", internal=True)
+            with stream:
+                stream.truncate(manifest.file_size)
             reply = self._reply_addr_for(manifest, source_addr)
             self._transfers[manifest.transfer_id] = _TransferStateData(
                 manifest=manifest,
@@ -398,6 +501,7 @@ class SpaceSyncReceiver:
                 source_addr=source_addr,
                 reply_addr=reply,
                 last_activity_s=time.monotonic(),
+                last_activity_wall_s=time.time(),
             )
             self._transfer_ids_by_signature[self._manifest_signature(manifest)] = (
                 manifest.transfer_id
@@ -458,6 +562,9 @@ class SpaceSyncReceiver:
             int(MetadataType.FILE_INFO_QUERY_INCLUDE_CHECKSUM)
         )
         query_token = manifest.metadata.get(int(MetadataType.FILE_INFO_QUERY_TOKEN))
+        if query_token is not None and len(query_token) > 255:
+            self.rejected_packets += 1
+            return True
         try:
             remote_path = path_raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -544,59 +651,54 @@ class SpaceSyncReceiver:
             return None
         return transfer_id, transfer
 
+    @staticmethod
+    def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
     def _is_matching_completed_file(self, final_path: Path, manifest: TransferManifest) -> bool:
-        if not final_path.exists() or not final_path.is_file():
-            self._completed_hash_cache.pop(final_path, None)
-            return False
         try:
-            stat_result = final_path.stat()
-            if stat_result.st_size != manifest.file_size:
-                return False
-            cached = self._completed_hash_cache.get(final_path)
-            if cached is not None:
-                cached_size, cached_mtime_ns, cached_sha = cached
-                if (
-                    cached_size == stat_result.st_size
-                    and cached_mtime_ns == stat_result.st_mtime_ns
-                    and cached_sha == manifest.sha256
-                ):
+            relative = str(final_path.relative_to(self.config.output_dir))
+            with self._storage.open(relative) as stream:
+                before = os.fstat(stream.fileno())
+                if before.st_size != manifest.file_size:
+                    return False
+                identity = self._file_identity(before)
+                if self._completed_hash_cache.get(final_path) == (identity, manifest.sha256):
                     return True
-            # Size matches but no cache hit. Prefer size+mtime as a fast
-            # proxy to avoid blocking the main receive thread with a full
-            # SHA-256 read. Fall back to full hash only when mtime is
-            # unavailable (e.g. tests, legacy senders).
-            source_mtime_raw = manifest.metadata.get(int(MetadataType.SOURCE_MTIME_NS))
-            if source_mtime_raw is not None and len(source_mtime_raw) == 8:
-                source_mtime_ns = int.from_bytes(source_mtime_raw, "big")
-                if stat_result.st_mtime_ns == source_mtime_ns:
-                    return True
-                return False
-            digest = hashlib.sha256()
-            with final_path.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            if digest.digest() != manifest.sha256:
-                return False
-            self._completed_hash_cache[final_path] = (
-                stat_result.st_size,
-                stat_result.st_mtime_ns,
-                manifest.sha256,
-            )
-            self._trim_completed_hash_cache()
-            return True
-        except OSError:
+                digest = self._hash_stream(stream)
+                if identity != self._file_identity(os.fstat(stream.fileno())):
+                    return False
+                if digest != manifest.sha256:
+                    return False
+                self._completed_hash_cache[final_path] = (identity, digest)
+                self._trim_completed_hash_cache()
+                return True
+        except (OSError, ValueError):
+            self._completed_hash_cache.pop(final_path, None)
             return False
 
     def _safe_destination_path(self, file_name: str) -> Path | None:
-        relative_path = Path(file_name)
-        if relative_path.is_absolute():
+        try:
+            parts = payload_parts(file_name)
+            # Validate existing parents; all actual operations repeat no-follow traversal.
+            try:
+                with self._storage.parent(file_name):
+                    pass
+            except FileNotFoundError:
+                pass
+            return self.config.output_dir.joinpath(*parts)
+        except (OSError, ValueError):
             return None
-        filtered_parts = [part for part in relative_path.parts if part not in ("", ".")]
-        if not filtered_parts:
-            return None
-        if any(part == ".." for part in filtered_parts):
-            return None
-        return self.config.output_dir / Path(*filtered_parts)
+
+    def _admit_manifest(self, manifest: TransferManifest) -> bool:
+        return (
+            0 <= manifest.file_size <= self.config.max_file_size_bytes
+            and 1 <= manifest.chunk_size <= 65475
+            and len(manifest.sha256) == 32
+            and len(manifest.transfer_id) == TRANSFER_ID_SIZE
+            and manifest.total_chunks
+            == (manifest.file_size + manifest.chunk_size - 1) // manifest.chunk_size
+        )
 
     @staticmethod
     def _reply_addr_for(
@@ -631,16 +733,26 @@ class SpaceSyncReceiver:
                 return
             if transfer.done or transfer.finalized:
                 return
-            if chunk_index >= transfer.manifest.total_chunks:
+            if source_addr is not None and source_addr[0] != transfer.source_addr[0]:
+                return
+            if not 0 <= chunk_index < transfer.manifest.total_chunks:
                 return
             chunk_start = chunk_index * transfer.manifest.chunk_size
-            if chunk_start + len(payload) > transfer.manifest.file_size:
+            expected = min(transfer.manifest.chunk_size, transfer.manifest.file_size - chunk_start)
+            if len(payload) != expected:
+                self.rejected_packets += 1
                 return
+            if any(start <= chunk_index < end for start, end in transfer.tracker.received_ranges()):
+                return  # first valid chunk wins; duplicate bytes cannot overwrite it
             if transfer.mapped_file is not None:
                 transfer.mapped_file[chunk_start : chunk_start + len(payload)] = payload
                 transfer.mmap_dirty = True
             else:
-                with transfer.part_path.open("r+b") as stream:
+                with self._storage.open(
+                    str(transfer.part_path.relative_to(self.config.output_dir)),
+                    "r+b",
+                    internal=True,
+                ) as stream:
                     stream.seek(chunk_start)
                     stream.write(payload)
             changed = transfer.tracker.add(chunk_index)
@@ -648,6 +760,7 @@ class SpaceSyncReceiver:
                 transfer.backfill_chunks += 1
             now_data = time.monotonic()
             transfer.last_activity_s = now_data
+            transfer.last_activity_wall_s = time.time()
             transfer.last_data_s = now_data
             if chunk_index > transfer.highest_chunk_seen:
                 transfer.highest_chunk_seen = chunk_index
@@ -673,10 +786,9 @@ class SpaceSyncReceiver:
         if finalize_transfer is not None and finalize_missing_ranges is not None:
             self._queue_finalization(sock, finalize_transfer, finalize_missing_ranges)
 
-
     def _send_repair_request(
         self,
-        sock: socket.socket,
+        sock: socket.socket | None,
         transfer: _TransferStateData,
         missing_ranges: list[tuple[int, int]],
         *,
@@ -710,10 +822,7 @@ class SpaceSyncReceiver:
         transfer.received_count_at_last_request = transfer.tracker.received_count()
         transfer.requested_chunks_at_last_request = requested_chunks
         LOGGER.debug(
-            (
-                "transfer_id=%s sent_%s_repair_request missing=%s "
-                "requested_received=%d/%d"
-            ),
+            ("transfer_id=%s sent_%s_repair_request missing=%s requested_received=%d/%d"),
             transfer_id_hex,
             "periodic" if periodic else "on_demand",
             summarize_ranges(missing_ranges),
@@ -783,7 +892,7 @@ class SpaceSyncReceiver:
 
     def _maybe_send_periodic_repair_request(
         self,
-        sock: socket.socket,
+        sock: socket.socket | None,
         transfer: _TransferStateData,
     ) -> None:
         if not self.config.enable_feedback:
@@ -836,7 +945,9 @@ class SpaceSyncReceiver:
         sent = self._sendto_best_effort(
             sock,
             encode_beacon(
-                BeaconRole.RECEIVER, transfer.manifest.transfer_id, peer_age,
+                BeaconRole.RECEIVER,
+                transfer.manifest.transfer_id,
+                peer_age,
             ),
             self._effective_reply_addr(transfer),
             reason="receiver_beacon",
@@ -857,7 +968,9 @@ class SpaceSyncReceiver:
             return
         stream: BinaryIO | None = None
         try:
-            stream = transfer.part_path.open("r+b")
+            stream = self._storage.open(
+                str(transfer.part_path.relative_to(self.config.output_dir)), "r+b", internal=True
+            )
             transfer.mapped_file = mmap.mmap(stream.fileno(), transfer.manifest.file_size)
             transfer.mapped_stream = stream
             transfer.last_mmap_flush_s = time.monotonic()
@@ -964,10 +1077,13 @@ class SpaceSyncReceiver:
         with self._lock:
             if transfer.finalized:
                 return
-            if self.config.transfer_inactivity_timeout_s <= 0:
+            if self.config.transfer_inactivity_timeout_s <= 0 and transfer.tracker.missing_ranges():
                 return
             inactivity_s = time.monotonic() - transfer.last_activity_s
-            if inactivity_s < self.config.transfer_inactivity_timeout_s:
+            if (
+                inactivity_s < self.config.transfer_inactivity_timeout_s
+                and transfer.tracker.missing_ranges()
+            ):
                 return
             missing_ranges = transfer.tracker.missing_ranges()
             transfer_id_hex = transfer.manifest.transfer_id.hex()
@@ -1002,7 +1118,7 @@ class SpaceSyncReceiver:
                 sock, transfer, missing_ranges = self._finalize_queue.get(timeout=0.5)
             except queue_mod.Empty:
                 continue
-            self._finalize_transfer_impl(sock, transfer, missing_ranges)
+            self._finish_safely(sock, transfer, missing_ranges)
 
     def _queue_finalization(
         self,
@@ -1020,7 +1136,26 @@ class SpaceSyncReceiver:
         if self._finalize_thread is not None and self._finalize_thread.is_alive():
             self._finalize_queue.put((sock, transfer, missing_ranges))
         else:
-            self._finalize_transfer_impl(sock, transfer, missing_ranges)
+            self._finish_safely(sock, transfer, missing_ranges)
+
+    def _finish_safely(
+        self,
+        sock: socket.socket,
+        transfer: _TransferStateData,
+        missing_ranges: list[tuple[int, int]],
+    ) -> None:
+        with self._lock:
+            if self._transfers.get(transfer.manifest.transfer_id) is not transfer:
+                return
+            try:
+                self._finalize_transfer_impl(sock, transfer, missing_ranges)
+            except (OSError, ValueError):
+                # Preserve the full journal record for a subsequent retry/restart.
+                transfer.finalized = False
+                transfer.done = False
+                transfer.last_activity_s = time.monotonic()
+                self._mark_journal_dirty_locked()
+                LOGGER.warning("publication failed; retaining resumable transfer", exc_info=True)
 
     def _finalize_transfer_impl(
         self,
@@ -1043,43 +1178,35 @@ class SpaceSyncReceiver:
             keep_part_files = self.config.keep_part_files_on_complete
         state = TransferState.INCOMPLETE
         hash_mismatch = False
-        cache_entry: tuple[int, int, bytes] | None = None
         if not missing_ranges:
             actual_hash = self._stream_file_sha256(part_path)
             if actual_hash == expected_sha256:
-                state = TransferState.COMPLETE
-                if keep_part_files:
-                    temp_final_path = (
-                        final_path.parent
-                        / (
-                            f".{final_path.name}."
-                            f"{transfer_id_hex}.tmp"
-                        )
-                    )
-                    try:
-                        os.link(part_path, temp_final_path)
-                    except OSError:
-                        shutil.copyfile(part_path, temp_final_path)
-                    temp_final_path.replace(final_path)
-                else:
-                    part_path.replace(final_path)
+                relative_part = str(part_path.relative_to(self.config.output_dir))
                 if source_mtime is not None and len(source_mtime) == 8:
-                    mtime_ns = int.from_bytes(source_mtime, "big")
-                    os.utime(final_path, ns=(mtime_ns, mtime_ns))
-                try:
-                    updated_stat = final_path.stat()
-                    cache_entry = (
-                        updated_stat.st_size,
-                        updated_stat.st_mtime_ns,
-                        expected_sha256,
+                    with self._storage.open(relative_part, "r+b", internal=True) as stream:
+                        mtime_ns = int.from_bytes(source_mtime, "big")
+                        os.utime(stream.fileno(), ns=(mtime_ns, mtime_ns))
+                # Private hard link preserves staging through publication/journal commit.
+                temporary = f"{STATE_DIR}/.{transfer_id_hex}.tmp"
+                with self._storage.parent(relative_part, internal=True) as (fd, name):
+                    try:
+                        os.unlink(f".{transfer_id_hex}.tmp", dir_fd=fd)
+                    except FileNotFoundError:
+                        pass
+                    os.link(
+                        name,
+                        f".{transfer_id_hex}.tmp",
+                        src_dir_fd=fd,
+                        dst_dir_fd=fd,
+                        follow_symlinks=False,
                     )
-                except OSError:
-                    cache_entry = None
+                self._storage.replace(temporary, file_name)
+                state = TransferState.COMPLETE
             else:
                 hash_mismatch = True
                 state = TransferState.HASH_MISMATCH
                 try:
-                    part_path.unlink(missing_ok=True)
+                    self._storage.unlink(str(part_path.relative_to(self.config.output_dir)))
                 except OSError:
                     LOGGER.warning(
                         "transfer_id=%s failed_to_remove_hash_mismatch_part=%s",
@@ -1088,11 +1215,8 @@ class SpaceSyncReceiver:
                     )
         with self._lock:
             transfer.done = state == TransferState.COMPLETE
-            if cache_entry is not None:
-                self._completed_hash_cache[final_path] = cache_entry
-                self._trim_completed_hash_cache()
-            elif state != TransferState.COMPLETE:
-                self._completed_hash_cache.pop(final_path, None)
+            transfer.hash_mismatch = hash_mismatch
+            self._completed_hash_cache.pop(final_path, None)
             info = ReceivedTransferInfo(
                 transfer_id_hex=transfer_id_hex,
                 file_name=file_name,
@@ -1100,10 +1224,12 @@ class SpaceSyncReceiver:
                 missing_ranges=missing_ranges,
                 hash_mismatch=hash_mismatch,
             )
-            self._completed.append(info)
-            self._remove_transfer_locked(transfer_id)
             self._mark_journal_dirty_locked()
             self._flush_journal_locked(force=True)
+            self._completed.append(info)
+            self._remove_transfer_locked(transfer_id)
+        if state == TransferState.COMPLETE and not keep_part_files:
+            self._storage.unlink(str(part_path.relative_to(self.config.output_dir)))
         LOGGER.info(
             "transfer finalize transfer_id=%s state=%s missing=%s hash_mismatch=%s",
             transfer_id_hex,
@@ -1142,7 +1268,7 @@ class SpaceSyncReceiver:
             return
         if self.config.pre_metadata_max_pending_bytes_per_transfer <= 0:
             return
-        if chunk_index < 0:
+        if chunk_index < 0 or not payload or len(payload) > 65475:
             return
         if len(payload) > self.config.pre_metadata_max_pending_bytes_per_transfer:
             return
@@ -1151,21 +1277,27 @@ class SpaceSyncReceiver:
         if pending is None:
             self._evict_expired_pre_metadata_locked()
             while (
-                len(self._pending_pre_metadata)
-                >= self.config.pre_metadata_max_pending_transfers
+                len(self._pending_pre_metadata) >= self.config.pre_metadata_max_pending_transfers
                 and self._pending_pre_metadata
             ):
                 self._evict_oldest_pre_metadata_locked()
             pending = _PendingPreMetadata(chunks={}, last_update_s=now)
             self._pending_pre_metadata[transfer_id] = pending
         previous = pending.chunks.get(chunk_index)
-        projected_transfer_bytes = pending.buffered_bytes + len(payload) - (
-            len(previous) if previous is not None else 0
+        if previous is None and (
+            len(pending.chunks) >= 4096
+            or sum(len(item.chunks) for item in self._pending_pre_metadata.values()) >= 65536
+        ):
+            return
+        projected_transfer_bytes = (
+            pending.buffered_bytes + len(payload) - (len(previous) if previous is not None else 0)
         )
         if projected_transfer_bytes > self.config.pre_metadata_max_pending_bytes_per_transfer:
             return
-        projected_total = self._pending_pre_metadata_total_bytes + len(payload) - (
-            len(previous) if previous is not None else 0
+        projected_total = (
+            self._pending_pre_metadata_total_bytes
+            + len(payload)
+            - (len(previous) if previous is not None else 0)
         )
         while (
             projected_total > self.config.pre_metadata_max_pending_bytes
@@ -1174,8 +1306,10 @@ class SpaceSyncReceiver:
             if len(self._pending_pre_metadata) == 1 and transfer_id in self._pending_pre_metadata:
                 return
             self._evict_oldest_pre_metadata_locked()
-            projected_total = self._pending_pre_metadata_total_bytes + len(payload) - (
-                len(previous) if previous is not None else 0
+            projected_total = (
+                self._pending_pre_metadata_total_bytes
+                + len(payload)
+                - (len(previous) if previous is not None else 0)
             )
         pending.chunks[chunk_index] = payload
         pending.buffered_bytes = projected_transfer_bytes
@@ -1228,7 +1362,7 @@ class SpaceSyncReceiver:
             )
 
     def _journal_path(self) -> Path:
-        return self.config.output_dir / ".ssync-journal.json"
+        return self.config.output_dir / STATE_DIR / "journal.json"
 
     def _monitor_ipc_socket_path(self) -> Path | None:
         return self.config.monitor_ipc_socket
@@ -1351,39 +1485,21 @@ class SpaceSyncReceiver:
         )
 
     def _maybe_handle_clear_request(self) -> None:
-        if not consume_clear_request(self.config.output_dir):
-            return
         with self._lock:
-            active_ids = [transfer.manifest.transfer_id.hex() for transfer in self._transfers.values()]
+            if not consume_clear_request(self.config.output_dir):
+                return
             for transfer in self._transfers.values():
                 self._close_transfer_mmap(transfer)
+                self._storage.unlink(str(transfer.part_path.relative_to(self.config.output_dir)))
             self._transfers.clear()
             self._transfer_ids_by_signature.clear()
             self._completed.clear()
             self._completed_hash_cache.clear()
             self._pending_pre_metadata.clear()
             self._pending_pre_metadata_total_bytes = 0
-            self._journal_dirty = False
-            self._last_journal_flush_s = 0.0
-        while True:
-            try:
-                self._finalize_queue.get_nowait()
-            except queue_mod.Empty:
-                break
-        try:
             clear_output_dir(self.config.output_dir)
-        except ValueError:
-            return
-        with self._lock:
             self._mark_journal_dirty_locked()
             self._flush_journal_locked(force=True)
-        for transfer_id_hex in active_ids:
-            self._publish_transfer_terminal_event(
-                transfer_id_hex=transfer_id_hex,
-                state="CLEARED",
-                missing_ranges=[],
-            )
-        LOGGER.info("receiver state cleared output_dir=%s", self.config.output_dir)
 
     def _manifest_signature(self, manifest: TransferManifest) -> tuple[int, int, bytes, str]:
         return (
@@ -1396,11 +1512,14 @@ class SpaceSyncReceiver:
     def _save_journal_locked(self) -> None:
         records: list[dict[str, object]] = []
         for transfer_id, transfer in self._transfers.items():
-            if transfer.finalized:
+            if transfer.done or transfer.hash_mismatch:
                 continue
+            self._flush_transfer_mmap(transfer, force=True)
             records.append(
                 {
                     "transfer_id_hex": transfer_id.hex(),
+                    "finalizing": transfer.finalized,
+                    "last_activity_wall_s": transfer.last_activity_wall_s,
                     "manifest": {
                         "file_name": transfer.manifest.file_name,
                         "file_size": transfer.manifest.file_size,
@@ -1418,16 +1537,14 @@ class SpaceSyncReceiver:
                     "highest_chunk_seen": transfer.highest_chunk_seen,
                     "last_chunk_seen": transfer.last_chunk_seen,
                     "source_addr": [transfer.source_addr[0], transfer.source_addr[1]],
+                    "reply_addr": list(self._effective_reply_addr(transfer)),
                     "last_beacon_tx_s": transfer.last_beacon_s,
                     "last_beacon_rx_s": transfer.last_beacon_rx_s,
                     "last_sender_peer_age_ms": transfer.last_sender_peer_age_ms,
                     "backfill_chunks": transfer.backfill_chunks,
                 }
             )
-        journal_path = self._journal_path()
-        temp_path = journal_path.with_suffix(".json.tmp")
-        temp_path.write_text(json.dumps({"transfers": records}, indent=2), encoding="utf-8")
-        temp_path.replace(journal_path)
+        self._storage.write_journal(json.dumps({"transfers": records}).encode())
 
     def _mark_journal_dirty_locked(self) -> None:
         self._journal_dirty = True
@@ -1448,11 +1565,15 @@ class SpaceSyncReceiver:
 
     def _load_journal(self) -> None:
         journal_path = self._journal_path()
+        relative_journal = f"{STATE_DIR}/journal.json"
         if not journal_path.exists():
-            return
+            relative_journal = ".ssync-journal.json"
         try:
-            raw = json.loads(journal_path.read_text(encoding="utf-8"))
+            with self._storage.open(relative_journal, internal=True) as stream:
+                raw = json.load(stream)
         except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
             return
         transfers_raw = raw.get("transfers", [])
         if not isinstance(transfers_raw, list):
@@ -1464,10 +1585,19 @@ class SpaceSyncReceiver:
                 transfer = self._restore_transfer(item)
                 if transfer is None:
                     continue
+                if (
+                    len(self._transfers) >= self.config.max_active_transfers
+                    or any(t.final_path == transfer.final_path for t in self._transfers.values())
+                    or sum(t.manifest.file_size for t in self._transfers.values())
+                    + transfer.manifest.file_size
+                    > self.config.max_active_allocation_bytes
+                ):
+                    self._close_transfer_mmap(transfer)
+                    continue
                 self._transfers[transfer.manifest.transfer_id] = transfer
-                self._transfer_ids_by_signature[
-                    self._manifest_signature(transfer.manifest)
-                ] = transfer.manifest.transfer_id
+                self._transfer_ids_by_signature[self._manifest_signature(transfer.manifest)] = (
+                    transfer.manifest.transfer_id
+                )
             self._mark_journal_dirty_locked()
             self._flush_journal_locked(force=True)
 
@@ -1529,19 +1659,43 @@ class SpaceSyncReceiver:
         except (KeyError, TypeError, ValueError):
             return None
 
-        if len(transfer_id) != TRANSFER_ID_SIZE:
+        if not self._admit_manifest(manifest):
             return None
         if part_relative.is_absolute() or final_relative.is_absolute():
             return None
         if ".." in part_relative.parts or ".." in final_relative.parts:
             return None
+        if not re.fullmatch(r"\.[0-9a-f]{32}\.part", part_relative.name):
+            return None
+        if part_relative.parent == Path("."):
+            # One-time legacy import. Keep the old hard link until the new journal exists;
+            # this is restart-safe even if migration is interrupted halfway through.
+            migrated = f"{STATE_DIR}/{part_relative.name}"
+            try:
+                with self._storage.open(str(part_relative), internal=True):
+                    pass
+                with self._storage.parent(str(part_relative), internal=True) as (src, name):
+                    with self._storage.parent(migrated, internal=True, create=True) as (dst, new):
+                        try:
+                            os.link(
+                                name, new, src_dir_fd=src, dst_dir_fd=dst, follow_symlinks=False
+                            )
+                        except FileExistsError:
+                            pass
+            except (OSError, ValueError):
+                return None
+            part_relative = Path(migrated)
+        elif part_relative.parent != Path(STATE_DIR):
+            return None
         part_path = self.config.output_dir / part_relative
         final_path = self._safe_destination_path(manifest.file_name)
         if final_path is None:
             return None
-        if not part_path.exists():
-            return None
-        if part_path.stat().st_size != manifest.file_size:
+        try:
+            with self._storage.open(str(part_relative), internal=True) as stream:
+                if os.fstat(stream.fileno()).st_size != manifest.file_size:
+                    return None
+        except (OSError, ValueError):
             return None
         tracker = ChunkTracker.from_received_ranges(manifest.total_chunks, received_ranges)
         transfer = _TransferStateData(
@@ -1551,37 +1705,49 @@ class SpaceSyncReceiver:
             tracker=tracker,
             source_addr=source_addr,
             last_activity_s=time.monotonic(),
+            last_activity_wall_s=self._coerce_optional_float(
+                raw.get("last_activity_wall_s"), time.time()
+            ),
             highest_chunk_seen=max(-1, highest_chunk_seen),
             last_chunk_seen=max(-1, last_chunk_seen),
             last_beacon_s=self._coerce_optional_float(raw.get("last_beacon_tx_s", 0.0), 0.0),
-            last_beacon_rx_s=self._coerce_optional_float(
-                raw.get("last_beacon_rx_s", 0.0), 0.0
-            ),
+            last_beacon_rx_s=self._coerce_optional_float(raw.get("last_beacon_rx_s", 0.0), 0.0),
         )
+        reply = raw.get("reply_addr")
+        if isinstance(reply, list) and len(reply) == 2:
+            try:
+                transfer.reply_addr = (str(reply[0]), int(reply[1]))
+            except (TypeError, ValueError):
+                return None
         self._ensure_mapped_file_locked(transfer)
         return transfer
 
     def _query_local_file(self, *, remote_path: str, include_checksum: bool) -> RemoteFileInfo:
-        final_path = self._safe_destination_path(remote_path)
-        if final_path is None or not final_path.exists() or not final_path.is_file():
+        try:
+            with self._storage.open(remote_path) as stream:
+                info = os.fstat(stream.fileno())
+                digest = self._hash_stream(stream) if include_checksum else None
+                return RemoteFileInfo(
+                    path=remote_path,
+                    exists=True,
+                    size=info.st_size,
+                    mtime_ns=info.st_mtime_ns,
+                    sha256=digest,
+                )
+        except (OSError, ValueError):
             return RemoteFileInfo(path=remote_path, exists=False)
-        stat = final_path.stat()
-        file_hash = self._stream_file_sha256(final_path) if include_checksum else None
-        return RemoteFileInfo(
-            path=remote_path,
-            exists=True,
-            size=stat.st_size,
-            mtime_ns=stat.st_mtime_ns,
-            sha256=file_hash,
-        )
 
     @staticmethod
-    def _stream_file_sha256(path: Path) -> bytes:
+    def _hash_stream(stream: BinaryIO) -> bytes:
         digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
         return digest.digest()
+
+    def _stream_file_sha256(self, path: Path) -> bytes:
+        relative = str(path.relative_to(self.config.output_dir))
+        with self._storage.open(relative, internal=relative.startswith(STATE_DIR + "/")) as stream:
+            return self._hash_stream(stream)
 
     @staticmethod
     def _coerce_optional_int(value: object, default: int) -> int:
@@ -1626,8 +1792,7 @@ class SpaceSyncReceiver:
                     if (
                         transfer.last_data_s > 0
                         and now - transfer.last_data_s < quiet
-                        and transfer.tracker.received_count()
-                        < transfer.manifest.total_chunks
+                        and transfer.tracker.received_count() < transfer.manifest.total_chunks
                     ):
                         continue
                     self._maybe_send_periodic_repair_request(None, transfer)
@@ -1648,7 +1813,7 @@ class SpaceSyncReceiver:
 
     def _sendto_best_effort(
         self,
-        sock: socket.socket,
+        sock: socket.socket | None,
         payload: bytes,
         destination: tuple[str, int],
         *,
@@ -1666,6 +1831,8 @@ class SpaceSyncReceiver:
                 )
                 return False
             return True
+        if sock is None:
+            return False
         try:
             sock.sendto(payload, destination)
         except OSError as exc:
@@ -1678,4 +1845,3 @@ class SpaceSyncReceiver:
             )
             return False
         return True
-

@@ -64,7 +64,7 @@ frame-specific payloads.
 
 - Links are private/dedicated and fairness with public Internet traffic is out of scope.
 - Prototype runs over IPv4 UDP in local tests.
-- Receiver transfer state is persisted as a local journal in output directories so
+- Receiver transfer state is persisted under the reserved `.ssync-state/` directory so
   incomplete transfers can resume after receiver restart.
 - Receiver also emits live local monitor events via Unix datagram IPC
   (`.ssync-monitor.sock` under the receiver root by default). Monitor uses this
@@ -108,3 +108,11 @@ frame-specific payloads.
    stale sockets, transient send errors) and checksum-prefetch effectiveness under
    large trees.
 
+
+## Announcement-readiness implementation
+
+The current protocol and supported guarantees are specified in
+[draft-space-sync-transport-00.md](draft-space-sync-transport-00.md). Open-loop
+transmission reports sent-unconfirmed, and automatic repair discovery requires
+a matching STATUS rather than a beacon. Pending finalization remains journaled.
+Recovery covers process interruption, not power-loss durability.

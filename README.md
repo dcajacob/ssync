@@ -1,365 +1,207 @@
 # Space Sync (`ssync`)
 
-Space Sync is an initial UDP transport protocol prototype for mission-specific satellite
-communications, focused on reliable file delivery over asymmetric and intermittent links.
+Space Sync is an **experimental UDP file-transfer tool for controlled asymmetric
+and intermittent networks**. It supports open-loop sending without a return
+path, sparse feedback-assisted repair, receiver restart recovery, and an optional
+local transfer monitor. It is intended for protocol experimentation and testing,
+not flight-qualified or production-critical delivery.
 
-This repository includes:
+The transport has no third-party runtime dependencies. The optional ground
+profile adds Rich for the monitor. Both profiles include `ssync` and `ssyncd` and
+can send or receive. The supported runtime is **Linux, Python 3.13 or 3.14**.
 
-- binary framing and protocol codecs
-- sender and receiver runtime logic
-- open-loop transfer mode (no return path required)
-- feedback-assisted repair mode (sparse missing-range requests)
-- tests for core behavior and local end-to-end transfer
+There is no built-in authentication, encryption, congestion control, or FEC.
+Use a private, access-controlled network or authenticated encapsulation; do not
+expose the receiver directly to the public Internet. SHA-256 checks file bytes;
+it does not authenticate a peer. Keep the receiver root private to its service
+user, and use a directory containing only data managed by ssync.
 
-## Python and environment
+## Try a verified transfer
 
-- Python `>=3.13`
-- space runtime has no third-party dependencies
-- ground installation requires `rich` for the monitor TUI
-- tooling is `uv`-friendly
-
-## Install for space or ground
-
-Choose the installation profile on each host. From a checkout of this repository:
+From a checkout of this repository, install into an isolated environment:
 
 ```bash
-# Space side: sender, receiver, and daemon without Rich.
-python3 -m pip install '.[space]'
-
-# Ground side: the same transport commands plus Rich for the monitor.
-python3 -m pip install '.[ground]'
+python3 -m venv .venv
+.venv/bin/python -m pip install '.[ground]'
+mkdir -p demo-output
+chmod 700 demo-output
 ```
 
-Both profiles provide `ssync` and `ssyncd`; they select dependencies, not a fixed
-send/receive role. A plain install without an extra is minimal, like `space`.
-The space installation does not load the monitor. Running `ssync monitor` without
-Rich exits with an explanation to install the `ground` extra.
+In one terminal, start the receiver (loopback is the default):
 
-Build a wheel on a machine with Make and `uv`:
+```bash
+.venv/bin/ssyncd --root-dir ./demo-output --bind-port 9000
+```
+
+In a second terminal, create a sample and transfer it with simulated loss:
+
+```bash
+.venv/bin/python -c 'from pathlib import Path; Path("example.bin").write_bytes(b"space-sync-demo" * 8192)'
+.venv/bin/ssync send ./example.bin --dest-host 127.0.0.1 --dest-port 9000 \
+  --feedback --chunk-size 1200 --max-data-rate-bps 1000000 \
+  --drop-every-nth-data 5 --json
+sha256sum example.bin demo-output/example.bin
+cmp example.bin demo-output/example.bin
+```
+
+Expect `"outcome": "verified_complete"`, `"completed": true`, and identical
+hashes. Stop the receiver with Ctrl-C. To inspect transfers while it is running:
+
+```bash
+.venv/bin/ssync monitor --output-dir ./demo-output
+```
+
+On a second host, explicitly bind the receiver to an address on the controlled
+network and use that address as `--dest-host`. UDP return traffic uses the sender's
+advertised ephemeral reply port; account for it in network policy and captures.
+
+## Choose space or ground installation
+
+```bash
+python3 -m pip install '.[space]'   # no third-party runtime dependencies
+python3 -m pip install '.[ground]'  # adds Rich for the monitor
+```
+
+A plain install is minimal, like `space`. Running the monitor without Rich reports
+how to install the ground extra. The project does not yet designate a public
+package-index release channel. Use a reviewed checkout or the exact artifact
+from an announced release; do not infer package-index ownership from the name.
+
+Build with Make and uv:
 
 ```bash
 make wheel
-# Equivalent alias:
-make build
+make wheel DIST_DIR=artifacts/dist BUILD_FLAGS=--offline
 ```
 
-The build writes a `.whl` and source archive (`.tar.gz`) to `dist/`. It builds the
-wheel from the source archive to avoid stale files left in `build/` by earlier
-branches. Override the output directory or use cached build dependencies with:
+The offline build needs cached build dependencies. The wheel and source archive
+are placed in the chosen directory; the wheel is built through the source
+archive. To install a local wheel without an index:
 
 ```bash
-make wheel DIST_DIR=artifacts/dist
-make wheel BUILD_FLAGS=--offline
+python3 -m pip install --no-index './dist/ssync-0.1.0-py3-none-any.whl[space]'
 ```
 
-Offline builds require the build dependencies to already be cached. Neither Make
-nor `uv` is required on the target when installing the wheel with pip.
+Ground installs additionally need Rich and its dependencies, either from an index
+or a prepared local wheelhouse. Make and uv are not needed on the target host.
 
-Select the profile when installing the built wheel:
+## Send files and directories
 
 ```bash
-python3 -m pip install './dist/ssync-0.1.0-py3-none-any.whl[space]'
-python3 -m pip install './dist/ssync-0.1.0-py3-none-any.whl[ground]'
+ssync ./example.bin 127.0.0.1:incoming/example.bin --feedback
+ssync -r ./payloads 127.0.0.1:missions/pass-001/ --feedback
+ssync -n -r ./payloads 127.0.0.1:missions/pass-001/
+ssync -r --include '*.txt' --exclude 'tmp/*' ./payloads 127.0.0.1:incoming/
+ssync -r --skip-unchanged --checksum ./payloads 127.0.0.1:incoming/ --feedback
 ```
 
-The same wheel supports both profiles. Building it does not bundle dependencies;
-the ground installer also needs access to Rich and its dependencies.
+`host:path` is UDP addressing, **not SSH**. The legacy `user@host:path` spelling
+ignores `user`; it supplies neither login nor authentication. Paths are relative
+to the receiver root. Existing destination files are atomically replaced after
+verification. Concurrent transfers to the same destination path are rejected
+until the active transfer finishes.
 
-With `uv`, omit development dependencies for deployed hosts:
+The syntax is rsync-like; this is not an rsync replacement. It does not implement
+remote deletion, delta/block comparison, ownership/permission preservation,
+symlink preservation, or empty-directory creation. Recursive sending follows
+source file symlinks to their contents but does not recurse into symlinked
+directories. Receiver path traversal and symlink following are rejected.
+
+By default the sender discovers feedback only from a valid matching transfer
+STATUS from the destination host. Beacons indicate liveness, not repair support.
+Use `--feedback` or `--no-feedback` for reproducible behavior.
+
+Open-loop directory sync repeats the file set for ten rounds by default. Use
+`--open-loop-max-rounds 1` for one pass or `0` for continuous sending. A local
+`.ssync-open-loop-state.json` tracks ordering/retransmission counts. Repetition
+improves the chance of delivery but cannot prove the receiver got the bytes.
+
+## Outcomes and automation
+
+`--json` reports an explicit per-transfer `outcome`:
+
+| Outcome | Meaning |
+|---|---|
+| `verified_complete` | Matching receiver terminal confirmation received |
+| `sent_unconfirmed` | Local open-loop transmission finished; remote delivery is unknown |
+| `incomplete` | Feedback timed out or transfer work remains |
+| `hash_mismatch` | Receiver reported an integrity failure |
+| `failed` | Local file operation failed in a sync batch |
+| `cancelled` | Transfer interrupted |
+
+`completed` is true only for verified transfer completion. Exit 0 means the
+requested local operation succeeded (including **unconfirmed** open-loop sending
+or a dry run); exit 1 means an incomplete/failed batch; exit 2 indicates invalid
+arguments/configuration or a command error; interruption returns 130 for sending.
+A receiver startup failure returns nonzero. A batch summary's `success` describes
+the requested operation, not universal remote delivery. Skipped unchanged and
+dry-run entries have their own `status`; inspect that before inferring delivery.
+
+Do not modify source files while they are being sent. `--checksum` performs
+content-based unchanged detection; size/mtime-only skip decisions are heuristic.
+Receiver `COMPLETE` short-circuiting always requires a content hash or a verified
+cache entry whose inode, size, mtime, and ctime remain unchanged.
+
+## Recovery and limits
+
+Payloads and internal state have separate namespaces. The reserved
+`.ssync-state/` directory holds the journal, staging files, administrative clear
+request, and receiver lock. Names beginning `.ssync` and internal staging names
+cannot be received as payloads, including in subdirectories.
+
+Incomplete and finalizing transfers remain journaled. Complete bytes are hashed
+and atomically published while staging is retained through the journal commit.
+A restart can resume full or partial transfers, including after transfer-ID
+changes. Recovery covers process interruption, **not a power-loss durability
+guarantee**. Legacy root-level journals/parts are imported with path validation;
+retain a backup before upgrading and remove old migrated artifacts only while
+the receiver is stopped. No legacy root-level clear marker is consumed.
+
+Only one receiver can own a root. Default admission limits are 64 active
+transfers, 8 GiB per file, and 32 GiB aggregate active staging allocation.
+Incomplete transfers expire after 24 hours without activity. Set the corresponding
+`--max-*` and `--incomplete-retention-s` options for the intended contact schedule.
+Published files are not covered by staging quotas; operators manage total disk
+capacity and retention. `--keep-part-files-on-complete` retains debug hard links
+and can consume storage; do not modify those files independently.
+
+The monitor's double-confirm clear command queues a local request for the running
+receiver. It no longer deletes files independently. If the receiver is stopped,
+the request is applied when it next starts. This deliberately clears **all payloads**
+in the root; use a dedicated directory. An existing monitor socket is not replaced
+by a second monitor. Remove a stale socket only after verifying no monitor owns it.
+
+## Configuration, diagnostics, and testing
+
+Configuration loads from `~/.config/ssync/config.toml`, then `~/.ssync.toml`, then
+`./.ssync.toml`; CLI arguments take precedence. The checked-in
+[ssync.example.toml](ssync.example.toml) is opt-in and does not silently tune a
+checkout. Start with the same defaults from source or an installed wheel:
+1200-byte DATA payloads, loopback binding, and no sender rate cap unless specified.
+Use explicit pacing for a real link; packet size must fit the actual path MTU.
 
 ```bash
-uv sync --no-dev --extra space
-uv run --no-dev --extra space ssyncd --root-dir ./received
-
-uv sync --no-dev --extra ground
-uv run --no-dev --extra ground ssync monitor --output-dir ./received
+ssync --version
+ssync config send
+ssync config server
+uv sync --locked --dev
+uv run --locked ruff check .
+uv run --locked mypy
+uv run --locked pytest -q
+uv run --locked python scripts/run_loopback_tests.py
 ```
 
-## Quick start
-
-For development, install the editable package and test dependencies, including
-Rich for the monitor tests:
-
-```bash
-uv sync --dev
-```
-
-Run receiver (no feedback):
-
-```bash
-uv run ssync receive --bind-host 127.0.0.1 --bind-port 9000 --output-dir ./received
-```
-
-Send a file:
-
-```bash
-uv run ssync send ./example.bin --dest-host 127.0.0.1 --dest-port 9000
-```
-
-Run feedback/repair mode:
-
-```bash
-uv run ssync receive --bind-port 9000 --output-dir ./received --feedback
-uv run ssync send ./example.bin --dest-port 9000 --feedback
-```
-
-Rsync-like workflow (destination runs a server):
-
-```bash
-# destination host
-uv run ssync server --bind-port 9000 --root-dir ./received
-# equivalent daemon alias
-uv run ssyncd --bind-port 9000 --root-dir ./received
-# optional: keep hidden .part files after successful completion for debugging
-uv run ssyncd --bind-port 9000 --root-dir ./received --keep-part-files-on-complete
-
-# source host
-uv run ssync ./example.bin 127.0.0.1:incoming/example.bin --dest-port 9000
-```
-
-Sync a directory tree to a destination root path:
-
-```bash
-uv run ssync -r ./payloads 127.0.0.1:missions/pass-001/ --dest-port 9000
-```
-
-The top-level `ssync SRC DEST` workflow enables auto feedback discovery by default:
-it starts open-loop, promotes to feedback when uplink packets/beacons are observed,
-and can fall back to open-loop if uplink goes idle. Use `--feedback` or
-`--no-feedback` to force either mode.
-- Default auto-feedback demotion window is `60s` of uplink inactivity (built into the
-  sender; not a separate CLI flag).
-
-`--help` shows the common workflow and transport options. Many repair/metadata/debug
-knobs are still accepted on the command line for compatibility but are hidden from
-help; put them in `./.ssync.toml`, `~/.ssync.toml`, or `~/.config/ssync/config.toml`
-under the matching command section when you want tuning without long invocations
-(see allowed keys in `src/ssync/space_sync/config_file.py`).
-
-Rsync-style convenience options:
-
-```bash
-# dry run
-uv run ssync -n -r ./payloads 127.0.0.1:missions/pass-001/
-
-# include/exclude filters
-uv run ssync -r --include "*.txt" --exclude "tmp/*" ./payloads 127.0.0.1:missions/pass-001/
-
-# checksum-based unchanged detection
-uv run ssync -r --skip-unchanged --checksum ./payloads 127.0.0.1:missions/pass-001/
-```
-
-`uv run ssync sync SRC DEST` is deprecated; use `uv run ssync SRC DEST`.
-
-By default, sync does not pre-query the destination; it streams files immediately.
-Use `--skip-unchanged` (optionally with `--checksum`) when you want pre-transfer
-unchanged detection.
-
-Open-loop behavior (`--no-feedback`) is round-based. By default `--open-loop-max-rounds`
-is `10`: after each pass over the file set, `ssync` starts another round until that
-cap is reached. Use `--open-loop-max-rounds 0` to run rounds continuously. It keeps
-a persistent send-state file (`.ssync-open-loop-state.json`) with retransmission counts
-and orders each round so files with the lowest retransmission count are sent first.
-When feedback becomes active, a revisit worker services queued incomplete
-transfers on a `50ms` poll interval and prioritizes the current transfer first.
-
-```bash
-# run open-loop continuously (unlimited rounds)
-uv run ssync -r --no-feedback --open-loop-max-rounds 0 ./payloads 127.0.0.1:missions/pass-001/
-
-# run exactly two open-loop rounds
-uv run ssync -r --no-feedback --open-loop-max-rounds 2 ./payloads 127.0.0.1:missions/pass-001/
-```
-
-Machine-readable output for automation:
-
-```bash
-uv run ssync send ./example.bin --dest-port 9000 --json
-uv run ssync -r ./payloads 127.0.0.1:missions/pass-001/ --dest-port 9000 --json
-```
-
-Feedback mode timing controls:
-
-```bash
-uv run ssync send ./example.bin --dest-port 9000 --feedback \
-  --feedback-wait-s 3.0 --max-feedback-idle-timeouts 10 --max-repair-rounds 32 \
-  --repair-worker-max-chunks-per-burst 256 \
-  --initial-pass-repair-max-chunks-per-burst 16
-```
-
-Use `--initial-pass-repair-max-chunks-per-burst` to keep first-pass forward data
-dominant while still servicing queued repairs in near-real-time.
-
-Sync-mode checksum prefetch:
-
-- `ssync` starts one background checksum worker that precomputes SHA-256 for
-  upcoming source files in planned send order to reduce inter-file startup gaps.
-- Prefetch is intentionally bounded to one hash at a time (no hash fan-out) to
-  avoid uncontrolled CPU/IO amplification on large trees.
-- Prefetched hashes are used only when `(path, size, mtime_ns)` still match at
-  send time; otherwise sender falls back to inline hashing.
-- Sender waits at most about `0.2s` for an in-flight prefetch result before
-  falling back to inline hashing, so transfer progress is not blocked by prefetch.
-
-Periodic transfer metadata is enabled by default every 10 seconds:
-
-```bash
-uv run ssync send ./example.bin --dest-port 9000 --feedback \
-  --periodic-metadata-interval-s 10.0 --periodic-metadata-every-n-chunks 1024
-```
-
-Availability beacons (default every second; `0` disables):
-
-```bash
-uv run ssyncd --bind-port 9000 --beacon-interval-s 1.0
-uv run ssync send ./example.bin --dest-port 9000 --feedback --beacon-interval-s 1.0
-```
-
-Pre-metadata buffering controls on receiver/server:
-
-```bash
-uv run ssync receive --bind-port 9000 --feedback \
-  --pre-metadata-max-pending-bytes 8388608 \
-  --pre-metadata-max-pending-bytes-per-transfer 524288 \
-  --pre-metadata-max-pending-transfers 128 \
-  --pre-metadata-ttl-s 30
-```
-
-Receiver state advertisement:
-
-- On repeated `METADATA`, receiver may advertise current `STATUS(INCOMPLETE)` with
-  bounded missing ranges to help sender prioritize immediate repairs.
-- Receiver emits `STATUS(INCOMPLETE)` as the repair signal.
-- In feedback mode, sender enqueues incoming `STATUS(INCOMPLETE)` requests and
-  services repairs concurrently during forward data streaming using bounded
-  repair bursts.
-- If destination already has a hash-matching completed file, receiver short-circuits
-  with `STATUS(COMPLETE)` and sender exits early.
-- During feedback wait, sender retries `METADATA` on relevant idle windows to recover
-  control-context loss on impaired links.
-- Receiver can buffer bounded unknown-transfer data chunks before metadata arrives;
-  once metadata appears, buffered chunks are replayed and missing ranges are advertised.
-
-Simulate loss to exercise repair:
-
-```bash
-uv run ssync send ./example.bin --dest-port 9000 --feedback --drop-every-nth-data 5
-```
-
-Run a full local loopback validation script (open-loop + feedback/repair):
-
-```bash
-uv run python scripts/run_loopback_tests.py
-```
-
-Run the same loopback validation using only the CLI commands:
-
-```bash
-./scripts/run_loopback_cli.sh
-```
-
-Probe the fastest stable loopback send rate for the current machine/settings:
-
-```bash
-uv run python scripts/benchmark_loopback_rate.py --start-bps 1000000 --max-bps 50000000
-```
-
-Or test exact candidate rates:
-
-```bash
-uv run python scripts/benchmark_loopback_rate.py --rates-bps 5000000,10000000,20000000
-```
-
-Probe the largest stable chunk size at a fixed send cap:
-
-```bash
-uv run python scripts/benchmark_loopback_chunk_size.py \
-  --max-data-rate-bps 20000000 \
-  --chunk-sizes 1200,1400,2048,4096,8192,12000,16384
-```
-
-Debug with tcpdump:
-
-```bash
-bash ./scripts/run_tcpdump_debug.sh
-```
-
-See detailed guidance in `docs/tcpdump-debugging.md`.
-
-Monitor active receiver transfers in a TUI:
-
-```bash
-uv run ssync monitor --output-dir ./received --refresh-interval-s 0.5
-```
-
-The monitor reads receiver journal state and shows active transfer progress,
-range counts, smoothed receive throughput, and a 2D hole map for the selected
-transfer (`█` full, `▒` partial, `·` missing). Use up/down (or `j`/`k`) to
-change selection and `q` to quit.
-
-Monitor live IPC (default hybrid mode):
-
-- `ssyncd`/receiver publishes live monitor events over a Unix datagram socket.
-- Monitor subscribes to this socket for low-latency updates (including beacon
-  strobes) and falls back to journal polling if IPC is unavailable.
-- Default socket path is `<output-dir>/.ssync-monitor.sock` (or
-  `<root-dir>/.ssync-monitor.sock` for `ssyncd`).
-- If IPC is missing/unavailable, receiver continues transfer behavior and monitor
-  remains functional via journal polling fallback.
-- If a stale datagram socket path is detected (for example, after monitor crash),
-  receiver best-effort removes the stale socket path so monitor restart can re-bind.
-- Recommended operational model on shared hosts: keep receiver output/root
-  directories private (for example `0700`) so local IPC visibility stays scoped.
-
-```bash
-# destination daemon publishes monitor IPC here by default:
-uv run ssyncd --root-dir ./received
-
-# monitor subscribes to the matching default socket path:
-uv run ssync monitor --output-dir ./received
-
-# optional explicit socket override:
-uv run ssyncd --root-dir ./received --monitor-ipc-socket /tmp/ssync-monitor.sock
-uv run ssync monitor --output-dir ./received --monitor-ipc-socket /tmp/ssync-monitor.sock
-```
-
-Traffic emulation with `tc`/`netem`:
-
-```bash
-sudo bash ./scripts/run_emulated_scenario.sh
-```
-
-See detailed guidance in `docs/traffic-emulation.md`.
-
-## Project layout
-
-- `src/ssync/space_sync/frames.py`: binary framing encode/decode
-- `src/ssync/space_sync/manifest.py`: transfer metadata models
-- `src/ssync/space_sync/ranges.py`: missing-chunk range tracking/encoding
-- `src/ssync/space_sync/sender.py`: sender behavior and repair loop
-- `src/ssync/space_sync/receiver.py`: receiver behavior and reassembly
-- `src/ssync/space_sync/cli.py`: command line entry points
-- `docs/space-sync-design.md`: design assumptions and roadmap
-- `docs/draft-space-sync-transport-00.md`: IETF-style protocol draft
-- `docs/tcpdump-debugging.md`: packet capture debugging guide
-- `docs/traffic-emulation.md`: tc/netem emulation guide and scenario matrix
-- `tests/`: protocol and end-to-end tests
-
-## Developer checks
-
-```bash
-uv run ruff check .
-uv run mypy
-uv run pytest -q
-```
-
-## Current limitations
-
-- Prototype quality, not production hardened
-- no congestion control, cryptographic authentication, or FEC yet
-- receiver-side persistent recovery state is supported via journal replay
-- file transfer first; stream transport deferred
+See the [configuration reference](docs/configuration.md),
+[implementation protocol specification](docs/draft-space-sync-transport-00.md),
+[deployment guide](docs/deployment.md), and [contributing guide](CONTRIBUTING.md).
+For troubleshooting, check bind errors, effective configuration, file permissions,
+MTU/rate, and both UDP directions before changing repair timing.
+
+[Traffic emulation](docs/traffic-emulation.md) and
+[packet capture](docs/tcpdump-debugging.md) tools support disposable Linux labs.
+They are not evidence of actual flight performance. Record revision, conditions,
+receiver hashes, repeated trials, and resource measurements for published results.
 
 ## License
 
-Space Sync is available under the [MIT License](LICENSE).
+[MIT](LICENSE), copyright 2026 Dan CaJacob.

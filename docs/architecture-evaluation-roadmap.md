@@ -1,3 +1,7 @@
+> Historical design exploration. See [the implementation specification](draft-space-sync-transport-00.md)
+> for current wire behavior. Proposed legacy-frame translation and capability negotiation
+> below were not implemented. This roadmap is not a compatibility promise.
+
 # SSYNC Architecture Evaluation
 
 This document captures the current architecture-evaluation roadmap for evolving

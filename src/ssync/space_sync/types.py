@@ -12,7 +12,7 @@ MAX_TLV_VALUE_SIZE = 65535
 MAX_TLV_TOTAL_SIZE = 65535
 MAX_FILE_NAME_BYTES = 4096
 MAX_RANGES_PER_FRAME = 2048
-DEFAULT_CHUNK_SIZE = 4096
+DEFAULT_CHUNK_SIZE = 1200
 DEFAULT_MANIFEST_REPEATS = 3
 DEFAULT_METADATA_REPEATS = DEFAULT_MANIFEST_REPEATS
 DEFAULT_SOCKET_TIMEOUT = 0.5
@@ -117,7 +117,23 @@ class ReceiverConfig:
     pre_metadata_max_pending_transfers: int = 128
     pre_metadata_ttl_s: float = 30.0
     forward_stream_quiet_s: float = 0.5
+    incomplete_retention_s: float = 86400.0
+    max_file_size_bytes: int = 8 * 1024**3
+    max_active_transfers: int = 64
+    max_active_allocation_bytes: int = 32 * 1024**3
     monitor_ipc_socket: Path | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            min(
+                self.max_file_size_bytes,
+                self.max_active_transfers,
+                self.max_active_allocation_bytes,
+                self.incomplete_retention_s,
+            )
+            <= 0
+        ):
+            raise ValueError("receiver resource limits and retention must be positive")
 
 
 @dataclass(slots=True)
@@ -127,6 +143,15 @@ class SendResult:
     repaired_chunks: int = 0
     repair_rounds: int = 0
     completed: bool = True
+    outcome: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.outcome:
+            self.outcome = "verified_complete" if self.completed else "incomplete"
+
+    @property
+    def transmission_complete(self) -> bool:
+        return self.completed or self.outcome == "sent_unconfirmed"
 
 
 @dataclass(slots=True)
@@ -145,4 +170,3 @@ class RemoteFileInfo:
     size: int = 0
     mtime_ns: int = 0
     sha256: bytes | None = None
-

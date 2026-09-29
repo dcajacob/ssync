@@ -154,3 +154,23 @@ Track per run:
 - On highly impaired return links, increase sender tolerance while testing:
   - `--feedback-wait-s 3`
   - `--max-feedback-idle-timeouts 10`
+
+## Profile verification and lab ownership
+
+Inspect effective settings without root or network changes:
+
+```bash
+bash scripts/apply_tc_profile.sh --profile leo_stressed --show
+```
+
+The script resolves the profile before applying explicit overrides. Setup refuses
+existing namespace names; teardown requires this lab's interface ownership marker.
+Use a disposable host/VM and unique namespace names for concurrent experiments.
+The scenario script verifies the receiver hash and retains revision, link metadata,
+and actual qdisc statistics. Loss proxies must route STATUS to the metadata reply
+port; the sender's DATA source port may be different.
+
+No real-link, hardware, or flight performance claim follows from these scripts.
+Publish repeated trial counts, payload sizes, packet size, pacing, actual MTU and
+qdisc conditions, hashes, elapsed time, repair overhead, CPU, and memory alongside
+any benchmark.

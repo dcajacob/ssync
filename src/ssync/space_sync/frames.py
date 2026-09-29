@@ -79,7 +79,7 @@ def decode_frame(raw: bytes) -> ParsedFrame:
         raise ValueError("Invalid protocol magic")
     if version != PROTOCOL_VERSION:
         raise ValueError(f"Unsupported protocol version: {version}")
-    payload = raw[HEADER_STRUCT.size:]
+    payload = raw[HEADER_STRUCT.size :]
     if payload_size != len(payload):
         raise ValueError("Invalid payload size")
     parsed_type: FrameType | None = None
@@ -283,6 +283,13 @@ def decode_status(payload: bytes) -> TransferStatus:
     )
 
 
+def try_decode_status(payload: bytes) -> TransferStatus | None:
+    try:
+        return decode_status(payload)
+    except ValueError:
+        return None
+
+
 def encode_beacon(
     role: BeaconRole,
     transfer_id: bytes,
@@ -353,4 +360,3 @@ def decode_file_info_response(payload: bytes) -> RemoteFileInfo:
         mtime_ns=mtime_ns,
         sha256=sha256 if has_sha_raw else None,
     )
-

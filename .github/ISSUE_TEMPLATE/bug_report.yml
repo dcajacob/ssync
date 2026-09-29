@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a reproducible ssync problem.
+body:
+  - type: markdown
+    attributes:
+      value: Please use SECURITY.md for suspected vulnerabilities. Remove sensitive paths, addresses, and payload contents from logs.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: ssync version or commit, Python version, Linux distribution, and installed profile.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps and commands to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual results
+      description: Include exit codes, outcome fields, file hashes, and relevant sanitized logs.
+    validations:
+      required: true
+  - type: textarea
+    id: network
+    attributes:
+      label: Network conditions
+      description: Link rate, delay, loss, MTU, feedback mode, and whether the problem also occurs on loopback.

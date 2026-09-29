@@ -8,9 +8,11 @@ import socket
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO
 
@@ -18,13 +20,13 @@ from .frames import (
     BEACON_PEER_AGE_NEVER,
     decode_beacon,
     decode_frame,
-    decode_status,
     encode_beacon,
     encode_data_chunk,
     encode_metadata,
+    try_decode_status,
 )
 from .manifest import TransferManifest
-from .ranges import expand_ranges, limit_ranges_to_chunk_budget, summarize_ranges
+from .ranges import iter_range_chunks, limit_ranges_to_chunk_budget, summarize_ranges
 from .types import (
     BeaconRole,
     FrameType,
@@ -81,6 +83,10 @@ class SpaceSyncSender:
         max_feedback_total_rounds_override: int | None = None,
         local_sha256_override: bytes | None = None,
     ) -> SendResult:
+        if not 1 <= self.config.chunk_size <= 65475:
+            raise ValueError("chunk_size must be between 1 and 65475")
+        if self.config.manifest_repeats < 1 or self.config.feedback_wait_s <= 0:
+            raise ValueError("metadata repeats and feedback wait must be positive")
         file_path = file_path.resolve()
         file_stat = file_path.stat()
         file_size = file_stat.st_size
@@ -101,11 +107,12 @@ class SpaceSyncSender:
             sha256=file_checksum,
             metadata=metadata,
         )
-        destination = (destination_host, destination_port)
+        destination = (socket.gethostbyname(destination_host), destination_port)
         repaired_chunks = 0
         repair_rounds = 0
         feedback_budget_rounds = 0
         completed = False
+        hash_mismatch = False
         effective_max_repair_rounds = (
             self.config.max_repair_rounds
             if max_repair_rounds_override is None
@@ -147,10 +154,7 @@ class SpaceSyncSender:
         prioritize_forward_data = (
             feedback_active
             and send_initial_data
-            and (
-                effective_max_feedback_seconds > 0
-                or effective_max_feedback_total_rounds > 0
-            )
+            and (effective_max_feedback_seconds > 0 or effective_max_feedback_total_rounds > 0)
         )
         initial_data_phase_complete = not send_initial_data
 
@@ -165,16 +169,14 @@ class SpaceSyncSender:
                 and feedback_budget_rounds >= effective_max_feedback_total_rounds
             ):
                 budget_stop_reason = (
-                    "max_feedback_total_rounds="
-                    f"{effective_max_feedback_total_rounds}"
+                    f"max_feedback_total_rounds={effective_max_feedback_total_rounds}"
                 )
                 return True
             if feedback_deadline_s is not None and time.monotonic() >= feedback_deadline_s:
-                budget_stop_reason = (
-                    f"max_feedback_seconds={effective_max_feedback_seconds:.3f}"
-                )
+                budget_stop_reason = f"max_feedback_seconds={effective_max_feedback_seconds:.3f}"
                 return True
             return False
+
         LOGGER.info(
             "send start transfer_id=%s file=%s remote=%s chunks=%d feedback=%s auto=%s",
             transfer_id_hex,
@@ -184,11 +186,7 @@ class SpaceSyncSender:
             feedback_active,
             auto_feedback_enabled,
         )
-        if (
-            feedback_active
-            and self.config.inter_packet_delay_s <= 0
-            and total_chunks > 32768
-        ):
+        if feedback_active and self.config.inter_packet_delay_s <= 0 and total_chunks > 32768:
             LOGGER.warning(
                 "transfer_id=%s zero inter-packet delay on large transfer may cause heavy loss",
                 transfer_id_hex,
@@ -235,20 +233,18 @@ class SpaceSyncSender:
                 if active == feedback_active:
                     return
                 feedback_active = active
+                if auto_feedback_enabled:
+                    self._auto_feedback_active = active
+                    self._last_auto_uplink_activity_s = time.monotonic()
                 if feedback_active:
                     rx_sock.settimeout(self.config.feedback_wait_s)
                     rx_sock.setblocking(False)
                     last_uplink_activity_s = time.monotonic()
                     if effective_max_feedback_seconds > 0:
-                        feedback_deadline_s = (
-                            time.monotonic() + effective_max_feedback_seconds
-                        )
-                    prioritize_forward_data = (
-                        send_initial_data
-                        and (
-                            effective_max_feedback_seconds > 0
-                            or effective_max_feedback_total_rounds > 0
-                        )
+                        feedback_deadline_s = time.monotonic() + effective_max_feedback_seconds
+                    prioritize_forward_data = send_initial_data and (
+                        effective_max_feedback_seconds > 0
+                        or effective_max_feedback_total_rounds > 0
                     )
                 else:
                     rx_sock.setblocking(True)
@@ -262,36 +258,55 @@ class SpaceSyncSender:
                     reason,
                 )
 
+            pending_responses: deque[tuple[bytes, tuple[str, int]]] = deque()
+
+            def _recv_response() -> tuple[bytes, tuple[str, int]]:
+                if pending_responses:
+                    return pending_responses.popleft()
+                return rx_sock.recvfrom(65535)
+
+            def _record_terminal(state: TransferState) -> None:
+                nonlocal completed, hash_mismatch
+                if state == TransferState.COMPLETE:
+                    completed = True
+                elif state == TransferState.HASH_MISMATCH:
+                    hash_mismatch = True
+
             def _probe_uplink_packets(max_packets: int = 8) -> bool:
-                nonlocal last_peer_beacon_rx_s
                 rx_sock.setblocking(False)
-                saw_uplink = False
+                found = False
                 for _ in range(max(1, max_packets)):
                     try:
-                        response_raw, _response_addr = rx_sock.recvfrom(65535)
+                        response_raw, addr = rx_sock.recvfrom(65535)
                     except (BlockingIOError, TimeoutError):
                         break
-                    saw_uplink = True
+                    if addr[0] != destination[0]:
+                        continue
                     try:
                         parsed = decode_frame(response_raw)
                     except ValueError:
                         continue
-                    if parsed.frame_type == FrameType.BEACON:
-                        try:
-                            _role, _tid, _age = decode_beacon(parsed.payload)
-                        except ValueError:
-                            continue
-                        last_peer_beacon_rx_s = time.monotonic()
+                    if parsed.frame_type != FrameType.STATUS:
+                        continue
+                    status = try_decode_status(parsed.payload)
+                    if (
+                        status is None
+                        or status.kind != StatusKind.TRANSFER
+                        or status.transfer_id != manifest.transfer_id
+                    ):
+                        continue
+                    pending_responses.append((response_raw, addr))
+                    found = True
                 rx_sock.setblocking(True)
                 rx_sock.settimeout(0.5)
-                return saw_uplink
+                return found
 
             parallel_runtime: _ParallelRepairRuntime | None = None
             parallel_threads: list[threading.Thread] = []
 
             def _start_parallel_repairs() -> None:
                 nonlocal parallel_runtime, last_uplink_activity_s, completed
-                if parallel_runtime is not None or not feedback_active:
+                if parallel_runtime is not None or not feedback_active or total_chunks == 0:
                     return
                 parallel_runtime = _ParallelRepairRuntime(
                     queue=queue.Queue(
@@ -305,9 +320,11 @@ class SpaceSyncSender:
                     assert parallel_runtime is not None
                     while not parallel_runtime.stop_event.is_set():
                         try:
-                            response_raw, _response_addr = rx_sock.recvfrom(65535)
+                            response_raw, _response_addr = _recv_response()
                         except (BlockingIOError, TimeoutError):
                             time.sleep(self.config.repair_worker_poll_interval_s)
+                            continue
+                        if _response_addr[0] != destination[0]:
                             continue
                         try:
                             parsed = decode_frame(response_raw)
@@ -328,8 +345,8 @@ class SpaceSyncSender:
                             continue
                         if parsed.frame_type != FrameType.STATUS:
                             continue
-                        status = decode_status(parsed.payload)
-                        if status.kind != StatusKind.TRANSFER:
+                        status = try_decode_status(parsed.payload)
+                        if status is None or status.kind != StatusKind.TRANSFER:
                             continue
                         if status.transfer_id != manifest.transfer_id:
                             continue
@@ -399,6 +416,7 @@ class SpaceSyncSender:
                             missing_ranges=limited_ranges,
                             paced_start_s=paced_start_s,
                             paced_data_bytes=paced_data_bytes,
+                            stop_event=parallel_runtime.stop_event,
                         )
                         with parallel_runtime.state_lock:
                             if repaired_now > 0:
@@ -422,12 +440,12 @@ class SpaceSyncSender:
 
             def _stop_parallel_repairs() -> None:
                 nonlocal parallel_runtime, completed, repair_rounds, repaired_chunks
-                nonlocal last_uplink_activity_s
+                nonlocal last_uplink_activity_s, hash_mismatch
                 if parallel_runtime is None:
                     return
                 parallel_runtime.stop_event.set()
                 for thread in parallel_threads:
-                    thread.join(timeout=1.0)
+                    thread.join()
                 with parallel_runtime.state_lock:
                     repaired_chunks += parallel_runtime.repaired_chunks
                     # Keep total observability, but do not charge worker rounds
@@ -435,6 +453,7 @@ class SpaceSyncSender:
                     repair_rounds += parallel_runtime.repair_rounds
                     completed = parallel_runtime.completed
                     if parallel_runtime.hash_mismatch:
+                        hash_mismatch = True
                         completed = False
                     if parallel_runtime.saw_uplink:
                         last_uplink_activity_s = time.monotonic()
@@ -472,19 +491,6 @@ class SpaceSyncSender:
                     _set_feedback_mode(True, "auto_uplink_packet_detected")
             last_metadata_s = time.monotonic()
             chunks_since_metadata = 0
-            if total_chunks == 0:
-                LOGGER.debug(
-                    "transfer_id=%s zero_chunk_transfer_fast_path_after_metadata",
-                    transfer_id_hex,
-                )
-                return SendResult(
-                    transfer_id_hex=manifest.transfer_id.hex(),
-                    total_chunks=0,
-                    repaired_chunks=0,
-                    repair_rounds=0,
-                    completed=True,
-                )
-
             dropped = 0
             dropped_chunk_indexes: set[int] = set()
             completed_by_receiver_signal = False
@@ -494,6 +500,12 @@ class SpaceSyncSender:
                 try:
                     next_probe_s = time.monotonic()
                     for chunk_index in range(total_chunks):
+                        if parallel_runtime is not None:
+                            with parallel_runtime.state_lock:
+                                if parallel_runtime.completed or parallel_runtime.hash_mismatch:
+                                    break
+                        if completed or hash_mismatch:
+                            break
                         if (
                             auto_feedback_enabled
                             and feedback_active
@@ -525,6 +537,7 @@ class SpaceSyncSender:
                                     saw_uplink_now,
                                 ) = self._drain_repair_requests(
                                     rx_sock=rx_sock,
+                                    on_terminal=_record_terminal,
                                     tx_sock=tx_sock,
                                     manifest=manifest,
                                     total_chunks=total_chunks,
@@ -589,10 +602,7 @@ class SpaceSyncSender:
                         should_drop = (
                             self.config.drop_every_nth_data > 0
                             and (chunk_index + 1) % self.config.drop_every_nth_data == 0
-                        ) or (
-                            self.config.drop_rate > 0
-                            and random.random() < self.config.drop_rate
-                        )
+                        ) or (self.config.drop_rate > 0 and random.random() < self.config.drop_rate)
                         if should_drop:
                             dropped += 1
                             dropped_chunk_indexes.add(chunk_index)
@@ -637,6 +647,13 @@ class SpaceSyncSender:
                     if completed:
                         completed_by_receiver_signal = True
 
+            if hash_mismatch:
+                return SendResult(
+                    manifest.transfer_id.hex(),
+                    total_chunks,
+                    completed=False,
+                    outcome="hash_mismatch",
+                )
             if send_initial_data and not feedback_active and total_chunks > 0:
                 (
                     tail_redundancy_sent,
@@ -684,6 +701,7 @@ class SpaceSyncSender:
                     saw_uplink_now,
                 ) = self._drain_repair_requests(
                     rx_sock=rx_sock,
+                    on_terminal=_record_terminal,
                     tx_sock=tx_sock,
                     manifest=manifest,
                     total_chunks=total_chunks,
@@ -721,11 +739,7 @@ class SpaceSyncSender:
                     transfer_id_hex,
                 )
 
-            if (
-                auto_feedback_enabled
-                and not feedback_active
-                and _probe_uplink_packets()
-            ):
+            if auto_feedback_enabled and not feedback_active and _probe_uplink_packets():
                 _set_feedback_mode(True, "auto_uplink_packet_detected")
 
             if not feedback_active:
@@ -744,9 +758,17 @@ class SpaceSyncSender:
                     total_chunks=total_chunks,
                     repaired_chunks=0,
                     repair_rounds=0,
-                    completed=open_loop_completed,
+                    completed=False,
+                    outcome="sent_unconfirmed" if open_loop_completed else "incomplete",
                 )
 
+            if hash_mismatch:
+                return SendResult(
+                    manifest.transfer_id.hex(),
+                    total_chunks,
+                    completed=False,
+                    outcome="hash_mismatch",
+                )
             post_fin_repair_rounds = 0
             if not completed_by_receiver_signal:
                 completed = False
@@ -822,8 +844,10 @@ class SpaceSyncSender:
                     peer_beacon_age_ms=_peer_beacon_age_ms(),
                 )
                 try:
-                    response_raw, _response_addr = rx_sock.recvfrom(65535)
+                    response_raw, _response_addr = _recv_response()
                 except (BlockingIOError, TimeoutError):
+                    continue
+                if _response_addr[0] != destination[0]:
                     continue
                 try:
                     parsed = decode_frame(response_raw)
@@ -841,8 +865,8 @@ class SpaceSyncSender:
                         last_peer_beacon_rx_s = time.monotonic()
                     continue
                 if parsed.frame_type == FrameType.STATUS:
-                    status = decode_status(parsed.payload)
-                    if status.kind != StatusKind.TRANSFER:
+                    status = try_decode_status(parsed.payload)
+                    if status is None or status.kind != StatusKind.TRANSFER:
                         continue
                     if status.transfer_id != manifest.transfer_id:
                         continue
@@ -858,6 +882,7 @@ class SpaceSyncSender:
                         completed = True
                         break
                     if status.state == TransferState.HASH_MISMATCH:
+                        hash_mismatch = True
                         completed = False
                         break
                     if status.state != TransferState.INCOMPLETE:
@@ -922,6 +947,11 @@ class SpaceSyncSender:
             repaired_chunks=repaired_chunks,
             repair_rounds=repair_rounds,
             completed=completed,
+            outcome="hash_mismatch"
+            if hash_mismatch
+            else "verified_complete"
+            if completed
+            else "incomplete",
         )
 
     @staticmethod
@@ -936,6 +966,7 @@ class SpaceSyncSender:
             repaired_chunks=0,
             repair_rounds=0,
             completed=False,
+            outcome="cancelled",
         )
 
     def _sendto_with_interrupt(
@@ -1045,11 +1076,14 @@ class SpaceSyncSender:
                     raise TimeoutError("Timed out waiting for matching STATUS FILE_INFO_RESPONSE")
                 sock.settimeout(remaining)
                 response_raw, _ = sock.recvfrom(65535)
-                parsed = decode_frame(response_raw)
+                try:
+                    parsed = decode_frame(response_raw)
+                except ValueError:
+                    continue
                 if parsed.frame_type != FrameType.STATUS:
                     continue
-                status = decode_status(parsed.payload)
-                if status.kind != StatusKind.FILE_INFO_RESPONSE:
+                status = try_decode_status(parsed.payload)
+                if status is None or status.kind != StatusKind.FILE_INFO_RESPONSE:
                     continue
                 if status.query_token != query_token:
                     continue
@@ -1122,18 +1156,22 @@ class SpaceSyncSender:
         missing_ranges: list[tuple[int, int]],
         paced_start_s: float,
         paced_data_bytes: int,
+        stop_event: threading.Event | None = None,
     ) -> tuple[int, bool, int]:
-        indexes = expand_ranges(missing_ranges)
-        if not indexes:
-            return 0, True, paced_data_bytes
+        indexes = islice(
+            iter_range_chunks(missing_ranges, total_chunks),
+            max(1, self.config.repair_worker_max_chunks_per_burst),
+        )
         repaired = 0
         for chunk_index in indexes:
-            if chunk_index >= total_chunks:
-                continue
+            if stop_event is not None and stop_event.is_set():
+                break
             chunk_payload = chunk_reader(chunk_index)
             if not chunk_payload:
                 continue
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    return repaired, False, paced_data_bytes
                 try:
                     sock.sendto(
                         encode_data_chunk(manifest.transfer_id, chunk_index, chunk_payload),
@@ -1146,10 +1184,14 @@ class SpaceSyncSender:
                 paced_start_s=paced_start_s,
                 paced_data_bytes=paced_data_bytes,
                 just_sent_bytes=len(chunk_payload),
+                stop_event=stop_event,
             )
             repaired += 1
             if self.config.inter_packet_delay_s > 0:
-                time.sleep(self.config.inter_packet_delay_s)
+                if stop_event is None:
+                    time.sleep(self.config.inter_packet_delay_s)
+                else:
+                    stop_event.wait(self.config.inter_packet_delay_s)
         return repaired, False, paced_data_bytes
 
     def _drain_repair_requests(
@@ -1165,6 +1207,7 @@ class SpaceSyncSender:
         paced_data_bytes: int,
         max_rounds: int,
         max_chunks: int,
+        on_terminal: Callable[[TransferState], None] | None = None,
     ) -> tuple[int, int, int, bool, bool]:
         repaired_chunks = 0
         repair_rounds = 0
@@ -1179,19 +1222,23 @@ class SpaceSyncSender:
                 response_raw, _response_addr = rx_sock.recvfrom(65535)
             except (BlockingIOError, TimeoutError):
                 break
+            if _response_addr[0] != destination[0]:
+                continue
             saw_uplink = True
             try:
                 parsed = decode_frame(response_raw)
             except ValueError:
                 continue
             if parsed.frame_type == FrameType.STATUS:
-                status = decode_status(parsed.payload)
-                if status.kind != StatusKind.TRANSFER:
+                status = try_decode_status(parsed.payload)
+                if status is None or status.kind != StatusKind.TRANSFER:
                     continue
                 if status.transfer_id != manifest.transfer_id:
                     continue
-                if status.state == TransferState.COMPLETE:
-                    completed = True
+                if status.state in {TransferState.COMPLETE, TransferState.HASH_MISMATCH}:
+                    completed = status.state == TransferState.COMPLETE
+                    if on_terminal is not None:
+                        on_terminal(status.state)
                     break
                 if status.state != TransferState.INCOMPLETE or not status.missing_ranges:
                     continue
@@ -1227,6 +1274,7 @@ class SpaceSyncSender:
         paced_start_s: float,
         paced_data_bytes: int,
         just_sent_bytes: int,
+        stop_event: threading.Event | None = None,
     ) -> int:
         new_total = paced_data_bytes + just_sent_bytes
         if self.config.max_data_rate_bps <= 0:
@@ -1235,6 +1283,8 @@ class SpaceSyncSender:
         # Convert payload bytes to bits so the configured limit matches the CLI name.
         target_elapsed_s = (new_total * 8) / float(self.config.max_data_rate_bps)
         if target_elapsed_s > elapsed_s:
-            time.sleep(target_elapsed_s - elapsed_s)
+            if stop_event is None:
+                time.sleep(target_elapsed_s - elapsed_s)
+            else:
+                stop_event.wait(target_elapsed_s - elapsed_s)
         return new_total
-

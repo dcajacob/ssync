@@ -16,3 +16,9 @@ demo.bin
 artifacts/
 docs/protocol-sequence-diagrams.md
 .vscode/
+
+# Local assistant history and release-review artifacts
+.aider*
+announcement-review-evidence-*.zip
+.profile-venv/
+.ssync.toml

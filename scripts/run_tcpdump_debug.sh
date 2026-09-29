@@ -49,9 +49,9 @@ sleep 0.30
 echo "Starting tcpdump capture on interface ${INTERFACE}"
 if [[ -n "${CAPTURE_PREFIX}" ]]; then
   # shellcheck disable=SC2086
-  ${CAPTURE_PREFIX} tcpdump -i "${INTERFACE}" -nn -s 0 -U -w "${PCAP_OUT}" "udp port ${PORT} and host 127.0.0.1" >/dev/null 2>&1 &
+  ${CAPTURE_PREFIX} tcpdump -i "${INTERFACE}" -nn -s 0 -U -w "${PCAP_OUT}" "udp and host 127.0.0.1" >/dev/null 2>&1 &
 else
-  tcpdump -i "${INTERFACE}" -nn -s 0 -U -w "${PCAP_OUT}" "udp port ${PORT} and host 127.0.0.1" >/dev/null 2>&1 &
+  tcpdump -i "${INTERFACE}" -nn -s 0 -U -w "${PCAP_OUT}" "udp and host 127.0.0.1" >/dev/null 2>&1 &
 fi
 TCPDUMP_PID="$!"
 sleep 0.25
@@ -76,7 +76,7 @@ RECEIVER_PID=""
 
 total_packets="$(tcpdump -nn -r "${PCAP_OUT}" 2>/dev/null | wc -l | tr -d ' ')"
 to_receiver_packets="$(tcpdump -nn -r "${PCAP_OUT}" "dst port ${PORT}" 2>/dev/null | wc -l | tr -d ' ')"
-from_receiver_packets="$(tcpdump -nn -r "${PCAP_OUT}" "src port ${PORT}" 2>/dev/null | wc -l | tr -d ' ')"
+from_receiver_packets="$(tcpdump -nn -r "${PCAP_OUT}" "not dst port ${PORT}" 2>/dev/null | wc -l | tr -d ' ')"
 
 echo
 echo "Capture complete."

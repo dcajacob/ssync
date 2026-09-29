@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from .types import Range
@@ -45,6 +46,11 @@ def expand_ranges(ranges: list[Range]) -> list[int]:
     for start, end in ranges:
         values.extend(range(start, end))
     return values
+
+
+def iter_range_chunks(ranges: list[Range], total_chunks: int) -> Iterator[int]:
+    for start, end in merge_ranges(ranges):
+        yield from range(max(0, start), min(end, total_chunks))
 
 
 def summarize_ranges(ranges: list[Range]) -> str:
@@ -206,4 +212,3 @@ class ChunkTracker:
         tracker = cls(total_chunks=total_chunks, _received_ranges=normalized)
         tracker._received_count = sum(end - start for start, end in normalized)
         return tracker
-

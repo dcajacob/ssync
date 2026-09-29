@@ -1,0 +1,15 @@
+name: Feature request
+description: Suggest an improvement for an actual transfer workflow.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior and alternatives
+    validations:
+      required: true

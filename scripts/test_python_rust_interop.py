@@ -27,15 +27,20 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-PY_REPO = Path("/home/dan/GIT/ssync")
-RS_REPO = Path("/home/dan/GIT/ssync-rust")
+PY_REPO = Path(os.environ.get("SSYNC_PY_REPO", Path(__file__).resolve().parents[1]))
+RS_REPO = Path(os.environ.get("SSYNC_RS_REPO", PY_REPO.parent / "ssync-rust"))
 RS_BIN = RS_REPO / "target" / "debug" / "ssync"
-CARGO = Path("/home/dan/.cargo/bin/cargo")
+CARGO = Path(shutil.which("cargo") or "cargo")
 UV = shutil.which("uv") or "uv"
 
 sys.path.insert(0, str(PY_REPO / "src"))
-from ssync.space_sync.frames import decode_frame  # type: ignore
-from ssync.space_sync.types import FrameType  # type: ignore
+from ssync.space_sync.frames import (  # noqa: E402
+    decode_beacon,
+    decode_frame,
+    decode_manifest,
+    encode_manifest,
+)
+from ssync.space_sync.types import BeaconRole, FrameType, MetadataType  # noqa: E402
 
 
 @dataclass(slots=True)
@@ -105,12 +110,27 @@ class DropProxy:
             except OSError:
                 break
 
-            if addr == self.receiver_addr:
+            try:
+                parsed = decode_frame(payload)
+                from_receiver = parsed.frame_type == FrameType.STATUS or (
+                    parsed.frame_type == FrameType.BEACON
+                    and decode_beacon(parsed.payload)[0] == BeaconRole.RECEIVER
+                )
+            except ValueError:
+                continue
+            if from_receiver:
                 if self.sender_addr is not None:
                     self.sock.sendto(payload, self.sender_addr)
                 continue
 
-            self.sender_addr = addr
+            if parsed.frame_type == FrameType.METADATA:
+                metadata = decode_manifest(parsed.payload)
+                reply = metadata.metadata.get(int(MetadataType.REPLY_PORT))
+                self.sender_addr = (addr[0], int.from_bytes(reply, "big")) if reply else addr
+                metadata.metadata[int(MetadataType.REPLY_PORT)] = self.sock.getsockname()[
+                    1
+                ].to_bytes(2, "big")
+                payload = encode_manifest(metadata)
             drop = False
             try:
                 frame = decode_frame(payload)
@@ -129,7 +149,9 @@ class DropProxy:
                 self.sock.sendto(payload, self.receiver_addr)
 
 
-def start_receiver(cmd: list[str], cwd: Path, log_path: Path) -> tuple[subprocess.Popen[bytes], object]:
+def start_receiver(
+    cmd: list[str], cwd: Path, log_path: Path
+) -> tuple[subprocess.Popen[bytes], object]:
     log = log_path.open("wb")
     proc = subprocess.Popen(
         cmd,
@@ -296,8 +318,12 @@ def print_result(result: CaseResult) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Python↔Rust ssync interoperability tests")
-    parser.add_argument("--with-loss", action="store_true", help="also run feedback tests through a lossy UDP proxy")
-    parser.add_argument("--drop-every-n-data", type=int, default=5, help="drop cadence for --with-loss (default: 5)")
+    parser.add_argument(
+        "--with-loss", action="store_true", help="also run feedback tests through a lossy UDP proxy"
+    )
+    parser.add_argument(
+        "--drop-every-n-data", type=int, default=5, help="drop cadence for --with-loss (default: 5)"
+    )
     args = parser.parse_args()
 
     build_rust()
@@ -318,7 +344,7 @@ def main() -> int:
                 rust_receive_cmd,
                 RS_REPO,
                 False,
-                "Python open-loop send uses --inter-packet-delay-s 0.0001 for stable localhost delivery to Rust.",
+                "Python open-loop uses --inter-packet-delay-s 0.0001 for localhost delivery.",
             ),
             (
                 "rs_to_py_open",
@@ -413,7 +439,9 @@ def main() -> int:
                             sender_rc=sender.returncode,
                             sender_stdout=sender.stdout.strip(),
                             sender_stderr=sender.stderr.strip(),
-                            receiver_log=log_path.read_text(errors="replace").strip() if log_path.exists() else "",
+                            receiver_log=log_path.read_text(errors="replace").strip()
+                            if log_path.exists()
+                            else "",
                             notes=(
                                 f"UDP proxy dropped every {args.drop_every_n_data}th DATA packet; "
                                 f"proxy dropped {proxy.dropped_data} data packets."

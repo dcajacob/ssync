@@ -27,6 +27,7 @@ VETH_RX="${VETH_RX:-veth_rx}"
 TX_HOST="${TX_HOST:-10.23.0.1}"
 RX_HOST="${RX_HOST:-10.23.0.2}"
 
+LAB_CREATED=0
 RECEIVER_PID=""
 TCPDUMP_TX_PID=""
 TCPDUMP_RX_PID=""
@@ -44,7 +45,7 @@ cleanup() {
     kill "${RECEIVER_PID}" 2>/dev/null || true
     wait "${RECEIVER_PID}" 2>/dev/null || true
   fi
-  if [[ "${KEEP_NETNS}" != "1" ]]; then
+  if [[ "${KEEP_NETNS}" != "1" && "${LAB_CREATED}" == "1" ]]; then
     ./scripts/teardown_netns_lab.sh >/dev/null 2>&1 || true
   fi
 }
@@ -70,6 +71,7 @@ require_cmd uv
 mkdir -p "${OUTPUT_DIR}" "${RECEIVED_DIR}"
 
 ./scripts/setup_netns_lab.sh
+LAB_CREATED=1
 ./scripts/apply_tc_profile.sh --profile "${PROFILE}"
 
 python - <<PY
@@ -80,9 +82,9 @@ PY
 ip netns exec "${NS_TX}" tc -s qdisc show dev "${VETH_TX}" >"${TC_BEFORE_TX}"
 ip netns exec "${NS_RX}" tc -s qdisc show dev "${VETH_RX}" >"${TC_BEFORE_RX}"
 
-ip netns exec "${NS_TX}" tcpdump -i "${VETH_TX}" -nn -s 0 -U -w "${PCAP_TX}" "udp port ${PORT}" >/dev/null 2>&1 &
+ip netns exec "${NS_TX}" tcpdump -i "${VETH_TX}" -nn -s 0 -U -w "${PCAP_TX}" "udp and host ${TX_HOST} and host ${RX_HOST}" >/dev/null 2>&1 &
 TCPDUMP_TX_PID="$!"
-ip netns exec "${NS_RX}" tcpdump -i "${VETH_RX}" -nn -s 0 -U -w "${PCAP_RX}" "udp port ${PORT}" >/dev/null 2>&1 &
+ip netns exec "${NS_RX}" tcpdump -i "${VETH_RX}" -nn -s 0 -U -w "${PCAP_RX}" "udp and host ${TX_HOST} and host ${RX_HOST}" >/dev/null 2>&1 &
 TCPDUMP_RX_PID="$!"
 
 if [[ "${FEEDBACK}" == "1" ]]; then
@@ -114,7 +116,26 @@ else
     --json >"${SENDER_JSON}"
 fi
 
-sleep 0.5
+python - "${SOURCE_FILE}" "${RECEIVED_DIR}/scenario/input.bin" <<'VERIFY'
+import hashlib
+import sys
+import time
+from pathlib import Path
+source, target = map(Path, sys.argv[1:])
+expected = hashlib.sha256(source.read_bytes()).digest()
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    if target.exists() and hashlib.sha256(target.read_bytes()).digest() == expected:
+        print("Receiver SHA-256 verified")
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit("Scenario failed: receiver output absent or hash differs")
+VERIFY
+
+git rev-parse HEAD > "${OUTPUT_DIR}/revision.txt"
+ip netns exec "${NS_TX}" ip -j link > "${OUTPUT_DIR}/tx-links.json"
+ip netns exec "${NS_RX}" ip -j link > "${OUTPUT_DIR}/rx-links.json"
 
 ip netns exec "${NS_TX}" tc -s qdisc show dev "${VETH_TX}" >"${TC_AFTER_TX}"
 ip netns exec "${NS_RX}" tc -s qdisc show dev "${VETH_RX}" >"${TC_AFTER_RX}"

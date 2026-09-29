@@ -1,4 +1,4 @@
-# Default ssync configuration.
+# Optional ssync configuration. Copy to .ssync.toml to activate.
 #
 # ssync loads config from ~/.config/ssync/config.toml, ~/.ssync.toml, then
 # ./.ssync.toml. Later files override earlier files.
@@ -10,7 +10,7 @@
 [send]
 dest_host = "127.0.0.1"
 dest_port = 9000
-chunk_size = 8900
+chunk_size = 1200
 manifest_repeats = 3
 # Omitted by default to preserve automatic feedback discovery.
 # feedback = true
@@ -77,7 +77,7 @@ delete = false
 skip_unchanged = false
 checksum = false
 dest_port = 9000
-chunk_size = 8900
+chunk_size = 1200
 manifest_repeats = 3
 # Omitted by default to preserve automatic feedback discovery.
 # feedback = true
@@ -107,7 +107,7 @@ open_loop_max_rounds = 10
 json_output = false
 
 [server]
-bind_host = "0.0.0.0"
+bind_host = "127.0.0.1"
 bind_port = 9000
 root_dir = "./received"
 # Omitted by default; when unset, ssync derives the socket path from root_dir.

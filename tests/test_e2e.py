@@ -100,7 +100,7 @@ def test_open_loop_local_transfer(tmp_path: Path) -> None:
         target_path = receiver_dir / source_path.name
         assert _wait_for_file(target_path)
         assert target_path.read_bytes() == source_payload
-        part_path = receiver_dir / f".{result.transfer_id_hex}.part"
+        part_path = receiver_dir / ".ssync-state" / f".{result.transfer_id_hex}.part"
         assert not part_path.exists()
     finally:
         receiver.stop()
@@ -122,6 +122,7 @@ def test_open_loop_tail_redundancy_recovers_dropped_last_chunk(tmp_path: Path) -
         sender = SpaceSyncSender(
             config=SenderConfig(
                 chunk_size=256,
+                inter_packet_delay_s=0.0001,
                 enable_feedback=False,
                 drop_every_nth_data=4,
                 tail_redundancy_chunks=4,
@@ -130,13 +131,13 @@ def test_open_loop_tail_redundancy_recovers_dropped_last_chunk(tmp_path: Path) -
         result = sender.send_file(source_path, "127.0.0.1", receiver.bind_port)
 
         assert result.total_chunks == 4
-        assert result.completed is True
+        assert result.transmission_complete is True
+        assert result.completed is False
         target_path = receiver_dir / source_path.name
         assert _wait_for_file(target_path, timeout_s=8.0)
         assert target_path.read_bytes() == source_payload
     finally:
         receiver.stop()
-
 
 
 def test_receiver_emits_monitor_ipc_events(tmp_path: Path) -> None:
@@ -203,7 +204,7 @@ def test_receiver_monitor_ipc_cleans_up_stale_socket_path(tmp_path: Path) -> Non
     assert not ipc_socket_path.exists()
 
 
-def test_feedback_zero_chunk_send_returns_immediately(tmp_path: Path) -> None:
+def test_feedback_zero_chunk_waits_for_receiver_confirmation(tmp_path: Path) -> None:
     receiver_dir = tmp_path / "rx-empty-feedback"
     receiver = SpaceSyncReceiver(
         bind_host="127.0.0.1",
@@ -230,7 +231,7 @@ def test_feedback_zero_chunk_send_returns_immediately(tmp_path: Path) -> None:
         target_path = receiver_dir / source_path.name
         assert _wait_for_file(target_path)
         assert target_path.read_bytes() == b""
-        part_path = receiver_dir / f".{result.transfer_id_hex}.part"
+        part_path = receiver_dir / ".ssync-state" / f".{result.transfer_id_hex}.part"
         assert not part_path.exists()
     finally:
         receiver.stop()
@@ -262,7 +263,7 @@ def test_receiver_can_keep_part_file_on_success(tmp_path: Path) -> None:
         target_path = receiver_dir / source_path.name
         assert _wait_for_file(target_path)
         assert target_path.read_bytes() == source_payload
-        part_path = receiver_dir / f".{result.transfer_id_hex}.part"
+        part_path = receiver_dir / ".ssync-state" / f".{result.transfer_id_hex}.part"
         assert part_path.exists()
         assert part_path.read_bytes() == source_payload
     finally:
@@ -520,7 +521,7 @@ def test_receiver_ignores_beacon_for_unknown_transfer(tmp_path: Path) -> None:
         file_name="beacon/known.bin",
         chunk_size=128,
     )
-    unknown_transfer_id = b"\x9A" * 16
+    unknown_transfer_id = b"\x9a" * 16
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver_sock:
         receiver_sock.bind(("127.0.0.1", 0))
@@ -768,7 +769,7 @@ def test_receiver_recovers_incomplete_transfer_after_restart(tmp_path: Path) -> 
     finally:
         receiver.stop()
 
-    journal_path = receiver_dir / ".ssync-journal.json"
+    journal_path = receiver_dir / ".ssync-state" / "journal.json"
     assert journal_path.exists()
     journal_raw = json.loads(journal_path.read_text(encoding="utf-8"))
     assert "transfers" in journal_raw
@@ -920,7 +921,7 @@ def test_receiver_keeps_stale_incomplete_transfer_for_resume(tmp_path: Path) -> 
             stop_requested=lambda: time.monotonic() >= stop_deadline,
         )
         assert result.completed is False
-        journal_path = receiver_dir / ".ssync-journal.json"
+        journal_path = receiver_dir / ".ssync-state" / "journal.json"
         assert _wait_for_file(journal_path, timeout_s=2.0)
         time.sleep(0.8)
         journal = json.loads(journal_path.read_text(encoding="utf-8"))
@@ -979,8 +980,7 @@ def test_receiver_completed_transfers_has_single_entry_per_transfer(tmp_path: Pa
         receiver.stop()
 
 
-
-def test_receiver_hides_fully_received_no_feedback_transfer_from_active_journal(
+def test_receiver_removes_completed_published_transfer_from_journal(
     tmp_path: Path,
 ) -> None:
     receiver_dir = tmp_path / "rx-hide-finalizing"
@@ -997,20 +997,23 @@ def test_receiver_hides_fully_received_no_feedback_transfer_from_active_journal(
         sender = SpaceSyncSender(
             config=SenderConfig(
                 chunk_size=1024,
+                inter_packet_delay_s=0.0001,
                 enable_feedback=False,
             )
         )
         result = sender.send_file(source_path, "127.0.0.1", receiver.bind_port)
-        assert result.completed is True
+        assert result.transmission_complete is True
+        assert result.completed is False
 
-        journal_path = receiver_dir / ".ssync-journal.json"
+        journal_path = receiver_dir / ".ssync-state" / "journal.json"
         assert _wait_for_file(journal_path, timeout_s=2.0)
         assert _wait_for_predicate(
-            lambda: not any(
-                isinstance(item, dict)
-                and item.get("transfer_id_hex") == result.transfer_id_hex
-                for item in json.loads(journal_path.read_text(encoding="utf-8")).get(
-                    "transfers", []
+            lambda: (
+                not any(
+                    isinstance(item, dict) and item.get("transfer_id_hex") == result.transfer_id_hex
+                    for item in json.loads(journal_path.read_text(encoding="utf-8")).get(
+                        "transfers", []
+                    )
                 )
             ),
             timeout_s=2.0,
@@ -1018,7 +1021,6 @@ def test_receiver_hides_fully_received_no_feedback_transfer_from_active_journal(
         assert _wait_for_file(receiver_dir / source_path.name, timeout_s=8.0)
     finally:
         receiver.stop()
-
 
 
 def test_receiver_clear_request_resets_live_state_and_allows_restart(
@@ -1042,6 +1044,7 @@ def test_receiver_clear_request_resets_live_state_and_allows_restart(
         sender = SpaceSyncSender(
             config=SenderConfig(
                 chunk_size=256,
+                inter_packet_delay_s=0.0001,
                 enable_feedback=False,
             )
         )
@@ -1058,14 +1061,16 @@ def test_receiver_clear_request_resets_live_state_and_allows_restart(
         write_clear_request(receiver_dir)
         assert _wait_for_predicate(lambda: not receiver._transfers, timeout_s=2.0)
         assert _wait_for_predicate(
-            lambda: not receiver._transfer_ids_by_signature
-            and not receiver._completed_hash_cache
-            and not receiver._completed,
+            lambda: (
+                not receiver._transfer_ids_by_signature
+                and not receiver._completed_hash_cache
+                and not receiver._completed
+            ),
             timeout_s=2.0,
         )
 
         second = sender.send_file(source_path, "127.0.0.1", receiver.bind_port)
-        assert second.completed is True
+        assert second.transmission_complete is True
         assert _wait_for_file(receiver_dir / source_path.name, timeout_s=8.0)
         assert (receiver_dir / source_path.name).read_bytes() == source_payload
     finally:
@@ -1153,7 +1158,7 @@ def test_receiver_adaptive_leading_hole_prioritizes_contiguous_prefix(tmp_path: 
         ),
     )
     manifest = TransferManifest(
-        transfer_id=b"\xAA" * 16,
+        transfer_id=b"\xaa" * 16,
         file_name="large.bin",
         file_size=10000 * 1024,
         chunk_size=1024,
@@ -1185,7 +1190,7 @@ def test_receiver_inflight_progress_can_release_early(tmp_path: Path) -> None:
         ),
     )
     manifest = TransferManifest(
-        transfer_id=b"\xBB" * 16,
+        transfer_id=b"\xbb" * 16,
         file_name="progress.bin",
         file_size=4000 * 1024,
         chunk_size=1024,
@@ -1254,7 +1259,7 @@ def test_hash_mismatch_removes_part_file(tmp_path: Path) -> None:
         assert _wait_for_predicate(lambda: bool(receiver.completed_transfers), timeout_s=3.0)
         final_path = receiver_dir / source_path.name
         assert not final_path.exists()
-        part_path = receiver_dir / f".{manifest.transfer_id.hex()}.part"
+        part_path = receiver_dir / ".ssync-state" / f".{manifest.transfer_id.hex()}.part"
         assert not part_path.exists()
         statuses = [
             item
@@ -1265,4 +1270,3 @@ def test_hash_mismatch_removes_part_file(tmp_path: Path) -> None:
         assert statuses[0].hash_mismatch is True
     finally:
         receiver.stop()
-

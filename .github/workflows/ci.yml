@@ -7,6 +7,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.13", "3.14"]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -17,19 +20,26 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version-file: ".python-version"
+          python-version: ${{ matrix.python }}
 
       - name: Sync dependencies
-        run: uv sync --dev
+        run: uv sync --locked --dev
 
       - name: Ruff
-        run: uv run ruff check .
+        run: uv run --locked ruff check .
 
       - name: Mypy
-        run: uv run mypy
+        run: uv run --locked mypy
 
       - name: Pytest
-        run: uv run pytest -q
+        run: uv run --locked pytest -q
+
+      - name: Source archive contract
+        run: |
+          make wheel
+          mkdir /tmp/ssync-sdist
+          tar -xzf dist/ssync-*.tar.gz -C /tmp/ssync-sdist
+          uv run --locked pytest -q /tmp/ssync-sdist/ssync-*/tests/test_makefile.py
 
   install-profiles:
     runs-on: ubuntu-latest
@@ -70,3 +80,6 @@ jobs:
           PY
           .profile-venv/bin/ssync --help
           .profile-venv/bin/ssyncd --help
+
+      - name: Installed CLI transfer and failure checks
+        run: .profile-venv/bin/python scripts/smoke_installed.py

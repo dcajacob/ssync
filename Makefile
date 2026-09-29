@@ -4,8 +4,8 @@ UV ?= uv
 BUILD_FLAGS ?=
 DIST_DIR ?= dist
 
-REMOTE ?= eoi-wsl
-REMOTE_DIR ?= ~/GIT/ssync
+REMOTE ?=
+REMOTE_DIR ?= ssync
 RSYNC ?= rsync
 RSYNC_FLAGS ?= -az --info=stats2,progress2
 RSYNC_FILTERS ?= \
@@ -38,10 +38,13 @@ wheel:
 build: wheel
 
 deploy:
+	@test -n "$(REMOTE)" || (echo "Set REMOTE explicitly" >&2; exit 2)
 	$(RSYNC) $(RSYNC_FLAGS) $(RSYNC_FILTERS) ./ "$(REMOTE):$(REMOTE_DIR)/"
 
 deploy-dry-run:
+	@test -n "$(REMOTE)" || (echo "Set REMOTE explicitly" >&2; exit 2)
 	$(RSYNC) $(RSYNC_FLAGS) --dry-run $(RSYNC_FILTERS) ./ "$(REMOTE):$(REMOTE_DIR)/"
 
 deploy-delete:
+	@test -n "$(REMOTE)" || (echo "Set REMOTE explicitly" >&2; exit 2)
 	$(RSYNC) $(RSYNC_FLAGS) --delete $(RSYNC_FILTERS) ./ "$(REMOTE):$(REMOTE_DIR)/"

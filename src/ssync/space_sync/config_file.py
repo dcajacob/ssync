@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import tomllib
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, Final
+
+from .types import ReceiverConfig, SenderConfig
 
 _LOG_LEVEL_CHOICES: Final[frozenset[str]] = frozenset(
     {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
@@ -19,6 +23,10 @@ _GLOBAL_KEYS: Final[frozenset[str]] = frozenset({"log_level"})
 
 _RECEIVE_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "incomplete_retention_s",
+        "max_file_size_bytes",
+        "max_active_transfers",
+        "max_active_allocation_bytes",
         "bind_host",
         "bind_port",
         "output_dir",
@@ -90,6 +98,10 @@ _MONITOR_KEYS: Final[frozenset[str]] = frozenset(
 
 _SERVER_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "incomplete_retention_s",
+        "max_file_size_bytes",
+        "max_active_transfers",
+        "max_active_allocation_bytes",
         "bind_host",
         "bind_port",
         "root_dir",
@@ -165,9 +177,7 @@ _PATH_KEYS: Final[frozenset[str]] = frozenset(
     {"output_dir", "root_dir", "monitor_ipc_socket", "state_file"}
 )
 
-_APPEND_LIST_KEYS: Final[frozenset[str]] = frozenset(
-    {"destinations", "include", "exclude"}
-)
+_APPEND_LIST_KEYS: Final[frozenset[str]] = frozenset({"destinations", "include", "exclude"})
 
 
 def detect_cli_command(argv: list[str]) -> str | None:
@@ -220,13 +230,11 @@ def _normalize_append_list(value: object, *, key: str, path: Path) -> list[str]:
         for i, item in enumerate(value):
             if not isinstance(item, str):
                 raise ValueError(
-                    f"Invalid type for {key!r} entry {i} in {path}: expected string, got {type(item).__name__}"
+                    f"Invalid {key!r} item {i} in {path}: expected str, got {type(item).__name__}"
                 )
             out.append(item)
         return out
-    raise ValueError(
-        f"Invalid type for {key!r} in {path}: expected string or array of strings, got {type(value).__name__}"
-    )
+    raise ValueError(f"Invalid {key!r} in {path}: expected string(s), got {type(value).__name__}")
 
 
 def _coerce_value(key: str, value: object, *, path: Path) -> object:
@@ -252,7 +260,7 @@ def _coerce_value(key: str, value: object, *, path: Path) -> object:
         upper = value.upper()
         if upper not in _LOG_LEVEL_CHOICES:
             raise ValueError(
-                f"Invalid log_level {value!r} in {path}: must be one of {sorted(_LOG_LEVEL_CHOICES)}"
+                f"Invalid log_level {value!r} in {path}; choices: {sorted(_LOG_LEVEL_CHOICES)}"
             )
         return upper
     if key == "verbose":
@@ -263,7 +271,7 @@ def _coerce_value(key: str, value: object, *, path: Path) -> object:
                 raise ValueError(f"verbose must be >= 0 in {path}")
             return value
         raise ValueError(
-            f"Invalid type for verbose in {path}: expected integer or boolean, got {type(value).__name__}"
+            f"Invalid verbose in {path}: expected int/bool, got {type(value).__name__}"
         )
     if key == "json_output":
         if isinstance(value, bool):
@@ -277,6 +285,29 @@ def _coerce_value(key: str, value: object, *, path: Path) -> object:
         raise ValueError(
             f"Invalid type for feedback in {path}: expected boolean, got {type(value).__name__}"
         )
+    examples = {
+        field.name: field.default for cls in (ReceiverConfig, SenderConfig) for field in fields(cls)
+    }
+    examples.update(
+        dest_port=9000,
+        bind_port=9000,
+        open_loop_max_rounds=10,
+        recursive=False,
+        dry_run=False,
+        delete=False,
+        skip_unchanged=False,
+        checksum=False,
+        refresh_interval_s=0.5,
+    )
+    example = examples.get(key)
+    if isinstance(example, bool) and not isinstance(value, bool):
+        raise ValueError(f"{key} in {path} must be a boolean")
+    if type(example) is int and (type(value) is not int):
+        raise ValueError(f"{key} in {path} must be an integer")
+    if type(example) is float and (
+        not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value)
+    ):
+        raise ValueError(f"{key} in {path} must be a finite number")
     return value
 
 
