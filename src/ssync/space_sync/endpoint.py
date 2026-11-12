@@ -12,16 +12,31 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+import time
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
-from .frames import decode_frame
+from .frames import (
+    NodeBeacon,
+    decode_beacon,
+    decode_frame,
+    decode_request,
+    encode_beacon,
+    encode_request_result,
+    peer_age_ms,
+    try_decode_status,
+)
+from .node_requests import ENDPOINT_OPERATIONS, RequestClient, RequestServer
 from .receiver import SpaceSyncReceiver
 from .sender import SpaceSyncSender
 from .sender_session import SenderSession
-from .types import FrameType, NodeCapability, ReceiverConfig
+from .types import FrameType, NodeCapability, ReceiverConfig, ResultCode
 
 LOGGER = logging.getLogger(__name__)
 _IDLE_TICK_S = 0.05
+# Hearing each other within this window means the link works both ways.
+_TWO_WAY_WINDOW_S = 5.0
 
 
 class Endpoint:
@@ -32,9 +47,22 @@ class Endpoint:
         *,
         sender: SpaceSyncSender,
         receiver_config: ReceiverConfig | None = None,
+        peer: tuple[str, int] | None = None,
+        peer_lock: bool = True,
+        export_dir: Path | None = None,
+        auto_list: bool = False,
+        auto_list_interval_s: float = 60.0,
+        on_peer_listing: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> None:
-        """``receiver_config`` makes this node accept incoming files; without it
-        the node only sends, and incoming METADATA, DATA and REQUESTs are dropped."""
+        """One node of a direct link.
+
+        ``receiver_config`` makes this node accept incoming files; without it the
+        node only sends. ``peer`` is the node at the other end: requests go to it,
+        and with ``peer_lock`` datagrams from anywhere else are dropped.
+        ``export_dir`` is what the peer may LIST and GET; without it those are
+        refused. ``auto_list`` asks the peer for its listing once the link is
+        two-way, and again every ``auto_list_interval_s``.
+        """
         self.bind_host = bind_host
         self.bind_port = bind_port
         self.sender = sender
@@ -43,6 +71,23 @@ class Endpoint:
         self.sock: socket.socket | None = None
         self.failure: BaseException | None = None
         self.control_bytes_charged = 0
+        self.peer: tuple[str, int] | None = None
+        self.peer_lock = peer_lock
+        self.foreign_datagrams = 0
+        if peer is not None:
+            self.set_peer(*peer)
+        self.export_dir = export_dir
+        self.requests = RequestClient(self)
+        self._server: RequestServer | None = None
+        self.auto_list = auto_list
+        self.auto_list_interval_s = auto_list_interval_s
+        self.on_peer_listing = on_peer_listing
+        self.peer_listing: list[dict[str, Any]] | None = None
+        self.peer_listing_at_s = 0.0
+        self._next_auto_list_s = 0.0
+        self._auto_listing = False
+        self._peer_heard_s: dict[tuple[str, int], float] = {}
+        self._beacon_answered_s: dict[tuple[str, int], float] = {}
         self._sessions: dict[tuple[str, int], SenderSession] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -78,6 +123,13 @@ class Endpoint:
                 self.receiver.extra_capabilities = NodeCapability.SENDS
                 self.receiver.sending_transfers = self.sending_transfers
                 self.receiver.control_sent = self._control_sent
+                self.receiver.reply_expected = self.requests.expects
+                self.receiver.reply_received = self.requests.deliver
+            if self.export_dir is not None:
+                self.sender.extra_capabilities |= NodeCapability.SERVES_REQUESTS
+                if self.receiver is not None:
+                    self.receiver.extra_capabilities |= NodeCapability.SERVES_REQUESTS
+            self._server = RequestServer(self, self.export_dir)
         except BaseException:
             sock.close()
             raise
@@ -91,6 +143,37 @@ class Endpoint:
             self.bind_port,
             self.receiver is not None,
         )
+
+    def set_peer(self, host: str, port: int) -> None:
+        self.peer = (socket.gethostbyname(host), port)
+
+    def send_control(self, raw: bytes, destination: tuple[str, int]) -> None:
+        """Send a small control frame now; it is charged to the DATA budget."""
+        sock = self.sock
+        if sock is None:
+            return
+        try:
+            sock.sendto(raw, destination)
+        except OSError:
+            LOGGER.debug("control frame to %s:%d not sent", *destination, exc_info=True)
+            return
+        self._control_sent(destination, len(raw))
+
+    def session_if_open(self, addr: tuple[str, int]) -> SenderSession | None:
+        with self._lock:
+            return self._sessions.get(addr)
+
+    def session_for(self, addr: tuple[str, int]) -> SenderSession:
+        """The session to a peer, opened on first use (e.g. to answer a request)."""
+        session = self.session_if_open(addr)
+        if session is not None:
+            return session
+        try:
+            return self.open_session(*addr)
+        except ValueError:  # opened concurrently
+            session = self.session_if_open(addr)
+            assert session is not None
+            return session
 
     def open_session(
         self,
@@ -142,6 +225,9 @@ class Endpoint:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._server is not None:
+            self._server.close()
+            self._server = None
         with self._lock:
             sessions = list(self._sessions.values())
         for session in sessions:
@@ -176,16 +262,103 @@ class Endpoint:
             LOGGER.exception("endpoint receive loop failed")
 
     def _dispatch(self, raw: bytes, addr: tuple[str, int]) -> None:
+        if self.peer_lock and self.peer is not None and addr != self.peer:
+            self.foreign_datagrams += 1
+            return
         try:
             frame = decode_frame(raw)
         except ValueError:
             return
-        to_sender = frame.frame_type in {FrameType.STATUS, FrameType.BEACON}
-        to_receiver = frame.frame_type != FrameType.STATUS
-        if to_sender:
-            with self._lock:
-                session = self._sessions.get(addr)
+        if frame.frame_type == FrameType.STATUS:
+            status = try_decode_status(frame.payload)
+            if status is not None and self.requests.resolve(status):
+                return
+            session = self.session_if_open(addr)
             if session is not None:
                 session.handle_datagram(raw, addr)
-        if to_receiver and self.receiver is not None:
+            return
+        if frame.frame_type == FrameType.REQUEST:
+            self._handle_request(frame.payload, raw, addr)
+            return
+        if frame.frame_type == FrameType.BEACON:
+            session = self.session_if_open(addr)
+            if session is not None:
+                session.handle_datagram(raw, addr)
+            self._heard_beacon(frame.payload, addr)
+        if self.receiver is not None:
             self.receiver.handle_datagram(raw, addr)
+
+    def _handle_request(self, payload: bytes, raw: bytes, addr: tuple[str, int]) -> None:
+        try:
+            request = decode_request(payload)
+        except ValueError:
+            return
+        if request.op in {int(op) for op in ENDPOINT_OPERATIONS} and self._server is not None:
+            self._server.handle(request, addr)
+        elif self.receiver is not None:
+            self.receiver.handle_datagram(raw, addr)  # FILE_INFO, and refusals of the rest
+        else:
+            self.send_control(encode_request_result(request.token, ResultCode.NOT_SUPPORTED), addr)
+
+    def node_beacon(self, addr: tuple[str, int]) -> bytes:
+        """This node's beacon to one peer, covering both of its sides."""
+        capabilities = NodeCapability.SENDS | self.sender.extra_capabilities
+        heard = self._peer_heard_s.get(addr, 0.0)
+        return encode_beacon(
+            NodeBeacon(
+                self.sender.node_id,
+                int(capabilities),
+                peer_age_ms(heard, time.monotonic()),
+                self.sending_transfers(),
+            )
+        )
+
+    def _heard_beacon(self, payload: bytes, addr: tuple[str, int]) -> None:
+        """Answer a beacon at once while the link is coming up, then maybe list.
+
+        A node replies when it had not heard this peer for a while, or when the
+        peer says it has not heard us. Both sides then learn within one round
+        trip that the link is two-way, even if no transfer is running.
+        """
+        try:
+            beacon = decode_beacon(payload)
+        except ValueError:
+            return
+        if beacon.node_id == self.sender.node_id:
+            return
+        now = time.monotonic()
+        link_was_quiet = now - self._peer_heard_s.get(addr, 0.0) >= _TWO_WAY_WINDOW_S
+        self._peer_heard_s[addr] = now
+        peer_cannot_hear_us = beacon.peer_age_ms >= _TWO_WAY_WINDOW_S * 1000
+        if (link_was_quiet or peer_cannot_hear_us) and (
+            now - self._beacon_answered_s.get(addr, 0.0) >= 1.0
+        ):
+            self._beacon_answered_s[addr] = now
+            self.send_control(self.node_beacon(addr), addr)
+        if not peer_cannot_hear_us:
+            self._maybe_auto_list(beacon.capabilities, addr)
+
+    def _maybe_auto_list(self, capabilities: int, addr: tuple[str, int]) -> None:
+        """Fetch the peer's listing once the link is clearly two-way."""
+        if not self.auto_list or self.receiver is None or addr != self.peer:
+            return
+        if not capabilities & NodeCapability.SERVES_REQUESTS:
+            return
+        if self._auto_listing or time.monotonic() < self._next_auto_list_s:
+            return
+        self._auto_listing = True
+        threading.Thread(target=self._auto_list_once, name="ssync-auto-list", daemon=True).start()
+
+    def _auto_list_once(self) -> None:
+        try:
+            listing = self.requests.list_files(timeout=self.auto_list_interval_s)
+        except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+            LOGGER.info("automatic listing of the peer failed: %s", exc)
+            self._next_auto_list_s = time.monotonic() + min(10.0, self.auto_list_interval_s)
+        else:
+            self.peer_listing, self.peer_listing_at_s = listing, time.time()
+            self._next_auto_list_s = time.monotonic() + self.auto_list_interval_s
+            if self.on_peer_listing is not None:
+                self.on_peer_listing(listing)
+        finally:
+            self._auto_listing = False

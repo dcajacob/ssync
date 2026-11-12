@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import os
+import socket
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+
+from ssync.space_sync.endpoint import Endpoint
+from ssync.space_sync.frames import Request, encode_manifest, encode_request
+from ssync.space_sync.manifest import TransferManifest
+from ssync.space_sync.node_requests import RequestRefused
+from ssync.space_sync.sender import SpaceSyncSender
+from ssync.space_sync.types import (
+    ContentKind,
+    MetadataType,
+    ReceiverConfig,
+    RequestField,
+    RequestOp,
+    ResultCode,
+    SenderConfig,
+)
+
+
+def wait_for(predicate: Callable[[], bool], timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def make_node(root: Path, *, export: Path | None = None, **sender: object) -> Endpoint:
+    settings: dict[str, object] = {
+        "chunk_size": 1000,
+        "enable_feedback": True,
+        "auto_feedback_discovery": False,
+        "feedback_wait_s": 0.3,
+    }
+    return Endpoint(
+        "127.0.0.1",
+        0,
+        sender=SpaceSyncSender(SenderConfig(**{**settings, **sender})),  # type: ignore[arg-type]
+        receiver_config=ReceiverConfig(root, enable_feedback=True),
+        export_dir=export,
+    )
+
+
+@pytest.fixture
+def export(tmp_path: Path) -> Path:
+    root = tmp_path / "export"
+    (root / "logs" / "old").mkdir(parents=True)
+    (root / "logs" / "a.bin").write_bytes(os.urandom(3000))
+    (root / "logs" / "b.txt").write_bytes(b"hello")
+    (root / "logs" / "old" / "c.bin").write_bytes(b"c" * 10)
+    (root / "top.bin").write_bytes(b"t" * 7)
+    (root / ".ssync-hidden").write_bytes(b"x")
+    (root / "outside-link").symlink_to(tmp_path)
+    return root
+
+
+@pytest.fixture
+def link(tmp_path: Path, export: Path) -> Iterator[tuple[Endpoint, Endpoint]]:
+    """A spacecraft that exports a directory and a ground station, peered."""
+    with (
+        make_node(tmp_path / "craft-in", export=export, max_data_rate_bps=8_000_000) as craft,
+        make_node(tmp_path / "ground-in") as ground,
+    ):
+        craft.set_peer("127.0.0.1", ground.bind_port)
+        ground.set_peer("127.0.0.1", craft.bind_port)
+        yield craft, ground
+
+
+def received(ground: Endpoint, name: str) -> Path:
+    assert ground.receiver is not None
+    return ground.receiver.config.output_dir / name
+
+
+def test_list_returns_regular_files_without_following_links(
+    link: tuple[Endpoint, Endpoint],
+) -> None:
+    _, ground = link
+    paths = {entry["path"] for entry in ground.requests.list_files()}
+    assert paths == {"logs/a.bin", "logs/b.txt", "logs/old/c.bin", "top.bin"}
+    shallow = ground.requests.list_files("logs", recursive=False)
+    assert {entry["path"] for entry in shallow} == {"logs/a.bin", "logs/b.txt"}
+    assert all(set(entry) == {"path", "size", "mtime_ns"} for entry in shallow)
+    assert [e["path"] for e in ground.requests.list_files(pattern="*.bin")] == [
+        "logs/a.bin",
+        "logs/old/c.bin",
+        "top.bin",
+    ]
+    # The listing is handed to the requester, never published as a file.
+    assert not any(received(ground, "").glob("reply-*"))
+    for missing in ("nope", "outside-link", "../export"):
+        with pytest.raises(RequestRefused) as refused:
+            ground.requests.list_files(missing)
+        assert refused.value.result in {ResultCode.NOT_FOUND, ResultCode.BAD_REQUEST}
+
+
+def test_get_delivers_the_file_and_refuses_what_is_not_exported(
+    link: tuple[Endpoint, Endpoint], export: Path
+) -> None:
+    _, ground = link
+    ground.requests.get("logs/a.bin")
+    wait_for(lambda: received(ground, "logs/a.bin").exists())
+    assert received(ground, "logs/a.bin").read_bytes() == (export / "logs/a.bin").read_bytes()
+    ground.requests.get("top.bin", save_as="saved/top-copy.bin")
+    wait_for(lambda: received(ground, "saved/top-copy.bin").exists())
+    for path in ("missing.bin", "outside-link", "../secret", "logs"):
+        with pytest.raises(RequestRefused) as refused:
+            ground.requests.get(path)
+        assert refused.value.result == ResultCode.NOT_FOUND
+
+
+def test_get_now_preempts_the_current_file_which_then_resumes(
+    link: tuple[Endpoint, Endpoint], tmp_path: Path, export: Path
+) -> None:
+    craft, ground = link
+    big = tmp_path / "big.bin"
+    big.write_bytes(os.urandom(2_000_000))  # about 2 s at 8 Mbit/s
+    session = craft.session_for(("127.0.0.1", ground.bind_port))
+    streaming = session.submit(big, remote_name="big.bin")
+    wait_for(lambda: streaming.cursor > 200, timeout=5)
+    ground.requests.get("logs/a.bin", now=True)
+    wait_for(lambda: received(ground, "logs/a.bin").exists())
+    assert not streaming.primary_done.is_set()  # the small file overtook it
+    result = streaming.wait(20)
+    assert result.outcome == "verified_complete"
+    # The interrupted file resumed where it was: no chunk went out twice.
+    assert streaming.primary_chunks == streaming.manifest.total_chunks
+    assert received(ground, "big.bin").read_bytes() == big.read_bytes()
+
+
+def test_cancel_and_queue_info(link: tuple[Endpoint, Endpoint], tmp_path: Path) -> None:
+    craft, ground = link
+    big = tmp_path / "big.bin"
+    big.write_bytes(os.urandom(3_000_000))
+    session = craft.session_for(("127.0.0.1", ground.bind_port))
+    streaming = session.submit(big, remote_name="big.bin")
+    queue = ground.requests.queue_info()
+    assert [entry["path"] for entry in queue] == ["big.bin"]
+    assert queue[0]["transfer_id"] == streaming.manifest.transfer_id.hex()
+    ground.requests.cancel(path="big.bin")
+    assert streaming.wait(5).outcome == "cancelled"
+    with pytest.raises(RequestRefused) as refused:
+        ground.requests.cancel(path="big.bin")
+    assert refused.value.result == ResultCode.NOT_FOUND
+
+
+def test_repeated_request_does_no_new_work(link: tuple[Endpoint, Endpoint]) -> None:
+    craft, ground = link
+    raw = encode_request(
+        Request(b"\x42" * 16, int(RequestOp.GET), fields={int(RequestField.PATH): b"top.bin"})
+    )
+    assert ground.sock is not None
+    for _ in range(3):
+        ground.sock.sendto(raw, ("127.0.0.1", craft.bind_port))
+    wait_for(lambda: received(ground, "top.bin").exists())
+    session = craft.session_if_open(("127.0.0.1", ground.bind_port))
+    assert session is not None and len(session.handles) == 1
+
+
+@pytest.mark.parametrize("op", [RequestOp.DELETE, RequestOp.TAKE])
+def test_reserved_operations_are_refused(link: tuple[Endpoint, Endpoint], op: RequestOp) -> None:
+    _, ground = link
+    with pytest.raises(RequestRefused) as refused:
+        ground.requests.ask(op, {int(RequestField.PATH): b"top.bin"})
+    assert refused.value.result == ResultCode.NOT_SUPPORTED
+
+
+def test_node_without_export_refuses_list_and_get(tmp_path: Path) -> None:
+    with make_node(tmp_path / "a") as a, make_node(tmp_path / "b") as b:
+        b.set_peer("127.0.0.1", a.bind_port)
+        a.set_peer("127.0.0.1", b.bind_port)
+        for ask in (lambda: b.requests.list_files(), lambda: b.requests.get("x")):
+            with pytest.raises(RequestRefused) as refused:
+                ask()
+            assert refused.value.result == ResultCode.NOT_SUPPORTED
+
+
+def test_unrequested_listing_is_refused(link: tuple[Endpoint, Endpoint], tmp_path: Path) -> None:
+    craft, ground = link
+    fake = tmp_path / "fake.jsonl"
+    fake.write_bytes(b'{"path": "x"}\n')
+    session = craft.session_for(("127.0.0.1", ground.bind_port))
+    handle = session.submit(
+        fake,
+        remote_name="reply-fake.jsonl",
+        metadata={
+            int(MetadataType.IN_REPLY_TO): b"\x07" * 16,
+            int(MetadataType.CONTENT_KIND): bytes([ContentKind.DIRECTORY_LISTING]),
+        },
+    )
+    result = handle.wait(5)
+    assert result.outcome == "refused" and result.reason == "not_permitted"
+    assert not received(ground, "reply-fake.jsonl").exists()
+
+
+def test_peer_lock_drops_other_senders(link: tuple[Endpoint, Endpoint]) -> None:
+    _, ground = link
+    manifest = TransferManifest.from_bytes(raw=b"abc", file_name="intruder.bin", chunk_size=2)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stranger:
+        stranger.sendto(encode_manifest(manifest), ("127.0.0.1", ground.bind_port))
+    wait_for(lambda: ground.foreign_datagrams == 1)
+    assert ground.receiver is not None and not ground.receiver._transfers
+
+
+def test_requests_are_no_ops_when_the_return_path_is_down(
+    link: tuple[Endpoint, Endpoint], tmp_path: Path
+) -> None:
+    craft, ground = link
+    craft.set_peer("127.0.0.2", ground.bind_port)  # craft now hears nothing from ground
+    big = tmp_path / "big.bin"
+    big.write_bytes(os.urandom(400_000))
+    session = craft.session_for(("127.0.0.1", ground.bind_port))
+    streaming = session.submit(big, remote_name="big.bin")
+    with pytest.raises(TimeoutError):
+        ground.requests.get("top.bin", now=True, timeout=1)
+    wait_for(lambda: streaming.primary_done.is_set())
+    assert [handle.manifest.file_name for handle in session.live_handles()] in ([], ["big.bin"])
+    assert not received(ground, "top.bin").exists()
+    session.cancel_transfer(streaming)
+
+
+def test_ground_lists_the_peer_automatically_once_the_link_is_two_way(
+    tmp_path: Path, export: Path
+) -> None:
+    listings: list[list[dict[str, object]]] = []
+    with make_node(tmp_path / "craft-in", export=export) as craft:
+        ground = Endpoint(
+            "127.0.0.1",
+            0,
+            sender=SpaceSyncSender(SenderConfig(chunk_size=1000, feedback_wait_s=0.3)),
+            receiver_config=ReceiverConfig(tmp_path / "ground-in", enable_feedback=True),
+            auto_list=True,
+            on_peer_listing=listings.append,
+        )
+        with ground:
+            craft.set_peer("127.0.0.1", ground.bind_port)
+            ground.set_peer("127.0.0.1", craft.bind_port)
+            payload = tmp_path / "pass.bin"
+            payload.write_bytes(os.urandom(300_000))
+            session = craft.session_for(("127.0.0.1", ground.bind_port))
+            assert session.submit(payload).wait(20).outcome == "verified_complete"
+            wait_for(lambda: bool(listings), timeout=15)
+            assert ground.peer_listing == listings[0]
+            assert {e["path"] for e in listings[0]} >= {"logs/a.bin", "top.bin"}
