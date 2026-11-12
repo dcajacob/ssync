@@ -9,8 +9,9 @@ wire version. Independent vectors live in `tests/test_protocol_vectors.py`.
 Version 2 adds the REQUEST frame and result codes, names the checksum
 algorithm in METADATA, and moves the file-info query off its METADATA disguise.
 Version 1 was never released; it is rejected, with no compatibility mode.
-Node-level beacons, a single shared port per node, and the remaining request
-operations are planned and described as such below.
+BEACON describes a node rather than a transfer, and a node can carry files in
+both directions over one UDP port. The remaining request operations are planned
+and described as such below.
 
 ## Encapsulation and common header
 
@@ -224,14 +225,38 @@ which only means not yet.
 
 | Bytes | Field |
 |---:|---|
-| 1 | Role: SENDER=1, RECEIVER=2 |
-| 16 | Transfer ID |
+| 16 | Node ID |
+| 2 | Capabilities |
 | 4 | Peer-beacon age in milliseconds |
+| 2 | Files this node is currently sending |
 
-`0xffffffff` means never observed; measured ages saturate below that value.
-The decoder also accepts the legacy 17-byte payload without age. Encoders emit
-the modern 21-byte payload. Beacons are liveness telemetry, not repair-capability
-or delivery signals. Only relevant matching STATUS enables automatic repair.
+A beacon describes the node, not a transfer. The node ID is random, persisted in
+the node's private state directory, and stays the same across restarts; a node
+that both sends and receives uses one ID for both. Capability flags:
+RECEIVES=0x01 (accepts incoming files), FEEDBACK=0x02 (sends repair and
+completion STATUS), SENDS=0x04, SERVES_REQUESTS=0x08 (answers LIST and GET;
+not yet set by the reference implementation).
+
+Peer-beacon age is the time since this node last heard a beacon from the host it
+is addressing; `0xffffffff` means never, and measured ages saturate below it.
+
+A receiver treats a peer's beacon as liveness for every unfinished transfer from
+that host. A sender treats it as evidence that the return path works, which
+drives uplink-loss detection and recovery; it does not count as progress for any
+one transfer, which only STATUS provides, and it never enables repair. A node
+ignores a beacon carrying its own node ID.
+
+## Nodes and ports
+
+A node endpoint owns one UDP socket. It routes STATUS to the sender side for
+that peer, METADATA, DATA and REQUEST to the receiver side, and a peer's BEACON
+to both; both sides transmit from the same socket. A peer therefore sees one
+address for the node whichever way a file moves, and a sender on an endpoint
+omits the reply-port TLV. When the node's outgoing DATA to a peer is rate
+capped, each control frame the node sends that peer is charged to the same
+budget: control goes at once, later DATA waits, and the link stays within its
+cap. Standalone senders and receivers, as used by `ssync send` and `ssyncd`
+today, keep separate sockets and the reply-port TLV.
 
 ## Transfer lifecycle and outcomes
 
@@ -246,8 +271,9 @@ or delivery signals. Only relevant matching STATUS enables automatic repair.
 6. In open-loop mode, local transmission can finish without remote confirmation:
    `sent_unconfirmed`, never proof of received bytes.
 
-The sender's reply port may differ from its transmitting port. Receiver response
-source ports may also differ from its listening port. Source-host and transfer
+A standalone sender's reply port may differ from its transmitting port, and a
+standalone receiver's response source port may differ from its listening port;
+nodes on an endpoint use one port for everything. Source-host and transfer
 matching is not cryptographic authentication. Network policy/proxies must retain
 both flows. Default feedback idle demotion is 60 seconds; explicit feedback mode
 uses its configured wait/idle/repair budgets. Filesystem operation and transport

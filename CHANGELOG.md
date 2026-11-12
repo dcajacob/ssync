@@ -6,6 +6,11 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Add a node endpoint that sends and receives files over one UDP port, so two
+  nodes can exchange files in both directions at once. Feedback for incoming
+  files is charged to the outgoing rate budget, so it goes ahead of file data.
+- BEACON now describes the node: a persistent node ID, capability flags, peer
+  age and the number of files being sent.
 - Refuse transfers with a reason (not permitted, too large, busy, superseded)
   instead of dropping them silently; senders end refused transfers at once
   with outcome `refused` or `superseded`.
