@@ -131,3 +131,120 @@ def test_file_info_refusal_raises(receiver: SpaceSyncReceiver) -> None:
             remote_name="",
             include_checksum=False,
         )
+
+
+def refusal_for(receiver: SpaceSyncReceiver, manifest: object) -> object:
+    """Offer METADATA from a fresh peer and return what comes back, or None."""
+    from ssync.space_sync.frames import encode_manifest
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.5)
+        sock.sendto(encode_manifest(manifest), ("127.0.0.1", receiver.bind_port))  # type: ignore[arg-type]
+        try:
+            return decode_status(decode_frame(sock.recv(65535)).payload)
+        except TimeoutError:
+            return None
+
+
+@pytest.fixture
+def feedback_receiver(tmp_path: Path):  # type: ignore[no-untyped-def]
+    instance = SpaceSyncReceiver(
+        "127.0.0.1",
+        0,
+        ReceiverConfig(
+            tmp_path / "received",
+            enable_feedback=True,
+            beacon_interval_s=0,
+            max_file_size_bytes=1000,
+            max_active_transfers=1,
+        ),
+    )
+    instance.start()
+    try:
+        yield instance
+    finally:
+        instance.stop()
+
+
+def test_receiver_names_its_reason_for_refusing_a_transfer(
+    feedback_receiver: SpaceSyncReceiver,
+) -> None:
+    from ssync.space_sync.manifest import TransferManifest
+
+    def offer(raw: bytes, name: str) -> object:
+        return refusal_for(
+            feedback_receiver, TransferManifest.from_bytes(raw=raw, file_name=name, chunk_size=10)
+        )
+
+    unsafe = offer(b"x" * 20, ".ssync-state/journal.json")
+    assert unsafe.result == ResultCode.NOT_PERMITTED  # type: ignore[attr-defined]
+    too_large = offer(b"x" * 2000, "big.bin")
+    assert too_large.result == ResultCode.TOO_LARGE  # type: ignore[attr-defined]
+    first = offer(b"a" * 20, "one.bin")
+    assert first is None or first.kind == StatusKind.TRANSFER  # type: ignore[attr-defined]
+    full = offer(b"b" * 20, "two.bin")  # max_active_transfers=1
+    assert full.result == ResultCode.BUSY  # type: ignore[attr-defined]
+    assert feedback_receiver.failure is None
+
+
+def test_superseded_sender_is_told_and_late_repeats_are_answered(
+    feedback_receiver: SpaceSyncReceiver,
+) -> None:
+    import os
+
+    from ssync.space_sync.frames import encode_data_chunk, encode_manifest
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.types import MetadataType
+
+    def version(raw: bytes, mtime: int) -> TransferManifest:
+        stamp = {int(MetadataType.SOURCE_MTIME_NS): mtime.to_bytes(8, "big")}
+        return TransferManifest.from_bytes(
+            raw=raw, file_name="report.bin", chunk_size=10, metadata=stamp
+        )
+
+    old, new = version(os.urandom(30), 1), version(os.urandom(30), 2)
+    address = ("127.0.0.1", feedback_receiver.bind_port)
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as old_peer,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as new_peer,
+    ):
+        old_peer.bind(("127.0.0.1", 0))
+        old_peer.settimeout(1)
+        new_peer.bind(("127.0.0.1", 0))
+        old_peer.sendto(encode_manifest(old), address)
+        old_peer.sendto(encode_data_chunk(old.transfer_id, 0, b"\0" * 10), address)
+        new_peer.sendto(encode_manifest(new), address)
+
+        def next_result() -> object:
+            while True:
+                status = decode_status(decode_frame(old_peer.recv(65535)).payload)
+                if status.kind == StatusKind.REQUEST_RESULT:
+                    return status
+
+        notice = next_result()
+        assert notice.transfer_id == old.transfer_id  # type: ignore[attr-defined]
+        assert notice.result == ResultCode.SUPERSEDED  # type: ignore[attr-defined]
+        old_peer.sendto(encode_manifest(old), address)  # a repeat that crossed the notice
+        assert next_result().result == ResultCode.SUPERSEDED  # type: ignore[attr-defined]
+
+
+def test_refused_transfer_ends_promptly_with_its_reason(
+    feedback_receiver: SpaceSyncReceiver, tmp_path: Path
+) -> None:
+    import time
+
+    from ssync.space_sync.sender import SpaceSyncSender
+    from ssync.space_sync.types import SenderConfig
+
+    source = tmp_path / "big.bin"
+    source.write_bytes(b"x" * 5000)  # over max_file_size_bytes=1000
+    sender = SpaceSyncSender(
+        SenderConfig(chunk_size=100, enable_feedback=True, auto_feedback_discovery=False)
+    )
+    started = time.monotonic()
+    with sender.open_session("127.0.0.1", feedback_receiver.bind_port) as session:
+        result = session.submit(source).wait(10)
+    assert result.outcome == "refused" and result.reason == "too_large"
+    assert not result.transmission_complete
+    assert time.monotonic() - started < 3  # not the 60 s silence timeout

@@ -33,7 +33,16 @@ from .manifest import TransferManifest
 from .ranges import iter_range_chunks, merge_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .storage import payload_parts
-from .types import BeaconRole, FrameType, MetadataType, Range, SendResult, StatusKind, TransferState
+from .types import (
+    BeaconRole,
+    FrameType,
+    MetadataType,
+    Range,
+    ResultCode,
+    SendResult,
+    StatusKind,
+    TransferState,
+)
 from .uplink import UplinkHealth
 
 if TYPE_CHECKING:
@@ -528,7 +537,7 @@ class SenderSession:
                 "repair_chunks": self._repair_total + sum(h.repaired_chunks for h in self.handles),
             }
 
-    def _finish(self, h: TransferHandle, outcome: str) -> None:
+    def _finish(self, h: TransferHandle, outcome: str, reason: str = "") -> None:
         # Writer owns readers and terminal publication; called under cv.
         if h.done.is_set():
             return
@@ -544,6 +553,7 @@ class SenderSession:
             outcome == "verified_complete",
             outcome,
             repeated_chunks=h.repeated_chunks,
+            reason=reason,
         )
         h.done.set()
         self.live.pop(h.manifest.transfer_id, None)
@@ -590,7 +600,8 @@ class SenderSession:
             with self.cv:
                 h = self.live.get(tid) if tid is not None else None
                 if not (self.config.enable_feedback or self.config.auto_feedback_discovery) or (
-                    status is not None and status.kind != StatusKind.TRANSFER
+                    status is not None
+                    and status.kind not in {StatusKind.TRANSFER, StatusKind.REQUEST_RESULT}
                 ):
                     continue
                 if h is None and tid not in self._recent_ids:
@@ -605,6 +616,9 @@ class SenderSession:
                     self._auto_feedback_active = True
                     self.sender._remember_feedback(self.destination, True, h.last_activity_s)
                 if status is None:
+                    continue
+                if status.kind == StatusKind.REQUEST_RESULT:
+                    self._refused(h, status.result)
                     continue
                 # Defer cleanup to writer, which may currently be pacing/reading this file.
                 if status.state in {TransferState.COMPLETE, TransferState.HASH_MISMATCH}:
@@ -643,6 +657,29 @@ class SenderSession:
                             _Request(ranges, indexes, next(indexes), h.last_activity_s)
                         )
                 self.cv.notify_all()
+
+    def _refused(self, h: TransferHandle, result: ResultCode | None) -> None:
+        """End a transfer the receiver will not take; BUSY only means not yet."""
+        if result in {None, ResultCode.ACCEPTED, ResultCode.BUSY}:
+            return
+        assert result is not None
+        LOGGER.warning(
+            "transfer_id=%s file=%s refused by receiver: %s",
+            h.manifest.transfer_id.hex(),
+            h.manifest.file_name,
+            result.name,
+        )
+        h.result = SendResult(
+            h.manifest.transfer_id.hex(),
+            h.manifest.total_chunks,
+            completed=False,
+            outcome="superseded" if result == ResultCode.SUPERSEDED else "refused",
+            reason=result.name.lower(),
+        )
+        h.cancel_event.set()
+        h.repair_cancel_event.set()
+        h.repeat_cancel_event.set()
+        self.cv.notify_all()
 
     def _control_deadline(self, h: TransferHandle, now: float) -> float:
         deadline = now + self.config.feedback_wait_s
@@ -832,7 +869,7 @@ class SenderSession:
                         self._finish(h, "cancelled")
                         continue
                     if h.result is not None:
-                        self._finish(h, h.result.outcome)
+                        self._finish(h, h.result.outcome, h.result.reason)
                         continue
                     if h.last_metadata_s == float("-inf") and not self._source_valid(h):
                         self._finish(h, "source_changed")

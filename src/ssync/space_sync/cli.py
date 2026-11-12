@@ -1386,6 +1386,8 @@ def _run_sender(args: argparse.Namespace) -> int:
             "completed": result.completed,
             "outcome": _outcome(result),
         }
+        if getattr(result, "reason", ""):
+            entry["reason"] = result.reason
         results.append(entry)
         if not args.json_output:
             print(
@@ -1409,6 +1411,7 @@ def _run_sender(args: argparse.Namespace) -> int:
                         "rounds": single["rounds"],
                         "completed": single["completed"],
                         "outcome": single["outcome"],
+                        **({"reason": single["reason"]} if "reason" in single else {}),
                     }
                 )
             )
@@ -2122,7 +2125,14 @@ def _run_sync(args: argparse.Namespace) -> int:
                     with revisit_lock:
                         revisit_active_keys.discard(revisit_key)
                     continue
-                if _outcome(result) in {"failed", "cancelled", "hash_mismatch", "network_error"}:
+                if _outcome(result) in {
+                    "failed",
+                    "cancelled",
+                    "hash_mismatch",
+                    "network_error",
+                    "refused",
+                    "superseded",
+                }:
                     with counters_lock:
                         failed += 1
                     with revisit_lock:

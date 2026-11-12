@@ -222,6 +222,8 @@ class SendResult:
     completed: bool = True
     outcome: str = ""
     repeated_chunks: int = 0
+    # Why the receiver refused the transfer, when it did (a ResultCode name).
+    reason: str = ""
 
     def __post_init__(self) -> None:
         if not self.outcome:

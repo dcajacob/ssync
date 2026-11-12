@@ -190,6 +190,7 @@ class SpaceSyncReceiver:
         self._completed_hash_cache: dict[Path, tuple[tuple[int, ...], bytes]] = {}
         self._cancelled_prefixes: dict[str, None] = {}
         self._cancelled_ids: dict[bytes, None] = {}
+        self._superseded_ids: dict[bytes, None] = {}
         self._pending_pre_metadata: dict[bytes, _PendingPreMetadata] = {}
         self._pending_pre_metadata_total_bytes = 0
         self._monitor_ipc_send_sock: socket.socket | None = None
@@ -325,7 +326,27 @@ class SpaceSyncReceiver:
         idle_s = time.monotonic() - holder.last_activity_s
         return idle_s >= self.config.transfer_inactivity_timeout_s
 
-    def _supersede_transfer_locked(self, tid: bytes, transfer: _TransferStateData) -> None:
+    def _refuse_transfer_locked(
+        self,
+        sock: socket.socket,
+        transfer_id: bytes,
+        result: ResultCode,
+        destination: tuple[str, int],
+    ) -> None:
+        """Tell a sender why its transfer is not being accepted."""
+        self.rejected_packets += int(result != ResultCode.SUPERSEDED)
+        LOGGER.debug("transfer_id=%s refused result=%s", transfer_id.hex(), result.name)
+        if self.config.enable_feedback:
+            self._sendto_best_effort(
+                sock,
+                encode_request_result(transfer_id, result),
+                destination,
+                reason="transfer_refused",
+            )
+
+    def _supersede_transfer_locked(
+        self, sock: socket.socket, tid: bytes, transfer: _TransferStateData
+    ) -> None:
         # The tombstone keeps late packets from reviving the replaced version.
         LOGGER.info(
             "transfer_id=%s superseded file=%s received=%d/%d",
@@ -336,11 +357,17 @@ class SpaceSyncReceiver:
         )
         transfer.cancelled = True
         self._remember_cancelled_id(tid)
+        self._superseded_ids[tid] = None
+        while len(self._superseded_ids) > _CANCELLATION_TOMBSTONE_LIMIT:
+            self._superseded_ids.pop(next(iter(self._superseded_ids)))
         transfer.finalized = True
         transfer.repair_suspended = True
         transfer.repair_pipeline.batches.clear()
         self._mark_journal_dirty_locked()
         self._retry_cancelled_transfers_locked()
+        self._refuse_transfer_locked(
+            sock, tid, ResultCode.SUPERSEDED, self._effective_reply_addr(transfer)
+        )
 
     def _remember_cancelled_id(self, tid: bytes) -> None:
         self._cancelled_ids[tid] = None
@@ -664,6 +691,14 @@ class SpaceSyncReceiver:
     ) -> None:
         with self._lock:
             if manifest.transfer_id in self._cancelled_ids:
+                if manifest.transfer_id in self._superseded_ids:
+                    # A late repeat from the replaced sender, which may have missed the notice.
+                    self._refuse_transfer_locked(
+                        sock,
+                        manifest.transfer_id,
+                        ResultCode.SUPERSEDED,
+                        self._reply_addr_for(manifest, source_addr),
+                    )
                 return
             existing = self._transfers.get(manifest.transfer_id)
             if existing is not None and self._manifest_signature(
@@ -678,10 +713,17 @@ class SpaceSyncReceiver:
         manifest: TransferManifest,
         source_addr: tuple[str, int],
     ) -> None:
+        reply_addr = self._reply_addr_for(manifest, source_addr)
         final_path = self._safe_destination_path(manifest.file_name)
         if final_path is None:
+            self._refuse_transfer_locked(
+                sock, manifest.transfer_id, ResultCode.NOT_PERMITTED, reply_addr
+            )
             return
         if not self._admit_manifest(manifest):
+            self._refuse_transfer_locked(
+                sock, manifest.transfer_id, ResultCode.TOO_LARGE, reply_addr
+            )
             return
         if self._cancelled_prefixes and any(
             ("/".join(payload_parts(manifest.file_name))).startswith(prefix)
@@ -802,8 +844,12 @@ class SpaceSyncReceiver:
             )
             if holder is not None:
                 if not self._supersedes_locked(holder[1], manifest):
+                    # Another transfer owns the path for now; the sender may keep trying.
+                    self._refuse_transfer_locked(
+                        sock, manifest.transfer_id, ResultCode.BUSY, reply_addr
+                    )
                     return
-                self._supersede_transfer_locked(*holder)
+                self._supersede_transfer_locked(sock, *holder)
                 if any(t.final_path == final_path for t in self._transfers.values()):
                     # Staging cleanup is still pending; a metadata retry is admitted later.
                     return
@@ -812,7 +858,9 @@ class SpaceSyncReceiver:
                 or sum(t.manifest.file_size for t in self._transfers.values()) + manifest.file_size
                 > self.config.max_active_allocation_bytes
             ):
-                self.rejected_packets += 1
+                self._refuse_transfer_locked(
+                    sock, manifest.transfer_id, ResultCode.BUSY, reply_addr
+                )
                 return
             relative_part = str(part_path.relative_to(self.config.output_dir))
             # Orphaned staging files are never trusted as received data.
