@@ -18,6 +18,10 @@
   of waiting for a slot; a file dated ahead of the clock is sent once it stops
   changing; a damaged outbox record no longer stops the node; a client that may
   not use the control socket gets a plain error.
+- `ssync bench` keeps its receive measurement to about 256 MB of temporary
+  files at a time and takes `--scratch-dir`; a node refuses a control-socket
+  directory owned by another user; an unresolvable peer name is a plain error
+  (exit 1) instead of a traceback.
 - Repeat unconfirmed outbox files: on a one-way link a node sends each file up
   to `--open-loop-passes` times (10), `--pass-interval-s` apart, under one
   transfer ID so the receiver accumulates chunks across passes; progress

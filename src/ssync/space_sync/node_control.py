@@ -127,7 +127,14 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         self.path = path
         gid = _group_id(group) if group else None
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if path.parent.stat().st_uid == os.getuid():
+        owner = path.parent.stat().st_uid
+        if owner not in {os.getuid(), 0}:
+            # Whoever owns the directory could swap the socket for their own.
+            raise ValueError(
+                f"control socket directory {path.parent} belongs to another user (uid {owner}); "
+                "remove it or choose another with --control-socket"
+            )
+        if owner == os.getuid():
             os.chmod(path.parent, 0o750 if gid is not None else 0o700)
             if gid is not None:
                 os.chown(path.parent, -1, gid)

@@ -24,6 +24,9 @@ from .manifest import TransferManifest
 from .types import ChecksumType, ReceiverConfig, SenderConfig
 
 _HASH_BUFFER = 16 * 1024 * 1024
+# The receive measurement writes real files; it starts over on a fresh one
+# rather than let a fast machine fill a small or RAM-backed temp directory.
+_RECEIVE_SCRATCH_BYTES = 256 * 1024 * 1024
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -39,6 +42,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=64,
         help="File size for the loopback transfer; 0 skips it",
+    )
+    parser.add_argument(
+        "--scratch-dir",
+        type=Path,
+        help=(
+            "Where temporary files go (default: the system temp directory); at most "
+            "about 256 MB, plus twice --loopback-mb"
+        ),
     )
     parser.add_argument("--json", dest="json_output", action="store_true")
 
@@ -59,46 +70,69 @@ def hash_rates(seconds: float) -> dict[str, float]:
     return rates
 
 
-def receive_rate(chunk_size: int, seconds: float) -> float:
-    """DATA packets per second through the receiver's own work, without a socket."""
+def receive_rate(
+    chunk_size: int,
+    seconds: float,
+    scratch_dir: Path | None = None,
+    scratch_bytes: int = _RECEIVE_SCRATCH_BYTES,
+) -> float:
+    """DATA packets per second through the receiver's own work, without a socket.
+
+    Writes at most ``scratch_bytes`` at a time: when a file reaches that size the
+    measurement carries on with a fresh one, and only time spent accepting DATA
+    is counted.
+    """
     from .receiver import SpaceSyncReceiver
 
+    # One chunk is never sent, so a file is never complete and never verified.
+    per_file = max(1, scratch_bytes // chunk_size)
+    total = per_file + 1
+    payload = os.urandom(chunk_size)
+    peer = ("127.0.0.1", 9)
+    accepted, busy = 0, 0.0
     logging.disable(logging.WARNING)
     try:
-        with tempfile.TemporaryDirectory(prefix="ssync-bench-") as scratch:
-            # Enough chunks that the run never reaches the end of the file.
-            total = 2_000_000
-            receiver = SpaceSyncReceiver(
-                "127.0.0.1",
-                0,
-                ReceiverConfig(Path(scratch), max_file_size_bytes=total * chunk_size),
-            )
-            manifest = TransferManifest(
-                uuid.uuid4().bytes, "bench.bin", total * chunk_size, chunk_size, total, b"\0" * 32
-            )
-            payload = os.urandom(chunk_size)
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                peer = ("127.0.0.1", 9)
+        while busy < seconds:
+            with (
+                tempfile.TemporaryDirectory(prefix="ssync-bench-", dir=scratch_dir) as scratch,
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock,
+            ):
+                receiver = SpaceSyncReceiver(
+                    "127.0.0.1",
+                    0,
+                    ReceiverConfig(Path(scratch), max_file_size_bytes=total * chunk_size),
+                )
+                manifest = TransferManifest(
+                    uuid.uuid4().bytes,
+                    "bench.bin",
+                    total * chunk_size,
+                    chunk_size,
+                    total,
+                    b"\0" * 32,
+                )
                 receiver._prepare_transfer(sock, manifest, peer)
-                accepted, started = 0, time.perf_counter()
-                while time.perf_counter() - started < seconds and accepted < total:
-                    receiver._accept_data(sock, manifest.transfer_id, accepted, payload, peer)
-                    accepted += 1
-                elapsed = time.perf_counter() - started
-            receiver.stop()
-            return accepted / elapsed
+                index, started = 0, time.perf_counter()
+                while index < per_file and busy + time.perf_counter() - started < seconds:
+                    receiver._accept_data(sock, manifest.transfer_id, index, payload, peer)
+                    index += 1
+                busy += time.perf_counter() - started
+                accepted += index
+                receiver.stop()
+        return accepted / busy
     finally:
         logging.disable(logging.NOTSET)
 
 
-def loopback_rate(chunk_size: int, size_mb: int) -> dict[str, float]:
+def loopback_rate(
+    chunk_size: int, size_mb: int, scratch_dir: Path | None = None
+) -> dict[str, float]:
     """One verified transfer between two nodes over loopback, with feedback."""
     from .endpoint import Endpoint
     from .sender import SpaceSyncSender
 
     logging.disable(logging.WARNING)
     try:
-        with tempfile.TemporaryDirectory(prefix="ssync-bench-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="ssync-bench-", dir=scratch_dir) as scratch:
             root = Path(scratch)
             source = root / "source.bin"
             with source.open("wb") as stream:
@@ -141,16 +175,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not 1 <= args.chunk_size <= 65475 or args.seconds <= 0 or args.loopback_mb < 0:
         parser.error("need 1 <= --chunk-size <= 65475, --seconds > 0, --loopback-mb >= 0")
+    if args.scratch_dir is not None and not args.scratch_dir.is_dir():
+        parser.error(f"--scratch-dir {args.scratch_dir} is not a directory")
     report: dict[str, Any] = {
         "cpu_count": os.cpu_count(),
         "chunk_size": args.chunk_size,
         "hash_bytes_per_second": hash_rates(args.seconds),
     }
-    packets = receive_rate(args.chunk_size, args.seconds)
+    packets = receive_rate(args.chunk_size, args.seconds, args.scratch_dir)
     report["receive_packets_per_second"] = packets
     report["receive_bytes_per_second"] = packets * args.chunk_size
     if args.loopback_mb:
-        report["loopback"] = loopback_rate(args.chunk_size, args.loopback_mb)
+        report["loopback"] = loopback_rate(args.chunk_size, args.loopback_mb, args.scratch_dir)
     if args.json_output:
         print(json.dumps(report))
         return 0

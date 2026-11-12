@@ -201,22 +201,31 @@ def _run(args: argparse.Namespace) -> int:
         auto_list=args.auto_list,
         sender=sender,
     )
-    node = Node(config)
     stop = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
+    node: Node | None = None
     # Exit status tells a supervisor what to do: 0 stopped on request, 1 failed
     # and is worth restarting, 2 misconfigured (restarting will not help).
     try:
+        node = Node(config)  # resolves the peer's name
         node.start()
         control_path = args.control_socket or default_control_socket(node.endpoint.bind_port)
         control = ControlServer(node, control_path, group=args.control_group)
     except ValueError as exc:
-        node.stop()
+        if node is not None:
+            node.stop()
         print(f"ssync node: {exc}", file=sys.stderr)
         return 2
+    except socket.gaierror as exc:  # may clear up (name service not ready yet): retry
+        print(
+            f"ssync node: cannot resolve the peer {args.peer[0]}: {exc.strerror or exc}",
+            file=sys.stderr,
+        )
+        return 1
     except OSError as exc:
-        node.stop()
+        if node is not None:
+            node.stop()
         print(f"ssync node: {exc}", file=sys.stderr)
         return 1
     control.start()

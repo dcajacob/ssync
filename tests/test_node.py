@@ -582,3 +582,32 @@ def test_a_damaged_outbox_record_does_not_stop_the_node(
     (root / "in" / ".ssync-state" / "outbox.json").write_text(state)
     with make_node(ports[0], ports[1], root, outbox_dir=root / "outbox") as craft:
         wait_for(lambda: outbox_states(craft).get("a.bin") not in (None, "queued", "sending"))
+
+
+def test_control_socket_directory_owned_by_someone_else_is_refused(
+    tmp_path: Path, ports: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import node_control
+
+    with make_node(ports[0], ports[1], tmp_path / "n") as node:
+        squatted = tmp_path / "squatted"
+        squatted.mkdir()
+        # As if another (non-root) user had made the directory first.
+        someone_else = os.getuid() + 4321
+        monkeypatch.setattr(node_control.os, "getuid", lambda: someone_else)
+        with pytest.raises(ValueError, match="belongs to another user"):
+            ControlServer(node, squatted / "node.sock")
+        assert not (squatted / "node.sock").exists()
+
+
+def test_node_run_reports_a_peer_name_that_does_not_resolve(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unresolvable(host: str) -> str:
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "gethostbyname", unresolvable)
+    monkeypatch.setattr("signal.signal", lambda *args: None)
+    command = ["node", "run", "--peer", "ground.invalid:9000", "--bind-port", str(free_port())]
+    assert cli.main(command) == 1  # worth a retry: the name may resolve later
+    assert "cannot resolve the peer ground.invalid" in capsys.readouterr().err
