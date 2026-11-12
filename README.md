@@ -232,6 +232,15 @@ protocol/network headers and control packets. Idle credit is limited to one
 DATA chunk. Reaching a repair-round limit stops further repairs but still allows
 a bounded wait for receiver confirmation, subject to the overall feedback time limit.
 
+Each file is checked end to end with SHA-256 by default. `--checksum-type crc32`
+or `none` trades that for less CPU; `none` trusts the link's own integrity.
+Files are hashed while they are sent, so the first byte leaves at once;
+`--hash-first` hashes before sending instead, which lets a receiver that
+already has the file confirm it before any data moves. A file over 4 MiB also
+carries per-block CRCs, so a failed check resends only the damaged blocks.
+Run `ssync bench` on the target machine to see how fast it hashes and moves
+packets at your chunk size.
+
 Do not modify source files while they are being sent. `--checksum` performs
 content-based unchanged detection; size/mtime-only skip decisions are heuristic.
 Receiver `COMPLETE` short-circuiting always requires a content hash or a verified

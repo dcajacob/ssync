@@ -42,7 +42,7 @@ No legacy FIN, REPAIR_REQUEST, or TRANSFER_COMPLETE frame is implemented.
 | 4 | Chunk size |
 | 4 | Total chunks |
 | 1 | Checksum type: NONE=0, CRC-32=1, SHA-256=2 |
-| 1 | Digest size, which must match the type (0, 4 or 32) |
+| 1 | Digest size: the type's size (0, 4 or 32), or 0 while the sender is still hashing |
 | variable | Whole-file digest |
 | 2 | UTF-8 filename length |
 | variable | UTF-8 filename (1–4096 bytes) |
@@ -70,10 +70,29 @@ ordinary operation should stay well below it and within path MTU.
 | 5 | Optional streaming primary frontier, 4-byte unsigned exclusive original cursor |
 | 6 | In reply to: the 16-byte token of the REQUEST this transfer answers |
 | 7 | Content kind, one byte: FILE=0, DIRECTORY_LISTING=1, QUEUE_LISTING=2; absent means FILE |
+| 8 | Block size for block CRCs, 4-byte count of chunks per block |
+| 9 | Block CRCs: 4-byte first block index, then a 4-byte CRC-32 per block |
 
-The reference implementation currently sends and accepts only SHA-256; the
-other checksum types are reserved for selectable checksums and are refused on
-decode until implemented.
+The whole-file digest is SHA-256 by default; CRC-32 (zlib, big-endian) and none
+are selectable. With none, the receiver checks only that every chunk arrived,
+and never takes an existing same-size file in place of the transfer.
+
+A sender may hash while it sends. Its METADATA then carries a zero-length digest
+until the original pass ends, and the EOF METADATA carries the digest. A
+receiver holding a pending digest takes the digest from a later METADATA for the
+same transfer ID, when nothing else differs, and does not finalize until it has
+it. A sender that must state the digest up front (a revisit without an original
+pass, or a precomputed digest) does so in every METADATA.
+
+Block CRCs locate damage; they never decide integrity. A sender splits the file
+into blocks of whole chunks (4 MiB by default) and computes a CRC-32 per block
+during its original pass. After that pass it sends them in TLV 9 pages, each
+METADATA no larger than a DATA frame: every page once, then one page with each
+later METADATA. A receiver whose whole-file digest does not match, and which
+holds every block's CRC, recomputes them, forgets only the blocks that differ
+and requests them again through normal repair, then verifies the file again. It
+gives up after three rounds, or when every block matches, and reports
+HASH_MISMATCH. Block CRCs are not kept across a receiver restart.
 
 A valid primary frontier is in `0..total_chunks`. Initial zero advertises
 streaming support; `total_chunks` advertises natural original-pass EOF (including
@@ -88,7 +107,10 @@ for session scheduling and shared per-peer request budgets.
 Source mtimes outside the unsigned range are omitted rather than preventing
 byte delivery.
 
-Matching transfer identity is `(file_size, chunk_size, sha256, file_name)`.
+Matching transfer identity is `(file_size, chunk_size, checksum type, digest,
+file_name)`. While the digest is pending, the source mtime stands in for it, so
+only the same source version can resume coverage under a new transfer ID; with
+no mtime, nothing can.
 Conflicting metadata for an active transfer ID is ignored. Matching identity
 under a fresh ID can resume coverage and replay DATA buffered for that ID.
 A different active identity cannot own the same final path concurrently. It
@@ -112,7 +134,7 @@ legacy wire frame types or a capability-negotiation protocol.
 Chunk index must be below total chunks. Each chunk must have exactly
 `min(chunk_size, file_size - chunk_index * chunk_size)` bytes. Validate before
 writing or changing coverage. First valid accepted bytes win; duplicate chunks
-do not overwrite them. Full-file SHA-256 remains the final integrity check.
+do not overwrite them. The whole-file digest remains the final integrity check.
 Unknown-transfer DATA may enter the bounded, expiring pre-metadata buffer; it
 is validated against the manifest before replay. This is deliberate buffering,
 not permission to publish unknown or unverified data.

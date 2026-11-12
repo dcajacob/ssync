@@ -6,6 +6,12 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Make the whole-file checksum selectable (`--checksum-type sha256|crc32|none`).
+  Hash files while sending them so the first byte leaves at once (`--hash-first`
+  restores hashing beforehand). Send per-block CRC-32s so a failed whole-file
+  check resends only the damaged blocks. Add `ssync bench` to measure hashing
+  and packet speed on target hardware.
+- Beacon the peer every two seconds on an idle link.
 - Add requests between linked nodes: list the peer's export directory, get a
   file from it (optionally "now", pre-empting the file in progress, which
   then resumes), cancel a file the peer is sending, and see the peer's send
