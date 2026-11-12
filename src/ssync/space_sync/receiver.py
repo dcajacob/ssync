@@ -14,6 +14,7 @@ import socket
 import stat
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import BinaryIO
 
 from .frames import (
     BEACON_PEER_AGE_NEVER,
+    NodeBeacon,
     Request,
     TransferStatus,
     decode_beacon,
@@ -31,6 +33,7 @@ from .frames import (
     encode_beacon,
     encode_request_result,
     encode_status,
+    peer_age_ms,
 )
 from .manifest import TransferManifest
 from .output_dir import (
@@ -50,9 +53,9 @@ from .streaming_frontier import PrimaryFrontier
 from .types import (
     DEFAULT_SOCKET_TIMEOUT,
     TRANSFER_ID_SIZE,
-    BeaconRole,
     FrameType,
     MetadataType,
+    NodeCapability,
     ReceivedTransferInfo,
     ReceiverConfig,
     RemoteFileInfo,
@@ -171,6 +174,13 @@ class SpaceSyncReceiver:
         self._return_muted = False
         self._feedback_beacon_interval_s = config.beacon_interval_s
         self._peer_beacon_ready: dict[str, float] = {}
+        self._peer_heard_s: dict[str, float] = {}
+        # Replaced by the persisted identity when the receiver starts.
+        self.node_id = uuid.uuid4().bytes
+        # Set by a node endpoint that also sends: what else this node can do,
+        # and how many files it is sending, for the beacon.
+        self.extra_capabilities = NodeCapability.NONE
+        self.sending_transfers: Callable[[], int] = lambda: 0
         self._transfer_ids_by_signature: dict[tuple[int, int, bytes, str], bytes] = {}
         self._completed: dict[bytes, _TerminalTransfer] = {}
         self._thread: threading.Thread | None = None
@@ -403,6 +413,7 @@ class SpaceSyncReceiver:
                 self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 self._rx_sock.bind((self.bind_host, self.bind_port))
             self.bind_port = self._rx_sock.getsockname()[1]
+            self.node_id = self._load_node_id()
             self._load_journal()
         except BaseException:
             if self._rx_sock is not None and self._shared_socket is None:
@@ -481,6 +492,21 @@ class SpaceSyncReceiver:
                 daemon=True,
             )
             self._repair_timer_thread.start()
+
+    def _load_node_id(self) -> bytes:
+        """A node keeps its identity across restarts, in its private state."""
+        relative = f"{STATE_DIR}/node-id"
+        try:
+            with self._storage.open(relative, internal=True) as stream:
+                stored = stream.read(TRANSFER_ID_SIZE + 1)
+            if len(stored) == TRANSFER_ID_SIZE:
+                return stored
+        except FileNotFoundError:
+            pass
+        node_id = uuid.uuid4().bytes
+        with self._storage.open(relative, "wb", internal=True) as stream:
+            stream.write(node_id)
+        return node_id
 
     @property
     def running(self) -> bool:
@@ -686,26 +712,43 @@ class SpaceSyncReceiver:
             return
         if frame_type == FrameType.BEACON:
             try:
-                _role, transfer_id, peer_age = decode_beacon(payload)
+                beacon = decode_beacon(payload)
             except ValueError:
                 return
-            with self._lock:
-                transfer = self._transfers.get(transfer_id)
-                if transfer is None or transfer.finalized:
-                    return
-                transfer.source_addr = source_addr
-                transfer.repair_suspended = False
-                transfer.last_activity_s = time.monotonic()
-                transfer.last_activity_wall_s = time.time()
-                transfer.last_beacon_rx_s = transfer.last_activity_s
-                transfer.last_sender_peer_age_ms = peer_age
-                self._mark_journal_dirty_locked()
-                self._publish_beacon_event_locked(
-                    transfer,
-                    direction="rx",
-                    timestamp_s=transfer.last_activity_s,
-                )
+            if beacon.node_id == self.node_id:
+                return  # our own beacon reflected back
+            self._heard_peer(source_addr, beacon)
             return
+
+    def _heard_peer(self, source_addr: tuple[str, int], beacon: NodeBeacon) -> None:
+        """A node beacon keeps every unfinished transfer from that host alive."""
+        now = time.monotonic()
+        with self._lock:
+            self._peer_heard_s[source_addr[0]] = now
+            for transfer in self._transfers.values():
+                if transfer.finalized or transfer.source_addr[0] != source_addr[0]:
+                    continue
+                transfer.repair_suspended = False
+                transfer.last_activity_s = now
+                transfer.last_activity_wall_s = time.time()
+                transfer.last_beacon_rx_s = now
+                transfer.last_sender_peer_age_ms = beacon.peer_age_ms
+                self._mark_journal_dirty_locked()
+                self._publish_beacon_event_locked(transfer, direction="rx", timestamp_s=now)
+
+    def node_beacon(self, peer_host: str, now: float) -> bytes:
+        """This node's beacon as addressed to one peer host."""
+        capabilities = NodeCapability.RECEIVES | self.extra_capabilities
+        if self.config.enable_feedback:
+            capabilities |= NodeCapability.FEEDBACK
+        return encode_beacon(
+            NodeBeacon(
+                self.node_id,
+                int(capabilities),
+                peer_age_ms(self._peer_heard_s.get(peer_host, 0.0), now),
+                self.sending_transfers(),
+            )
+        )
 
     def _handle_request(
         self, sock: socket.socket, payload: bytes, source_addr: tuple[str, int]
@@ -1641,11 +1684,6 @@ class SpaceSyncReceiver:
             return
         if transfer.last_beacon_s > 0 and now - transfer.last_beacon_s < beacon_interval:
             return
-        if transfer.last_beacon_rx_s > 0:
-            age = int((now - transfer.last_beacon_rx_s) * 1000)
-            peer_age = min(age, BEACON_PEER_AGE_NEVER - 1)
-        else:
-            peer_age = BEACON_PEER_AGE_NEVER
         if transfer.primary_frontier is not None:
             peer = transfer.source_addr[0]
             if now < self._peer_beacon_ready.get(peer, 0):
@@ -1653,11 +1691,7 @@ class SpaceSyncReceiver:
             self._peer_beacon_ready[peer] = now + 0.25
         sent = self._sendto_best_effort(
             sock,
-            encode_beacon(
-                BeaconRole.RECEIVER,
-                transfer.manifest.transfer_id,
-                peer_age,
-            ),
+            self.node_beacon(transfer.source_addr[0], now),
             self._effective_reply_addr(transfer),
             reason="receiver_beacon",
         )

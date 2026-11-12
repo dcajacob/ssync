@@ -9,6 +9,7 @@ import pytest
 
 from ssync.space_sync import sender as sender_module
 from ssync.space_sync.frames import (
+    NodeBeacon,
     TransferStatus,
     decode_data_chunk,
     decode_frame,
@@ -19,7 +20,6 @@ from ssync.space_sync.frames import (
 from ssync.space_sync.manifest import TransferManifest
 from ssync.space_sync.sender import SpaceSyncSender
 from ssync.space_sync.types import (
-    BeaconRole,
     FrameType,
     MetadataType,
     RemoteFileInfo,
@@ -1049,7 +1049,7 @@ def test_send_file_auto_feedback_does_not_promote_on_beacon(tmp_path: Path) -> N
             if not self.sent_uplink and self.transfer_id is not None:
                 self.sent_uplink = True
                 return (
-                    encode_beacon(BeaconRole.RECEIVER, self.transfer_id),
+                    encode_beacon(NodeBeacon(b"\x02" * 16)),
                     ("127.0.0.1", 9000),
                 )
             raise BlockingIOError

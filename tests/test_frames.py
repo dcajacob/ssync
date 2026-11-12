@@ -17,7 +17,7 @@ from ssync.space_sync.frames import (
     encode_status,
 )
 from ssync.space_sync.manifest import TransferManifest
-from ssync.space_sync.types import BeaconRole, FrameType, RemoteFileInfo, StatusKind, TransferState
+from ssync.space_sync.types import FrameType, RemoteFileInfo, StatusKind, TransferState
 
 
 def test_manifest_frame_round_trip() -> None:
@@ -152,13 +152,13 @@ def test_status_file_info_response_round_trip() -> None:
 
 
 def test_beacon_round_trip() -> None:
-    raw = encode_beacon(BeaconRole.SENDER, b"\xee" * 16, peer_beacon_age_ms=1234)
-    parsed = decode_frame(raw)
+    from ssync.space_sync.frames import NodeBeacon
+    from ssync.space_sync.types import NodeCapability
+
+    beacon = NodeBeacon(b"\xee" * 16, int(NodeCapability.SENDS | NodeCapability.RECEIVES), 1234, 3)
+    parsed = decode_frame(encode_beacon(beacon))
     assert parsed.frame_type == FrameType.BEACON
-    role, transfer_id, peer_age = decode_beacon(parsed.payload)
-    assert role == BeaconRole.SENDER
-    assert transfer_id == b"\xee" * 16
-    assert peer_age == 1234
+    assert decode_beacon(parsed.payload) == beacon
 
 
 def test_version_1_frames_are_rejected() -> None:

@@ -15,7 +15,6 @@ from .types import (
     PROTOCOL_VERSION,
     SHA256_SIZE,
     TRANSFER_ID_SIZE,
-    BeaconRole,
     ChecksumType,
     FrameType,
     RemoteFileInfo,
@@ -36,8 +35,8 @@ REQUEST_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sBBH")
 FILE_INFO_RESPONSE_FIXED_STRUCT = struct.Struct(f"!BBQQ{SHA256_SIZE}sH")
 # Older senders compare the raw unsigned timestamp, so zero would match the epoch.
 _UNAVAILABLE_FILE_MTIME_NS = 2**64 - 1
-BEACON_STRUCT = struct.Struct(f"!B{TRANSFER_ID_SIZE}sI")
-_BEACON_STRUCT_LEGACY = struct.Struct(f"!B{TRANSFER_ID_SIZE}s")
+# node_id, capabilities, peer_age_ms, sending_transfers
+BEACON_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sHIH")
 BEACON_PEER_AGE_NEVER: int = 0xFFFFFFFF
 KNOWN_FRAME_TYPE_VALUES = {item.value for item in FrameType}
 
@@ -65,6 +64,18 @@ class Request:
     op: int
     flags: int = 0
     fields: dict[int, bytes] = field(default_factory=dict)
+
+
+@dataclass(slots=True, frozen=True)
+class NodeBeacon:
+    """Liveness and capabilities of a node, not tied to any one transfer."""
+
+    node_id: bytes
+    capabilities: int = 0
+    # Milliseconds since this node last heard a beacon from the peer it is addressing.
+    peer_age_ms: int = 0xFFFFFFFF
+    # Files this node is currently sending.
+    sending_transfers: int = 0
 
 
 @dataclass(slots=True)
@@ -364,27 +375,31 @@ def encode_request_result(token: bytes, result: ResultCode) -> bytes:
     )
 
 
-def encode_beacon(
-    role: BeaconRole,
-    transfer_id: bytes,
-    peer_beacon_age_ms: int = BEACON_PEER_AGE_NEVER,
-) -> bytes:
-    if len(transfer_id) != TRANSFER_ID_SIZE:
-        raise ValueError("Beacon transfer_id size mismatch")
+def encode_beacon(beacon: NodeBeacon) -> bytes:
+    if len(beacon.node_id) != TRANSFER_ID_SIZE:
+        raise ValueError("Beacon node_id size mismatch")
     return encode_frame(
         FrameType.BEACON,
-        BEACON_STRUCT.pack(int(role), transfer_id, peer_beacon_age_ms),
+        BEACON_STRUCT.pack(
+            beacon.node_id,
+            beacon.capabilities & 0xFFFF,
+            min(max(0, beacon.peer_age_ms), BEACON_PEER_AGE_NEVER),
+            min(max(0, beacon.sending_transfers), 0xFFFF),
+        ),
     )
 
 
-def decode_beacon(payload: bytes) -> tuple[BeaconRole, bytes, int]:
-    if len(payload) == BEACON_STRUCT.size:
-        raw_role, transfer_id, peer_age = BEACON_STRUCT.unpack(payload)
-        return BeaconRole(raw_role), transfer_id, peer_age
-    if len(payload) == _BEACON_STRUCT_LEGACY.size:
-        raw_role, transfer_id = _BEACON_STRUCT_LEGACY.unpack(payload)
-        return BeaconRole(raw_role), transfer_id, BEACON_PEER_AGE_NEVER
-    raise ValueError("Beacon payload size mismatch")
+def decode_beacon(payload: bytes) -> NodeBeacon:
+    if len(payload) != BEACON_STRUCT.size:
+        raise ValueError("Beacon payload size mismatch")
+    return NodeBeacon(*BEACON_STRUCT.unpack(payload))
+
+
+def peer_age_ms(last_heard_s: float, now_s: float) -> int:
+    """Encode "time since last heard" for a beacon, saturating below NEVER."""
+    if last_heard_s <= 0:
+        return BEACON_PEER_AGE_NEVER
+    return min(int((now_s - last_heard_s) * 1000), BEACON_PEER_AGE_NEVER - 1)
 
 
 def encode_file_info_response(file_info: RemoteFileInfo) -> bytes:

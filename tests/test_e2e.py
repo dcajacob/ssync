@@ -10,6 +10,7 @@ import pytest
 from ssync.space_sync import receiver as receiver_module
 from ssync.space_sync.frames import (
     HEADER_STRUCT,
+    NodeBeacon,
     decode_frame,
     decode_status,
     encode_beacon,
@@ -21,7 +22,6 @@ from ssync.space_sync.output_dir import write_clear_request
 from ssync.space_sync.receiver import SpaceSyncReceiver
 from ssync.space_sync.sender import SpaceSyncSender
 from ssync.space_sync.types import (
-    BeaconRole,
     FrameType,
     ReceiverConfig,
     SenderConfig,
@@ -528,13 +528,13 @@ def test_receiver_beacon_updates_transfer_activity(tmp_path: Path) -> None:
         receiver._handle_frame(
             receiver_sock,
             FrameType.BEACON,
-            encode_beacon(BeaconRole.SENDER, manifest.transfer_id)[HEADER_STRUCT.size :],
+            encode_beacon(NodeBeacon(b"\x01" * 16))[HEADER_STRUCT.size :],
             ("127.0.0.1", 45678),
         )
         with receiver._lock:
             updated = receiver._transfers[manifest.transfer_id]
             assert updated.last_activity_s > previous
-            assert updated.source_addr == ("127.0.0.1", 45678)
+            assert updated.last_beacon_rx_s > 0
 
 
 def test_receiver_ignores_beacon_for_unknown_transfer(tmp_path: Path) -> None:
@@ -564,8 +564,8 @@ def test_receiver_ignores_beacon_for_unknown_transfer(tmp_path: Path) -> None:
         receiver._handle_frame(
             receiver_sock,
             FrameType.BEACON,
-            encode_beacon(BeaconRole.SENDER, unknown_transfer_id)[HEADER_STRUCT.size :],
-            ("127.0.0.1", 20002),
+            encode_beacon(NodeBeacon(unknown_transfer_id))[HEADER_STRUCT.size :],
+            ("127.0.0.2", 20002),  # a different host: not this transfer's peer
         )
         with receiver._lock:
             after = receiver._transfers[manifest.transfer_id]

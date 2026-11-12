@@ -1,10 +1,10 @@
 """One UDP port per node, carrying files in both directions.
 
 An endpoint owns a single bound socket. It reads every datagram and routes it:
-frames about files this node is sending (STATUS, receiver BEACONs) go to the
-sender session for that peer; everything else (METADATA, DATA, REQUEST, sender
-BEACONs) goes to the node's receiver. Both sides transmit from the same socket,
-so a peer sees one address for this node whichever way a file is moving.
+STATUS frames, which concern files this node is sending, go to the sender
+session for that peer; METADATA, DATA and REQUESTs go to the node's receiver;
+a peer's BEACON goes to both. Both sides transmit from the same socket, and
+share one node ID, so a peer sees one node whichever way a file is moving.
 """
 
 from __future__ import annotations
@@ -14,11 +14,11 @@ import socket
 import threading
 from collections.abc import Callable
 
-from .frames import decode_beacon, decode_frame
+from .frames import decode_frame
 from .receiver import SpaceSyncReceiver
 from .sender import SpaceSyncSender
 from .sender_session import SenderSession
-from .types import BeaconRole, FrameType, ReceiverConfig
+from .types import FrameType, NodeCapability, ReceiverConfig
 
 LOGGER = logging.getLogger(__name__)
 _IDLE_TICK_S = 0.05
@@ -69,6 +69,13 @@ class Endpoint:
                     self.bind_host, self.bind_port, self.receiver_config, shared_socket=sock
                 )
                 self.receiver.start()
+                # One node, one identity: both sides advertise the same ID and abilities.
+                self.sender.node_id = self.receiver.node_id
+                self.sender.extra_capabilities = NodeCapability.RECEIVES
+                if self.receiver_config.enable_feedback:
+                    self.sender.extra_capabilities |= NodeCapability.FEEDBACK
+                self.receiver.extra_capabilities = NodeCapability.SENDS
+                self.receiver.sending_transfers = self.sending_transfers
         except BaseException:
             sock.close()
             raise
@@ -106,6 +113,11 @@ class Endpoint:
             )
             self._sessions[destination] = session
         return session
+
+    def sending_transfers(self) -> int:
+        with self._lock:
+            sessions = list(self._sessions.values())
+        return sum(len(session.live) for session in sessions)
 
     def _forget(self, session: SenderSession) -> None:
         with self._lock:
@@ -152,23 +164,12 @@ class Endpoint:
             frame = decode_frame(raw)
         except ValueError:
             return
-        if self._for_sender(frame.frame_type, frame.payload):
+        to_sender = frame.frame_type in {FrameType.STATUS, FrameType.BEACON}
+        to_receiver = frame.frame_type != FrameType.STATUS
+        if to_sender:
             with self._lock:
                 session = self._sessions.get(addr)
             if session is not None:
                 session.handle_datagram(raw, addr)
-            return
-        if self.receiver is not None:
+        if to_receiver and self.receiver is not None:
             self.receiver.handle_datagram(raw, addr)
-
-    @staticmethod
-    def _for_sender(frame_type: FrameType | None, payload: bytes) -> bool:
-        if frame_type == FrameType.STATUS:
-            return True
-        if frame_type == FrameType.BEACON:
-            try:
-                role, _tid, _age = decode_beacon(payload)
-            except ValueError:
-                return False
-            return role == BeaconRole.RECEIVER
-        return False

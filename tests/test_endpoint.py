@@ -106,3 +106,21 @@ def test_stopping_a_node_cancels_its_live_transfers(tmp_path: Path) -> None:
         time.sleep(0.2)
         sender_node.stop()
         assert handle.wait(3).outcome == "cancelled"
+
+
+def test_a_node_has_one_persistent_identity_and_advertises_both_roles(tmp_path: Path) -> None:
+    from ssync.space_sync.frames import decode_beacon
+    from ssync.space_sync.types import NodeCapability
+
+    with node(tmp_path / "rx") as first:
+        assert first.receiver is not None
+        node_id = first.receiver.node_id
+        assert first.sender.node_id == node_id
+        beacon = decode_beacon(decode_frame(first.receiver.node_beacon("127.0.0.1", 1.0)).payload)
+    assert beacon.node_id == node_id
+    expected = NodeCapability.RECEIVES | NodeCapability.FEEDBACK | NodeCapability.SENDS
+    assert beacon.capabilities == expected
+    with node(tmp_path / "rx") as restarted:
+        assert restarted.receiver is not None and restarted.receiver.node_id == node_id
+    with node(tmp_path / "other") as other:
+        assert other.receiver is not None and other.receiver.node_id != node_id

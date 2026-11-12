@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import IntEnum
+from enum import IntEnum, IntFlag
 from pathlib import Path
 
 PROTOCOL_MAGIC = b"SS"
@@ -26,9 +26,14 @@ class FrameType(IntEnum):
     BEACON = 10
 
 
-class BeaconRole(IntEnum):
-    SENDER = 1
-    RECEIVER = 2
+class NodeCapability(IntFlag):
+    """What a node can do, advertised in its BEACON."""
+
+    NONE = 0
+    RECEIVES = 0x01  # accepts incoming files
+    FEEDBACK = 0x02  # sends repair and completion STATUS for files it receives
+    SENDS = 0x04  # sends files
+    SERVES_REQUESTS = 0x08  # answers LIST and GET
 
 
 class TransferState(IntEnum):

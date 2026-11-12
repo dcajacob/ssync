@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 from .frames import (
     BEACON_PEER_AGE_NEVER,
+    NodeBeacon,
     Request,
     decode_beacon,
     decode_frame,
@@ -35,9 +36,9 @@ from .pacing import DataPacing
 from .ranges import iter_range_chunks, limit_ranges_to_chunk_budget, merge_ranges, summarize_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .types import (
-    BeaconRole,
     FrameType,
     MetadataType,
+    NodeCapability,
     RemoteFileInfo,
     RequestField,
     RequestOp,
@@ -107,6 +108,9 @@ class SpaceSyncSender:
         self._last_auto_uplink_activity_s: float | None = None
         self._feedback_peers: dict[tuple[str, int], float] = {}
         self._feedback_lock = threading.Lock()
+        # A node endpoint shares its persisted identity and capabilities here.
+        self.node_id = uuid.uuid4().bytes
+        self.extra_capabilities = NodeCapability.NONE
 
     def _known_feedback(self, destination: tuple[str, int]) -> bool:
         with self._feedback_lock:
@@ -429,11 +433,12 @@ class SpaceSyncSender:
                         last_uplink_activity_s = time.monotonic()
                         if parsed.frame_type == FrameType.BEACON:
                             try:
-                                _role, _tid, _age = decode_beacon(parsed.payload)
+                                beacon = decode_beacon(parsed.payload)
                             except ValueError:
                                 pass
                             else:
-                                last_peer_beacon_rx_s = time.monotonic()
+                                if beacon.node_id != self.node_id:
+                                    last_peer_beacon_rx_s = time.monotonic()
                             continue
                         if parsed.frame_type != FrameType.STATUS:
                             continue
@@ -1022,11 +1027,12 @@ class SpaceSyncSender:
                 last_uplink_activity_s = time.monotonic()
                 if parsed.frame_type == FrameType.BEACON:
                     try:
-                        _role, _tid, _age = decode_beacon(parsed.payload)
+                        beacon = decode_beacon(parsed.payload)
                     except ValueError:
                         pass
                     else:
-                        last_peer_beacon_rx_s = time.monotonic()
+                        if beacon.node_id != self.node_id:
+                            last_peer_beacon_rx_s = time.monotonic()
                     continue
                 if parsed.frame_type == FrameType.STATUS:
                     status = try_decode_status(parsed.payload)
@@ -1224,7 +1230,14 @@ class SpaceSyncSender:
             return last_beacon_s
         try:
             sock.sendto(
-                encode_beacon(BeaconRole.SENDER, transfer_id, peer_beacon_age_ms),
+                encode_beacon(
+                    NodeBeacon(
+                        self.node_id,
+                        int(NodeCapability.SENDS | self.extra_capabilities),
+                        peer_beacon_age_ms,
+                        1,
+                    )
+                ),
                 destination,
             )
         except (BlockingIOError, TimeoutError):

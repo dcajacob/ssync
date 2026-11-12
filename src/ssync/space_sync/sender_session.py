@@ -21,12 +21,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
 from .frames import (
-    BEACON_PEER_AGE_NEVER,
+    NodeBeacon,
     decode_beacon,
     decode_frame,
     encode_beacon,
     encode_data_chunk,
     encode_metadata,
+    peer_age_ms,
     try_decode_status,
 )
 from .manifest import TransferManifest
@@ -34,9 +35,9 @@ from .ranges import iter_range_chunks, merge_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .storage import payload_parts
 from .types import (
-    BeaconRole,
     FrameType,
     MetadataType,
+    NodeCapability,
     Range,
     ResultCode,
     SendResult,
@@ -185,6 +186,7 @@ class SenderSession:
             self.config.uplink_recovery_hold_s,
         )
         self._recent_ids: dict[bytes, None] = {}
+        self._peer_heard_s = 0.0
         self._auto_feedback_active = False
         self._repeat_rotation = 0
         self._repeat_context: TransferHandle | None = None
@@ -616,14 +618,13 @@ class SenderSession:
             return
         try:
             frame = decode_frame(raw)
+            if frame.frame_type == FrameType.BEACON:
+                self._heard_beacon(decode_beacon(frame.payload))
+                return
             status = (
                 try_decode_status(frame.payload) if frame.frame_type == FrameType.STATUS else None
             )
             tid = status.transfer_id if status else None
-            if frame.frame_type == FrameType.BEACON:
-                role, tid, _age = decode_beacon(frame.payload)
-                if role != BeaconRole.RECEIVER:
-                    return
         except ValueError:
             return
         with self.cv:
@@ -684,6 +685,30 @@ class SenderSession:
                     indexes = iter(iter_range_chunks(ranges, frontier))
                     h.requests.append(_Request(ranges, indexes, next(indexes), h.last_activity_s))
             self.cv.notify_all()
+
+    def _heard_beacon(self, beacon: NodeBeacon) -> None:
+        """A peer beacon is evidence the return path works, not about one transfer."""
+        if beacon.node_id == self.sender.node_id:
+            return  # our own beacon reflected back
+        with self.cv:
+            if not (self.config.enable_feedback or self.config.auto_feedback_discovery):
+                return
+            if not self.live and not self._recent_ids:
+                return
+            now = time.monotonic()
+            self._peer_heard_s = now
+            self.uplink.received(now)
+            self.cv.notify_all()
+
+    def _node_beacon(self, now: float) -> bytes:
+        return encode_beacon(
+            NodeBeacon(
+                self.sender.node_id,
+                int(NodeCapability.SENDS | self.sender.extra_capabilities),
+                peer_age_ms(self._peer_heard_s, now),
+                len(self.live),
+            )
+        )
 
     def _refused(self, h: TransferHandle, result: ResultCode | None) -> None:
         """End a transfer the receiver will not take; BUSY only means not yet."""
@@ -748,9 +773,7 @@ class SenderSession:
                 ):
                     self.sender._sendto_with_interrupt(
                         sock=self.tx,
-                        payload=encode_beacon(
-                            BeaconRole.SENDER, h.manifest.transfer_id, BEACON_PEER_AGE_NEVER
-                        ),
+                        payload=self._node_beacon(now),
                         destination=self.destination,
                         stop_requested=self._stopping,
                         stop_event=h.cancel_event,
@@ -800,12 +823,7 @@ class SenderSession:
             or now - h.last_beacon_s < interval
         ):
             return
-        age = (
-            min(BEACON_PEER_AGE_NEVER - 1, int((now - h.last_feedback_s) * 1000))
-            if h.last_feedback_s > 0
-            else BEACON_PEER_AGE_NEVER
-        )
-        raw = encode_beacon(BeaconRole.SENDER, h.manifest.transfer_id, age)
+        raw = self._node_beacon(now)
         deadline = self._control_deadline(h, now)
         self.cv.release()
         try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from ssync.space_sync.frames import (
+    NodeBeacon,
     Request,
     TransferStatus,
     decode_beacon,
@@ -22,7 +23,6 @@ from ssync.space_sync.frames import (
 )
 from ssync.space_sync.manifest import TransferManifest
 from ssync.space_sync.types import (
-    BeaconRole,
     FrameType,
     RequestFlag,
     RequestOp,
@@ -44,7 +44,9 @@ METADATA = bytes.fromhex(
 )
 DATA = bytes.fromhex("53530202000000000019000102030405060708090a0b0c0d0e0f000000000003616263")
 COMPLETE = bytes.fromhex("53530204000000000014000102030405060708090a0b0c0d0e0f00010000")
-BEACON = bytes.fromhex("5353020a00000000001502000102030405060708090a0b0c0d0e0f000003e8")
+# BEACON: node ID, capabilities 0x0007 (receives, feedback, sends), peer age 1000 ms,
+# sending 2 transfers.
+BEACON = bytes.fromhex("5353020a000000000018000102030405060708090a0b0c0d0e0f0007000003e80002")
 # REQUEST: token, op 3 (GET), flags 1 (NOW), 4 field bytes: tag 1 (PATH), length 1, "a".
 REQUEST = bytes.fromhex("53530203000000000018000102030405060708090a0b0c0d0e0f0301000401000161")
 # STATUS kind 2 (request result), result 3 (NOT_SUPPORTED), no body.
@@ -60,8 +62,9 @@ def test_fixed_wire_vectors() -> None:
     status = TransferStatus(TID, StatusKind.TRANSFER, TransferState.COMPLETE, [])
     assert encode_status(status) == COMPLETE
     assert decode_status(decode_frame(COMPLETE).payload) == status
-    assert encode_beacon(BeaconRole.RECEIVER, TID, 1000) == BEACON
-    assert decode_beacon(decode_frame(BEACON).payload) == (BeaconRole.RECEIVER, TID, 1000)
+    beacon = NodeBeacon(TID, 7, 1000, 2)
+    assert encode_beacon(beacon) == BEACON
+    assert decode_beacon(decode_frame(BEACON).payload) == beacon
     assert decode_frame(DATA).frame_type == FrameType.DATA
     request = Request(TID, int(RequestOp.GET), int(RequestFlag.NOW), {1: b"a"})
     assert encode_request(request) == REQUEST

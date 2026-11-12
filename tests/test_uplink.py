@@ -312,8 +312,7 @@ def test_clean_stream_heartbeats_prevent_false_uplink_loss(tmp_path: Path) -> No
 def test_session_recovery_uses_peer_heartbeats_and_hysteresis(tmp_path: Path) -> None:
     import socket
 
-    from ssync.space_sync.frames import encode_beacon
-    from ssync.space_sync.types import BeaconRole
+    from ssync.space_sync.frames import NodeBeacon, encode_beacon
 
     source = tmp_path / "source.bin"
     source.write_bytes(b"x" * 2400)
@@ -336,14 +335,15 @@ def test_session_recovery_uses_peer_heartbeats_and_hysteresis(tmp_path: Path) ->
         second = session.submit(empty, remote_name="second.bin")
         wait_for(lambda: first.automatic_open_loop and second.automatic_open_loop)
         reply = ("127.0.0.1", session.feedback_port)
-        peer.sendto(encode_beacon(BeaconRole.SENDER, first.manifest.transfer_id, 0), reply)
+        own, peer_node = NodeBeacon(sender.node_id), NodeBeacon(b"\x03" * 16)
+        peer.sendto(encode_beacon(own), reply)
         time.sleep(0.05)
-        assert session.uplink.last_rx_s == 0  # An echoed sender beacon is not uplink evidence.
+        assert session.uplink.last_rx_s == 0  # Our own reflected beacon is not uplink evidence.
         for _ in range(2):
-            peer.sendto(encode_beacon(BeaconRole.RECEIVER, first.manifest.transfer_id, 0), reply)
+            peer.sendto(encode_beacon(peer_node), reply)
             time.sleep(0.08)
             assert not first.feedback_active and not second.feedback_active
-        peer.sendto(encode_beacon(BeaconRole.RECEIVER, first.manifest.transfer_id, 0), reply)
+        peer.sendto(encode_beacon(peer_node), reply)
         wait_for(lambda: first.feedback_active and second.feedback_active)
         assert first.repeated_chunks == second.repeated_chunks == 0
         session.cancel_transfer(first)
