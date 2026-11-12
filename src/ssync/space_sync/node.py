@@ -49,6 +49,10 @@ class NodeConfig:
     # Where outbox files land on the peer, relative to its incoming directory.
     outbox_remote_prefix: str = ""
     outbox_scan_interval_s: float = 5.0
+    # A file modified more recently than this is left for the next scan, so a
+    # file still being written is not sent half-done. Writers that can should
+    # write to a dot-name and rename; dot-files are never sent.
+    outbox_settle_s: float = 2.0
     # A file that ended incomplete is retried after this long.
     outbox_retry_after_s: float = 30.0
     # With no confirmation from the peer (a one-way link), a file is sent this
@@ -181,9 +185,19 @@ class Node:
 
     def _scan_outbox(self) -> None:
         now = time.monotonic()
-        for relative, path, info in self._outbox_files():
+        files = self._outbox_files()
+        present = {relative for relative, _, _ in files}
+        with self._outbox_lock:
+            for gone in [
+                r for r, e in self._outbox.items() if r not in present and e.handle is None
+            ]:
+                del self._outbox[gone]
+        settled_before = time.time_ns() - int(self.config.outbox_settle_s * 1e9)
+        for relative, path, info in files:
             if self._stop.is_set():
                 return
+            if info.st_mtime_ns > settled_before:
+                continue  # still being written, perhaps; wait until it settles
             version = (info.st_size, info.st_mtime_ns)
             with self._outbox_lock:
                 entry = self._outbox.get(relative)
@@ -206,15 +220,20 @@ class Node:
                     transfer_id=entry.transfer_id if repeat and entry else None,
                     local_sha256_override=entry.digest if repeat and entry else None,
                 )
-            except (OSError, ValueError) as exc:
+            except InterruptedError:  # an OSError too, so it must come first
+                return  # the node is stopping
+            except ValueError as exc:  # e.g. larger than the session allows
+                LOGGER.warning("outbox file %s refused: %s", relative, exc)
+                with self._outbox_lock:
+                    self._outbox[relative] = _OutboxEntry(version, "refused")
+                continue
+            except OSError as exc:
                 LOGGER.warning("outbox file %s not sent: %s", relative, exc)
                 with self._outbox_lock:
                     self._outbox[relative] = _OutboxEntry(
                         version, "failed", retry_after_s=now + self.config.outbox_retry_after_s
                     )
                 continue
-            except InterruptedError:
-                return  # the node is stopping
             with self._outbox_lock:
                 self._outbox[relative] = _OutboxEntry(
                     version,

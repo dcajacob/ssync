@@ -34,6 +34,7 @@ def make_node(port: int, peer_port: int, root: Path, **extra: object) -> Node:
         "bind_port": port,
         "incoming_dir": root / "in",
         "outbox_scan_interval_s": 0.2,
+        "outbox_settle_s": 0.0,
         "sender": SenderConfig(chunk_size=1000, feedback_wait_s=0.3),
     }
     return Node(NodeConfig(**{**settings, **extra}))  # type: ignore[arg-type]
@@ -441,3 +442,41 @@ def test_unconfirmed_passes_resume_after_a_restart(ports: tuple[int, int], tmp_p
         wait_for(lambda: any(row["finished"] for row in craft.outbox_status()), timeout=30)
         assert craft.outbox_status()[0]["passes"] == 4
         assert {h.manifest.transfer_id for h in craft.session().handles} == {first_id}
+
+
+def test_outbox_waits_for_files_to_settle_and_skips_dot_files(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / ".partial.tmp").write_bytes(b"being written")
+    fresh = outbox / "fresh.bin"
+    fresh.write_bytes(b"just written")
+    with make_node(
+        ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox, outbox_settle_s=1.0
+    ) as craft:
+        time.sleep(0.5)
+        assert not craft.session().handles  # too new to send yet
+        wait_for(lambda: len(craft.session().handles) == 1, timeout=10)
+        time.sleep(0.5)
+        assert [h.manifest.file_name for h in craft.session().handles] == ["fresh.bin"]
+        fresh.unlink()
+        wait_for(lambda: not craft.outbox_status(), timeout=10)  # forgotten once gone
+
+
+def test_outbox_does_not_retry_a_file_too_large_to_send(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "huge.bin").write_bytes(b"x" * 5000)
+    with make_node(
+        ports[0],
+        ports[1],
+        tmp_path / "craft",
+        outbox_dir=outbox,
+        sender=SenderConfig(chunk_size=1000, max_live_bytes=1000),
+    ) as craft:
+        wait_for(lambda: bool(craft.outbox_status()), timeout=10)
+        [row] = craft.outbox_status()
+        assert row["state"] == "refused" and row["finished"]

@@ -156,3 +156,58 @@ def test_feedback_for_incoming_files_is_charged_to_outgoing_data(tmp_path: Path)
         # Ground's repair requests for the lossy downlink shared the uplink budget.
         assert ground.control_bytes_charged > 0
         assert craft.control_bytes_charged == 0  # craft has no rate cap to share
+
+
+def test_a_failing_datagram_does_not_stop_the_node(tmp_path: Path) -> None:
+    from ssync.space_sync.frames import Request, encode_request
+    from ssync.space_sync.types import RequestField, RequestOp
+
+    (tmp_path / "export").mkdir()
+    craft = node(tmp_path / "craft")
+    craft.export_dir = tmp_path / "export"
+    with craft, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        assert craft._server is not None
+
+        def vanished(*_args: object) -> object:
+            raise OSError("file vanished between checks")
+
+        craft._server._admit = vanished  # type: ignore[method-assign,assignment]
+        request = Request(b"\x01" * 16, int(RequestOp.GET), fields={int(RequestField.PATH): b"a"})
+        peer.sendto(encode_request(request), ("127.0.0.1", craft.bind_port))
+        deadline = time.monotonic() + 3
+        while craft.rejected_datagrams == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert craft.rejected_datagrams == 1
+        assert craft.failure is None and craft._thread is not None and craft._thread.is_alive()
+
+
+def test_stop_does_not_hang_on_a_request_waiting_for_room(tmp_path: Path) -> None:
+    import threading
+
+    export = tmp_path / "export"
+    export.mkdir()
+    for name in ("a.bin", "b.bin"):
+        (export / name).write_bytes(os.urandom(50_000))
+    craft = node(tmp_path / "craft", max_live_files=1, max_data_rate_bps=40_000)
+    craft.export_dir = export
+    with node(tmp_path / "ground") as ground:
+        craft.start()
+        craft.set_peer("127.0.0.1", ground.bind_port)
+        ground.set_peer("127.0.0.1", craft.bind_port)
+        craft.session_for(("127.0.0.1", ground.bind_port)).submit(export / "a.bin")
+        ground.requests.get("b.bin", timeout=3)  # accepted; waits for the only slot
+        time.sleep(0.3)
+        stopper = threading.Thread(target=craft.stop, daemon=True)
+        stopper.start()
+        stopper.join(10)
+        assert not stopper.is_alive()
+
+
+def test_a_send_only_node_refuses_files_at_once(tmp_path: Path) -> None:
+    source = tmp_path / "up.bin"
+    source.write_bytes(b"u" * 3000)
+    with node(None) as send_only, node(tmp_path / "ground") as ground:
+        session = ground.open_session("127.0.0.1", send_only.bind_port)
+        with session:
+            result = session.submit(source).wait(5)
+    assert result.outcome == "refused" and result.reason == "not_permitted"

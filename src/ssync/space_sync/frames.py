@@ -238,6 +238,13 @@ def decode_manifest(payload: bytes) -> TransferManifest:
     )
 
 
+def try_decode_manifest(payload: bytes) -> TransferManifest | None:
+    try:
+        return decode_manifest(payload)
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
 def encode_metadata(metadata: TransferManifest) -> bytes:
     return encode_manifest(metadata)
 

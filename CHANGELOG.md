@@ -6,6 +6,11 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Harden the node: an error while handling one datagram no longer stops its
+  receive loop; stopping no longer hangs while a request waits for a sending
+  slot; a send-only node refuses uploads at once; failed automatic listings back
+  off; the outbox skips files modified in the last 2 s (`outbox_settle_s`),
+  forgets deleted files, and does not retry a file too large to send.
 - Repeat unconfirmed outbox files: on a one-way link a node sends each file up
   to `--open-loop-passes` times (10), `--pass-interval-s` apart, under one
   transfer ID so the receiver accumulates chunks across passes; progress

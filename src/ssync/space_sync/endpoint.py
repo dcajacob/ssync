@@ -25,6 +25,7 @@ from .frames import (
     encode_beacon,
     encode_request_result,
     peer_age_ms,
+    try_decode_manifest,
     try_decode_status,
 )
 from .node_requests import ENDPOINT_OPERATIONS, RequestClient, RequestServer
@@ -80,6 +81,7 @@ class Endpoint:
         self.peer: tuple[str, int] | None = None
         self.peer_lock = peer_lock
         self.foreign_datagrams = 0
+        self.rejected_datagrams = 0
         if peer is not None:
             self.set_peer(*peer)
         self.export_dir = export_dir
@@ -199,8 +201,8 @@ class Endpoint:
         stop_requested: Callable[[], bool] | None = None,
     ) -> SenderSession:
         """A sender session to one peer endpoint, sharing this node's socket."""
-        if self.sock is None:
-            raise RuntimeError("endpoint is not started")
+        if self.sock is None or self._stop.is_set():
+            raise InterruptedError("endpoint is not running")
         destination = (socket.gethostbyname(host), port)
         with self._lock:
             if destination in self._sessions:
@@ -242,13 +244,15 @@ class Endpoint:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._server is not None:
-            self._server.close()
-            self._server = None
+        # Close sessions first: a request being served may be waiting in a
+        # session for room, and only closing the session releases it.
         with self._lock:
             sessions = list(self._sessions.values())
         for session in sessions:
             session.close(cancel=True)
+        if self._server is not None:
+            self._server.close()
+            self._server = None
         if self._thread is not None:
             self._thread.join()
             self._thread = None
@@ -274,7 +278,11 @@ class Endpoint:
                     if self._stop.is_set():
                         return
                     raise
-                self._dispatch(raw, addr)
+                try:
+                    self._dispatch(raw, addr)
+                except Exception:  # One datagram must never stop the node.
+                    self.rejected_datagrams += 1
+                    LOGGER.warning("datagram from %s:%d dropped", *addr, exc_info=True)
         except Exception as exc:  # A dead loop must be visible, not silent.
             self.failure = exc
             LOGGER.exception("endpoint receive loop failed")
@@ -305,6 +313,13 @@ class Endpoint:
             self._heard_beacon(frame.payload, addr)
         if self.receiver is not None:
             self.receiver.handle_datagram(raw, addr)
+        elif frame.frame_type == FrameType.METADATA:
+            # A send-only node: tell the sender at once rather than let it wait.
+            manifest = try_decode_manifest(frame.payload)
+            if manifest is not None:
+                self.send_control(
+                    encode_request_result(manifest.transfer_id, ResultCode.NOT_PERMITTED), addr
+                )
 
     def _handle_request(self, payload: bytes, raw: bytes, addr: tuple[str, int]) -> None:
         try:
@@ -396,7 +411,7 @@ class Endpoint:
     def _auto_list_once(self) -> None:
         try:
             listing = self.requests.list_files(timeout=self.auto_list_interval_s)
-        except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        except Exception as exc:  # e.g. refused or timed out: try again later
             LOGGER.info("automatic listing of the peer failed: %s", exc)
             self._next_auto_list_s = time.monotonic() + min(10.0, self.auto_list_interval_s)
         else:
