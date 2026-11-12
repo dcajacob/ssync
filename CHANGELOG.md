@@ -6,6 +6,12 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Run the lab's two sides as nodes by default (`--no-nodes` restores the separate
+  workers): one port each, node beacons, uplink, and requests over the impaired
+  link. The dashboard lists the spacecraft's files and fetches one now (F9).
+- An automatic listing refresh no longer pre-empts the files going down; only a
+  listing asked for "now" (an operator's `ls`) does. A file with nothing left to
+  send is never held back by a higher-priority one.
 - Add systemd units (single and templated, `Type=notify`, hardened) and a
   supervisord program for `ssync node`, with sysusers/tmpfiles snippets and an
   example `/etc/ssync/node.toml`. `ssync node run --config FILE` reads one

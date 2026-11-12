@@ -94,6 +94,14 @@ class LabConfig:
     uplink_loss_timeout_s: float = 5.0
     uplink_repeat_after_s: float = 30.0
     uplink_recovery_hold_s: float = 2.0
+    # Run each side as a node endpoint (one port, beacons, requests, uplink);
+    # otherwise the separate sender and receiver workers, for comparison.
+    nodes: bool = True
+
+    @property
+    def node_mode(self) -> bool:
+        # Nodes need the persistent session sender.
+        return self.nodes and self.streaming_repairs
 
     @property
     def effective_feedback(self) -> bool:
@@ -114,6 +122,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--uplink-repeat-after-s", type=float, default=30.0)
     parser.add_argument("--uplink-recovery-hold-s", type=float, default=2.0)
     parser.add_argument("--streaming-repairs", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--nodes",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Run each side as a node: one port, beacons, requests (get now, cancel, "
+            "listing) and uplink. --no-nodes uses the separate sender and receiver "
+            "workers, for comparison"
+        ),
+    )
     parser.add_argument("--repair-policy", choices=("priority", "weighted"), default="priority")
     parser.add_argument("--repair-share", type=float, default=0.10)
     parser.add_argument(
@@ -378,9 +396,14 @@ def _receiver(config: LabConfig) -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     feedback_mode = LabFeedback(config.root, config.effective_feedback)
+    ground: GroundNode | None = None
+    if config.node_mode:
+        ground = GroundNode(config, receiver_config)
+        receiver = ground.start()
     receiver.set_feedback_enabled(feedback_mode())
     try:
-        receiver.start()
+        if ground is None:
+            receiver.start()
         _write_json(
             config.root / "receiver-ready.json",
             {
@@ -392,6 +415,8 @@ def _receiver(config: LabConfig) -> int:
         commands = config.root / "receiver-requests"
         commands.mkdir(exist_ok=True)
         while not stopping and receiver.failure is None:
+            if ground is not None and ground.endpoint.failure is not None:
+                break
             enabled = feedback_mode()
             receiver.set_feedback_enabled(enabled)
             _write_json(config.root / "receiver-mode.json", {"feedback": enabled})
@@ -400,10 +425,127 @@ def _receiver(config: LabConfig) -> int:
                 for prefix in message.get("cancel_prefixes", []):
                     receiver.cancel_transfers(prefix)
                 command.unlink()
+            if ground is not None:
+                ground.tick()
             time.sleep(0.05)
-        return int(receiver.failure is not None)
+        failed = receiver.failure is not None or (
+            ground is not None and ground.endpoint.failure is not None
+        )
+        return int(failed)
     finally:
-        receiver.stop()
+        if ground is not None:
+            ground.stop()
+        else:
+            receiver.stop()
+
+
+class GroundNode:
+    """The ground side as a node: one port, beacons, requests to the spacecraft.
+
+    The dashboard asks it for things through ``ground-requests/*.json``
+    (op: get, cancel or list) and reads ``ground-responses/``, the spacecraft's
+    listing in ``peer-listing.json``, and the link in ``ground-node.json``.
+    Requested files land under ``received/requested/``, apart from trials.
+    """
+
+    def __init__(self, config: LabConfig, receiver_config: Any) -> None:
+        from .endpoint import Endpoint
+        from .lab_pacing import LabRepairLink
+        from .sender import SpaceSyncSender
+        from .types import SenderConfig
+
+        self.root = config.root
+        self.endpoint = Endpoint(
+            RX_HOST,
+            9000,
+            sender=SpaceSyncSender(SenderConfig(chunk_size=config.chunk_size, feedback_wait_s=1)),
+            receiver_config=receiver_config,
+            peer=(TX_HOST, 9000),
+            auto_list=True,
+            auto_list_interval_s=30,
+            on_peer_listing=self._listed,
+            repair_link=LabRepairLink(
+                config.root, config.down, config.up, config.chunk_size, config.rate_bps
+            ),
+        )
+        self.requests_dir = self.root / "ground-requests"
+        self.responses_dir = self.root / "ground-responses"
+        self._busy: set[str] = set()
+        self._next_status_s = 0.0
+
+    def start(self) -> Any:
+        self.requests_dir.mkdir(exist_ok=True)
+        self.responses_dir.mkdir(exist_ok=True)
+        self.endpoint.start()
+        assert self.endpoint.receiver is not None
+        return self.endpoint.receiver
+
+    def stop(self) -> None:
+        self.endpoint.stop()
+
+    def _listed(self, listing: list[dict[str, Any]]) -> None:
+        _write_json(self.root / "peer-listing.json", {"time": time.time(), "files": listing})
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        if now >= self._next_status_s:
+            self._next_status_s = now + 0.5
+            heard = self.endpoint.peer_heard_s()
+            _write_json(
+                self.root / "ground-node.json",
+                {
+                    "link": self.endpoint.link_state(),
+                    "peer_heard_s_ago": None if heard is None else round(now - heard, 2),
+                    "listing_at": self.endpoint.peer_listing_at_s or None,
+                },
+            )
+        for path in sorted(self.requests_dir.glob("*.json")):
+            if path.stem in self._busy:
+                continue
+            try:
+                message = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            self._busy.add(path.stem)
+            # Requests wait for the spacecraft; never on the receive worker's loop.
+            threading.Thread(
+                target=self._serve, args=(path, message), name="lab-ground-request", daemon=True
+            ).start()
+
+    def _serve(self, path: Path, message: dict[str, Any]) -> None:
+        from .node_requests import RequestRefused
+
+        requests = self.endpoint.requests
+        answer: dict[str, Any] = {"ok": True}
+        try:
+            op = message.get("op")
+            if op == "get":
+                name = str(message["path"])
+                requests.get(name, now=bool(message.get("now")), save_as=f"requested/{name}")
+            elif op == "cancel":
+                requests.cancel(path=str(message["path"]))
+            elif op == "list":
+                answer["files"] = requests.list_files(now=True)
+                self._listed(answer["files"])
+            else:
+                raise ValueError(f"unknown op {op!r}")
+        except RequestRefused as exc:
+            answer = {"ok": False, "error": str(exc)}
+        except (TimeoutError, ValueError, KeyError, RuntimeError, OSError) as exc:
+            answer = {"ok": False, "error": str(exc) or type(exc).__name__}
+        _write_json(self.responses_dir / f"{path.stem}.json", answer)
+        path.unlink(missing_ok=True)
+        self._busy.discard(path.stem)
+
+
+def ground_request(root: Path, op: str, **options: Any) -> str:
+    """Queue a request for the lab's ground node; the answer appears in
+    ``ground-responses/<id>.json``."""
+    directory = root / "ground-requests"
+    directory.mkdir(exist_ok=True)
+    request_id = f"{time.time_ns()}-{os.getpid()}"
+    _write_json(directory / f"{request_id}.json", {"op": op, **options})
+    return request_id
 
 
 def _trial_source(config: LabConfig, trial: int) -> dict[str, Any]:
@@ -1684,6 +1826,7 @@ def run_lab(args: argparse.Namespace) -> int:
             args.uplink_loss_timeout_s,
             args.uplink_repeat_after_s,
             args.uplink_recovery_hold_s,
+            args.nodes,
         )
         _write_json(root / "config.json", dataclasses.asdict(config))
         print(

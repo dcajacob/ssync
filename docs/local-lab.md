@@ -80,6 +80,8 @@ or the shortcuts shown in the footer:
 | Send trial / F5 | Send the selected payload to a fresh trial directory; disabled while sending |
 | Payload selector / F6 | Choose the startup file, a generated random file size, a random size each trial, or the nested-folder test |
 | Stop transfer / F8 | Cancel active manual transfers and background repairs; keep the lab running |
+| Get file now / F9 | Node mode: ask the spacecraft for the selected file in **Spacecraft files**, ahead of everything it is sending |
+| Refresh / F10 | Node mode: ask the spacecraft for its file list now |
 | Start cycle / Stop cycle / F7 | Repeat all six sizes and the nested-folder test; stop cancels all active transfers |
 | Transfer table | Select a file to inspect its progress and hole map |
 | Profile selector / Apply profile | Replace both directions with Clean, LEO nominal, LEO stressed, or Open-loop harsh without restarting workers |
@@ -252,6 +254,32 @@ at shutdown is recorded as `interrupted_trial` in `stopped.json`.
 The earlier layouts are available explicitly with `ssync lab --layout tmux`
 (requires tmux) and `ssync lab --layout tabs`. The `--terminal` option selects
 the desktop terminal used when a new window or tabs are needed.
+
+## Node mode
+
+By default each side of the lab runs as a node, as `ssync node run` would on a
+real link: one UDP port per side for files in both directions, node beacons,
+and requests. The spacecraft (transmit namespace) exports the lab's payload
+cache (`payloads/`) and accepts uplinked files into `uplinked/`; the ground
+(receive namespace) receives trials into `received/` and lists the spacecraft
+automatically once the link is two-way.
+
+The dashboard's **Spacecraft files** panel shows that listing and the link
+state (`two-way`, `receiving only` or `silent`). F9 asks for the selected file
+now, pre-empting whatever is going down; it arrives under
+`received/requested/`, apart from trial directories. F10 refreshes the list.
+Both go through the impaired link, so listing and fetching are tested under the
+same loss, delay and outages as trials. Run a few trials or a cycle first to
+fill the payload cache with files to fetch.
+
+`--no-nodes` runs the previous separate sender and receiver workers instead,
+for comparing results with earlier runs. The same profiles give the same
+outcomes and repair counts in both modes. In node mode, beacons cross the link
+from the start, so the link counters show traffic before the first trial.
+
+Files the ground node writes for inspection: `ground-node.json` (link state),
+`peer-listing.json` (the latest listing), and `ground-requests/` with
+`ground-responses/` (dashboard requests and their answers).
 
 ## Profiles and error patterns
 

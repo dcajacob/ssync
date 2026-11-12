@@ -760,14 +760,22 @@ def test_textual_dashboard_controls_real_transfer(rootless_networks: None, tmp_p
                 expected_delay = "120ms" if side == "down" else "220ms"
                 assert f"delay {expected_delay}" in stats
 
+            def dropped() -> dict[str, int]:
+                stats = json.loads((root / "link.json").read_text())
+                return {
+                    key: int(re.search(r"dropped (\d+),", stats[key]).group(1))  # type: ignore[union-attr]
+                    for key in ("forward", "return")
+                }
+
+            # Node beacons cross the link from the start, so some may have been
+            # lost under the starting LEO profile; none may be lost from here on.
+            before_clean = dropped()
             await pilot.click("#send-trial")
             await wait_for(lambda: (root / "result-001.json").exists())
             clean_result = json.loads((root / "result-001.json").read_text())
             assert clean_result["success"]
             assert clean_result["sender"]["repaired_chunks"] == 0
-            clean_stats = json.loads((root / "link.json").read_text())
-            for key in ("forward", "return"):
-                assert "dropped 0," in clean_stats[key]
+            assert dropped() == before_clean
             await wait_for(lambda: not app.query_one("#send-trial", Button).disabled)
 
             await pilot.click("#send-trial")
@@ -870,6 +878,9 @@ def test_nested_timeout_cancels_remaining_files_and_releases_primary_slot(
         0.3,
         False,
         streaming_repairs=True,
+        # The 1 bit/s cap that forces the timeout leaves no room for a node's
+        # background traffic (its automatic listing); test the workers alone.
+        nodes=False,
     )
     lab._write_json(root / "config.json", lab.dataclasses.asdict(config))
     lab._write_json(
@@ -929,6 +940,8 @@ def test_cancel_before_sender_admission_never_starts_trial_files(
         True,
         1,
         False,
+        # Drives the sender worker on this host or with its own receiver.
+        nodes=False,
     )
     lab._write_json(
         tmp_path / "source.json",
@@ -1210,6 +1223,8 @@ def test_persistent_sender_reports_missing_source_and_accepts_next_trial(tmp_pat
         False,
         30,
         False,
+        # Drives the sender worker on this host or with its own receiver.
+        nodes=False,
     )
     lab._write_json(tmp_path / "config.json", lab.dataclasses.asdict(config))
     commands = tmp_path / "sender-requests"
@@ -2049,7 +2064,9 @@ def test_cycle_replays_original_transfers_until_uplink_recovers(
             target = root / "received/trial-001/random-64kib.bin"
             assert not target.exists()
             wait_for(lambda: read("sender-state.json")["repeated_chunks"] > 0)
-            wait_for(target.is_file)
+            # Replay alone fills the file: one pass per file every 3 s at 25%
+            # loss takes several passes, which can exceed 15 s on a busy host.
+            wait_for(target.is_file, timeout=30)
             assert lab._hash(target) == read("trial-001-source.json")["sha256"]
             # The first pass recovered by replay while the sender still
             # awaited confirmation on the original transactions.
@@ -2072,4 +2089,85 @@ def test_cycle_replays_original_transfers_until_uplink_recovers(
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=10)
+    _assert_cleaned(root)
+
+
+def test_node_mode_dashboard_lists_spacecraft_files_and_gets_one_now(
+    rootless_networks: None, tmp_path: Path
+) -> None:
+    """Over the impaired link, the ground lists the spacecraft and F9 fetches a file."""
+    from textual.widgets import DataTable
+
+    from ssync.space_sync.lab_app import LabApp
+
+    root = tmp_path / "nodes"
+    (root / "requests").mkdir(parents=True)
+    (root / "payloads" / "logs").mkdir(parents=True)
+    wanted = root / "payloads" / "logs" / "pass-7.bin"
+    wanted.write_bytes(os.urandom(150_000))
+    source = root / "payload.bin"
+    source.write_bytes(b"s" * 1000)
+    config = lab.LabConfig(
+        str(root),
+        str(source),
+        str(tmp_path / "monitor.sock"),
+        "leo_nominal",
+        shlex.split(lab.PROFILES["leo_nominal"][0]),
+        shlex.split(lab.PROFILES["leo_nominal"][1]),
+        42,
+        0,
+        1200,
+        True,
+        30,
+        False,
+    )
+    assert config.node_mode
+    lab._write_json(root / "config.json", lab.dataclasses.asdict(config))
+    lab._write_json(root / "source.json", {"sha256": lab._hash(source)})
+    process = lab._spawn(
+        [*lab._namespace_prefix(), *lab._python("_supervise", str(root))],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    async def exercise() -> None:
+        from collections.abc import Callable
+
+        deadline = time.monotonic() + 15
+        while not (root / "ready").exists():
+            assert process.poll() is None
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.05)
+        app = LabApp(config)
+        async with app.run_test(size=(180, 55)) as pilot:
+
+            async def wait_for(predicate: Callable[[], bool], timeout: float = 30) -> None:
+                deadline = time.monotonic() + timeout
+                while not predicate():
+                    assert process.poll() is None
+                    assert time.monotonic() < deadline
+                    await pilot.pause(0.05)
+
+            table = app.query_one("#peer-files", DataTable)
+            await wait_for(lambda: bool(app._spacecraft_files))
+            assert "two-way" in str(table.border_subtitle)
+            paths = [entry["path"] for entry in app._spacecraft_files]
+            assert "logs/pass-7.bin" in paths
+            table.move_cursor(row=paths.index("logs/pass-7.bin"))
+            await pilot.press("f9")
+            fetched = root / "received" / "requested" / "logs" / "pass-7.bin"
+            await wait_for(fetched.exists)
+            assert fetched.read_bytes() == wanted.read_bytes()
+            await wait_for(lambda: not app._ground_pending)
+            await pilot.press("f10")
+            await wait_for(lambda: not app._ground_pending)
+            assert "refreshed" in str(app.query_one("#control-feedback").render())
+            await pilot.press("f12")
+            await wait_for(lambda: (root / "stopped.json").exists())
+
+    try:
+        asyncio.run(exercise())
+        process.wait(timeout=15)
+    finally:
+        lab._stop(process)
     _assert_cleaned(root)

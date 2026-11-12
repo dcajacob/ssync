@@ -29,6 +29,7 @@ from .frames import (
 )
 from .node_requests import ENDPOINT_OPERATIONS, RequestClient, RequestServer
 from .receiver import SpaceSyncReceiver
+from .repair_window import RepairLink
 from .sender import SpaceSyncSender
 from .sender_session import SenderSession
 from .types import FrameType, NodeCapability, ReceiverConfig, ResultCode
@@ -54,6 +55,7 @@ class Endpoint:
         auto_list_interval_s: float = 60.0,
         on_peer_listing: Callable[[list[dict[str, Any]]], None] | None = None,
         idle_beacon_interval_s: float = 2.0,
+        repair_link: Callable[[], RepairLink] | None = None,
     ) -> None:
         """One node of a direct link.
 
@@ -68,6 +70,7 @@ class Endpoint:
         """
         self.bind_host = bind_host
         self.bind_port = bind_port
+        self._repair_link = repair_link
         self.sender = sender
         self.receiver_config = receiver_config
         self.receiver: SpaceSyncReceiver | None = None
@@ -122,7 +125,11 @@ class Endpoint:
             self.bind_port = sock.getsockname()[1]
             if self.receiver_config is not None:
                 self.receiver = SpaceSyncReceiver(
-                    self.bind_host, self.bind_port, self.receiver_config, shared_socket=sock
+                    self.bind_host,
+                    self.bind_port,
+                    self.receiver_config,
+                    shared_socket=sock,
+                    repair_link=self._repair_link,
                 )
                 self.receiver.start()
                 # One node, one identity: both sides advertise the same ID and abilities.

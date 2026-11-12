@@ -17,7 +17,7 @@ from textual.binding import Binding
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label, RichLog, Select, Static
 
-from .lab import PROFILES, LabConfig, _profile_name, _request, _write_json
+from .lab import PROFILES, LabConfig, _profile_name, _request, _write_json, ground_request
 from .lab_link import validate_change
 from .lab_pacing import link_rate_bps
 from .lab_payloads import PAYLOADS
@@ -87,6 +87,8 @@ class LabApp(MonitorApp, inherit_bindings=False):
         Binding("f6", "focus_payload", "Payload", priority=True),
         Binding("f7", "toggle_cycle", "Cycle", priority=True),
         Binding("f8", "cancel_transfer", "Stop transfer", priority=True),
+        Binding("f9", "get_now", "Get file now", priority=True),
+        Binding("f10", "refresh_listing", "Refresh spacecraft files", priority=True),
         Binding("f12,ctrl+q,ctrl+c", "quit_lab", "Stop lab", priority=True),
     ]
     CSS = (
@@ -104,6 +106,7 @@ class LabApp(MonitorApp, inherit_bindings=False):
     #transfers { height: 8; border: round $secondary; }
     #detail { height: auto; min-height: 7; border: round $accent; padding: 0 1; }
     #status { height: auto; }
+    #peer-files { height: 8; border: round $success; }
     #payload-label { height: 1; }
     #payload-select { width: 1fr; margin-bottom: 1; }
     #cycle-controls { height: 2; margin-bottom: 1; }
@@ -148,6 +151,9 @@ class LabApp(MonitorApp, inherit_bindings=False):
         self._stopping = False
         self._forward_sample: tuple[float, str, int] | None = None
         self._downlink_bps: float | None = None
+        self._spacecraft_files: list[dict[str, Any]] = []
+        self._ground_pending: dict[str, str] = {}
+        self._next_ground_poll_s = 0.0
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -191,6 +197,8 @@ class LabApp(MonitorApp, inherit_bindings=False):
                 yield self.chunk_map_controls()
                 yield Static(id="detail", markup=False)
                 yield Static(id="status", markup=False)
+                if self.config.node_mode:
+                    yield DataTable(id="peer-files", cursor_type="row", zebra_stripes=True)
                 yield Button(
                     "Reset backfill counter",
                     id="reset-counters",
@@ -323,6 +331,12 @@ class LabApp(MonitorApp, inherit_bindings=False):
         ):
             table.add_column(label, key=label, width=width)
         table.border_title = "Transfers · select to inspect holes"
+        if self.config.node_mode:
+            files = self.query_one("#peer-files", DataTable)
+            files.add_column("Spacecraft file", key="File", width=34)
+            files.add_column("Size", key="Size", width=10)
+            files.border_title = "Spacecraft files · F9 get now · F10 refresh"
+            files.border_subtitle = "waiting for the link"
         self.update_dashboard()
         self._update_source_title(_json(self.root / "source.json"))
         self.query_one("#send-trial", Button).focus()
@@ -488,6 +502,68 @@ class LabApp(MonitorApp, inherit_bindings=False):
             button.disabled = True
             self._submit("cancel-transfers")
 
+    # The ground node: the spacecraft's files, and asking for one now.
+
+    def _poll_ground(self) -> None:
+        for request_id, label in list(self._ground_pending.items()):
+            answer = _json(self.root / "ground-responses" / f"{request_id}.json")
+            if not answer:
+                continue
+            del self._ground_pending[request_id]
+            if answer.get("ok"):
+                self._feedback(label)
+            else:
+                self._feedback(f"Spacecraft refused: {answer.get('error')}", False)
+        now = time.monotonic()
+        if now < self._next_ground_poll_s:
+            return
+        self._next_ground_poll_s = now + 1.0
+        table = self.query_one("#peer-files", DataTable)
+        node = _json(self.root / "ground-node.json")
+        listing = _json(self.root / "peer-listing.json")
+        age = (
+            f"listing {time.time() - float(listing['time']):.0f} s old"
+            if isinstance(listing.get("time"), (int, float))
+            else "no listing yet"
+        )
+        table.border_subtitle = f"link {node.get('link', 'starting')} · {age}"
+        files = listing.get("files")
+        if not isinstance(files, list) or files == self._spacecraft_files:
+            return
+        self._spacecraft_files = files
+        row = table.cursor_row
+        table.clear()
+        for entry in files:
+            table.add_row(
+                str(entry.get("path", "")),
+                _format_bytes(int(entry.get("size", 0))),
+                key=str(entry.get("path", "")),
+            )
+        if files:
+            table.move_cursor(row=min(max(row, 0), len(files) - 1))
+
+    def action_get_now(self) -> None:
+        if not self.config.node_mode:
+            self._feedback("Get now needs node mode (the lab started with --no-nodes)", False)
+            return
+        table = self.query_one("#peer-files", DataTable)
+        if not self._spacecraft_files or table.cursor_row < 0:
+            self._feedback("No spacecraft file selected; F10 refreshes the list", False)
+            return
+        path = str(self._spacecraft_files[table.cursor_row]["path"])
+        request_id = ground_request(self.root, "get", path=path, now=True)
+        self._ground_pending[request_id] = f"Spacecraft is sending {path} now → requested/{path}"
+        self._feedback(f"Asking the spacecraft for {path} now…")
+
+    def action_refresh_listing(self) -> None:
+        if not self.config.node_mode:
+            self._feedback("The spacecraft listing needs node mode", False)
+            return
+        request_id = ground_request(self.root, "list")
+        self._ground_pending[request_id] = "Spacecraft file list refreshed"
+        self._next_ground_poll_s = 0.0
+        self._feedback("Asking the spacecraft for its file list…")
+
     def action_focus_link(self) -> None:
         self.query_one("#down-rate", Input).focus()
 
@@ -579,6 +655,8 @@ class LabApp(MonitorApp, inherit_bindings=False):
         if not self.is_running:
             return
         self._poll_responses()
+        if self.config.node_mode:
+            self._poll_ground()
         state = _json(self.root / "lab-status.json")
         if isinstance(state.get("source"), dict):
             self._update_source_title(state["source"])

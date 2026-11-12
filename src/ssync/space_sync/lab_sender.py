@@ -8,18 +8,20 @@ import logging
 import os
 import signal
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .endpoint import Endpoint
 from .lab_feedback import LabFeedback
 from .lab_pacing import WIRE_OVERHEAD_BYTES, LabPacer
 from .sender import SpaceSyncSender
-from .sender_session import TransferHandle
-from .types import SenderConfig
+from .sender_session import SenderSession, TransferHandle
+from .types import ReceiverConfig, SenderConfig
 
 
 def run(config: Any) -> int:
-    from .lab import RX_HOST, _die_with_parent, _trial_source, _write_json
+    from .lab import RX_HOST, TX_HOST, _die_with_parent
 
     _die_with_parent()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -52,14 +54,55 @@ def run(config: Any) -> int:
     pacer = LabPacer(config.root, config.down, config.rate_bps, lambda: stopped)
     feedback_mode = LabFeedback(config.root, config.effective_feedback)
     sender = SpaceSyncSender(settings, data_pacer=pacer, feedback_provider=feedback_mode)
-    trials: dict[int, dict[str, Any]] = {}
-    cancelled_trials: set[int] = set()
-    current: int | None = None
     root = config.root
     queue = root / "sender-requests"
     queue.mkdir(exist_ok=True)
-    with sender.open_session(RX_HOST, 9000, lambda: stopped) as session:
-        while not stopped or trials:
+    endpoint: Endpoint | None = None
+    if config.node_mode:
+        # The spacecraft as a node: it serves the lab's payload cache to the
+        # ground's requests and accepts files sent up from the ground.
+        (root / "payloads").mkdir(exist_ok=True)
+        endpoint = Endpoint(
+            TX_HOST,
+            9000,
+            sender=sender,
+            receiver_config=ReceiverConfig(
+                root / "uplinked", enable_feedback=config.effective_feedback
+            ),
+            peer=(RX_HOST, 9000),
+            export_dir=root / "payloads",
+        )
+        endpoint.start()
+        opened = endpoint.open_session(RX_HOST, 9000, lambda: stopped)
+    else:
+        opened = sender.open_session(RX_HOST, 9000, lambda: stopped)
+    try:
+        return _serve_trials(
+            config, opened, settings, pacer, feedback_mode, root, queue, lambda: stopped
+        )
+    finally:
+        if endpoint is not None:
+            endpoint.stop()
+
+
+def _serve_trials(
+    config: Any,
+    opened: SenderSession,
+    settings: SenderConfig,
+    pacer: LabPacer,
+    feedback_mode: LabFeedback,
+    root: Path,
+    queue: Path,
+    is_stopped: Callable[[], bool],
+) -> int:
+    from .lab import _trial_source, _write_json
+
+    trials: dict[int, dict[str, Any]] = {}
+    cancelled_trials: set[int] = set()
+    current: int | None = None
+    interrupted = False  # the session refused work because it is closing
+    with opened as session:
+        while not (stopped := interrupted or is_stopped()) or trials:
             session.set_feedback_enabled(feedback_mode())
             if not stopped:
                 for path in sorted(queue.glob("*.json")):
@@ -137,7 +180,7 @@ def run(config: Any) -> int:
                                 previously_sent_chunks=int(item.get("previously_sent_chunks", 0)),
                             )
                         except InterruptedError:
-                            stopped = True
+                            stopped = interrupted = True
                         except (OSError, ValueError) as exc:
                             state["admission_error"] = str(exc)
                             state["next"] = len(state["files"])
