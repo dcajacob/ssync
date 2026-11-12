@@ -276,6 +276,10 @@ ignores a beacon carrying its own node ID.
 A node is configured with one peer. With the peer lock, on by default, it drops
 datagrams from any other address.
 
+A node beacons its peer every two seconds by default, whether or not files are
+moving, so either end can tell that an idle link is up. The interval must stay
+below the five-second window used to judge that the link works both ways.
+
 While a link comes up, a node answers a peer's beacon immediately when it had
 not heard that peer for five seconds, or when the peer's beacon says it has not
 heard this node; both ends then know within one round trip that the link works

@@ -53,6 +53,7 @@ class Endpoint:
         auto_list: bool = False,
         auto_list_interval_s: float = 60.0,
         on_peer_listing: Callable[[list[dict[str, Any]]], None] | None = None,
+        idle_beacon_interval_s: float = 2.0,
     ) -> None:
         """One node of a direct link.
 
@@ -61,7 +62,9 @@ class Endpoint:
         and with ``peer_lock`` datagrams from anywhere else are dropped.
         ``export_dir`` is what the peer may LIST and GET; without it those are
         refused. ``auto_list`` asks the peer for its listing once the link is
-        two-way, and again every ``auto_list_interval_s``.
+        two-way, and again every ``auto_list_interval_s``. With a peer, the node
+        beacons it every ``idle_beacon_interval_s`` (0 disables) whether or not
+        files are moving, so either end can tell an idle link is up.
         """
         self.bind_host = bind_host
         self.bind_port = bind_port
@@ -87,6 +90,12 @@ class Endpoint:
         self._next_auto_list_s = 0.0
         self._auto_listing = False
         self._peer_heard_s: dict[tuple[str, int], float] = {}
+        if idle_beacon_interval_s < 0:
+            raise ValueError("idle_beacon_interval_s must be >= 0")
+        if 0 < idle_beacon_interval_s >= _TWO_WAY_WINDOW_S:
+            raise ValueError(f"idle_beacon_interval_s must be below {_TWO_WAY_WINDOW_S:g} s")
+        self.idle_beacon_interval_s = idle_beacon_interval_s
+        self._next_idle_beacon_s = 0.0
         self._beacon_answered_s: dict[tuple[str, int], float] = {}
         self._sessions: dict[tuple[str, int], SenderSession] = {}
         self._lock = threading.Lock()
@@ -246,6 +255,7 @@ class Endpoint:
         sock = self.sock
         try:
             while not self._stop.is_set():
+                self._maybe_idle_beacon()
                 try:
                     raw, addr = sock.recvfrom(65535)
                 except TimeoutError:
@@ -312,6 +322,16 @@ class Endpoint:
                 self.sending_transfers(),
             )
         )
+
+    def _maybe_idle_beacon(self) -> None:
+        peer = self.peer
+        if peer is None or self.idle_beacon_interval_s <= 0:
+            return
+        now = time.monotonic()
+        if now < self._next_idle_beacon_s:
+            return
+        self._next_idle_beacon_s = now + self.idle_beacon_interval_s
+        self.send_control(self.node_beacon(peer), peer)
 
     def _heard_beacon(self, payload: bytes, addr: tuple[str, int]) -> None:
         """Answer a beacon at once while the link is coming up, then maybe list.

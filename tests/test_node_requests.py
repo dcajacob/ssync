@@ -247,3 +247,27 @@ def test_ground_lists_the_peer_automatically_once_the_link_is_two_way(
             wait_for(lambda: bool(listings), timeout=15)
             assert ground.peer_listing == listings[0]
             assert {e["path"] for e in listings[0]} >= {"logs/a.bin", "top.bin"}
+
+
+def test_idle_link_is_detected_and_listed_with_no_transfers(tmp_path: Path, export: Path) -> None:
+    listings: list[list[dict[str, object]]] = []
+    with make_node(tmp_path / "craft-in", export=export) as craft:
+        ground = Endpoint(
+            "127.0.0.1",
+            0,
+            sender=SpaceSyncSender(SenderConfig(chunk_size=1000, feedback_wait_s=0.3)),
+            receiver_config=ReceiverConfig(tmp_path / "ground-in", enable_feedback=True),
+            auto_list=True,
+            on_peer_listing=listings.append,
+            idle_beacon_interval_s=0.5,
+        )
+        with ground:
+            craft.set_peer("127.0.0.1", ground.bind_port)
+            ground.set_peer("127.0.0.1", craft.bind_port)
+            wait_for(lambda: bool(listings), timeout=10)
+    assert {e["path"] for e in listings[0]} >= {"logs/a.bin", "top.bin"}
+
+
+def test_idle_beacon_interval_must_fit_the_two_way_window() -> None:
+    with pytest.raises(ValueError, match="below"):
+        Endpoint("127.0.0.1", 0, sender=SpaceSyncSender(), idle_beacon_interval_s=6)
