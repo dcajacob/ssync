@@ -26,14 +26,42 @@ LOGGER = logging.getLogger(__name__)
 _MAX_REQUEST_BYTES = 64 * 1024
 
 
+# A system service's sockets (systemd RuntimeDirectory=ssync).
+SERVICE_SOCKET_DIR = Path("/run/ssync")
+
+
 def default_control_socket(bind_port: int) -> Path:
+    """Where a node puts its control socket when not told otherwise.
+
+    Under systemd with ``RuntimeDirectory=`` that is $RUNTIME_DIRECTORY; for a
+    user's own node, $XDG_RUNTIME_DIR/ssync; otherwise a per-user /tmp dir.
+    """
+    service = os.environ.get("RUNTIME_DIRECTORY")
+    if service:
+        return Path(service.split(":")[0]) / f"node-{bind_port}.sock"
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     base = Path(runtime) / "ssync" if runtime else Path(f"/tmp/ssync-{os.getuid()}")
     return base / f"node-{bind_port}.sock"
 
 
+def find_control_socket(bind_port: int) -> Path:
+    """For a client: this user's own node first, then a system service's."""
+    own = default_control_socket(bind_port)
+    service = SERVICE_SOCKET_DIR / f"node-{bind_port}.sock"
+    return own if own.exists() or not service.exists() else service
+
+
 class ControlError(Exception):
     pass
+
+
+def _group_id(name: str) -> int:
+    import grp
+
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        raise ValueError(f"no group named {name!r}") from None
 
 
 def call(path: Path, request: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
@@ -82,11 +110,17 @@ class _Handler(socketserver.StreamRequestHandler):
 class ControlServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, node: Node, path: Path) -> None:
+    def __init__(self, node: Node, path: Path, group: str | None = None) -> None:
+        """``group``: members of this group may also drive the node (socket 0660,
+        directory 0750); otherwise only the node's own user can (0600, 0700)."""
         self.node = node
         self.path = path
+        gid = _group_id(group) if group else None
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(path.parent, 0o700)
+        if path.parent.stat().st_uid == os.getuid():
+            os.chmod(path.parent, 0o750 if gid is not None else 0o700)
+            if gid is not None:
+                os.chown(path.parent, -1, gid)
         if path.exists():
             try:
                 call(path, {"op": "status"}, timeout=1)
@@ -95,7 +129,9 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
             else:
                 raise OSError(f"another node is already running at {path}")
         super().__init__(str(path), _Handler)
-        os.chmod(path, 0o600)
+        os.chmod(path, 0o660 if gid is not None else 0o600)
+        if gid is not None:
+            os.chown(path, -1, gid)
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -105,7 +141,10 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         self._thread.start()
 
     def stop(self) -> None:
-        self.shutdown()
+        if self._thread is not None:  # shutdown() waits for a loop that must be running
+            self.shutdown()
+            self._thread.join()
+            self._thread = None
         self.server_close()
         self.path.unlink(missing_ok=True)
 

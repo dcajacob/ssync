@@ -34,6 +34,7 @@ _NODE_KEYS: Final[frozenset[str]] = frozenset(
         "hash_first",
         "auto_list",
         "control_socket",
+        "control_group",
     }
 )
 
@@ -388,21 +389,25 @@ def _validate_table_keys(table: dict[str, Any], *, allowed: frozenset[str], path
         raise ValueError(f"Unknown config key(s) in {path}: {joined}")
 
 
-def load_cli_config_defaults(command: str) -> dict[str, Any]:
+def load_cli_config_defaults(command: str, explicit: Path | None = None) -> dict[str, Any]:
     """
     Load merged TOML defaults for the given CLI command.
 
     File precedence (later overrides earlier): ~/.config/ssync/config.toml,
-    ~/.ssync.toml, ./.ssync.toml
+    ~/.ssync.toml, ./.ssync.toml. With ``explicit`` (e.g. a service's
+    /etc/ssync/node.toml), only that file is read, and it must exist.
 
     Tables: only [global] and the table matching this command are read from each
     file (other known sections are ignored). Unknown top-level tables error.
     """
     section = _toml_section_for_command(command)
     allowed = _allowed_keys_for_command(command)
+    if explicit is not None and not explicit.is_file():
+        raise ValueError(f"Config file {explicit} does not exist")
+    paths = [explicit] if explicit is not None else _config_file_paths()
 
     merged: dict[str, Any] = {}
-    for path in _config_file_paths():
+    for path in paths:
         if not path.is_file():
             continue
         try:

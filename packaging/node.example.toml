@@ -1,0 +1,26 @@
+# /etc/ssync/node.toml for `ssync node run --config /etc/ssync/node.toml`.
+# One end of a direct link; the other end names this node as its peer.
+
+[node]
+peer = "192.0.2.10:9000"
+bind_host = "0.0.0.0"
+bind_port = 9000
+
+# Accept files from the peer here.
+incoming = "/var/lib/ssync/incoming"
+# Keep sending everything in here to the peer (the default downlink).
+outbox = "/var/lib/ssync/outbox"
+# Let the peer list and fetch these files on request.
+# export = "/var/lib/ssync/store"
+
+# Pace DATA to the link; 0 sends as fast as the host can.
+max_data_rate_bps = 0
+# Fit the link MTU: 1200 for 1500-byte paths, 8940 for 9000-byte jumbo frames.
+chunk_size = 1200
+checksum_type = "sha256"
+
+# Let members of this group use `ssync node status`, `ls`, `get`, ...
+control_group = "ssync"
+
+[global]
+log_level = "INFO"

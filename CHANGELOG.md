@@ -6,6 +6,11 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Add systemd units (single and templated, `Type=notify`, hardened) and a
+  supervisord program for `ssync node`, with sysusers/tmpfiles snippets and an
+  example `/etc/ssync/node.toml`. `ssync node run --config FILE` reads one
+  explicit file; `--control-group` lets a group use the control socket; exit
+  status 1 means retry and 2 means a configuration error.
 - Add `ssync node`: an always-on node for one end of a direct link, with an
   incoming directory, an export directory, and an outbox that is streamed to
   the peer with no client attached. Local clients drive it over a private

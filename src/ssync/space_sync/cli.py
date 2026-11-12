@@ -2511,9 +2511,9 @@ def _monitor_control_socket(args: argparse.Namespace) -> Path | None:
     if getattr(args, "control_socket", None) is not None:
         return Path(args.control_socket)
     if getattr(args, "node_port", None) is not None:
-        from .node_control import default_control_socket
+        from .node_control import find_control_socket
 
-        return default_control_socket(int(args.node_port))
+        return find_control_socket(int(args.node_port))
     return None
 
 

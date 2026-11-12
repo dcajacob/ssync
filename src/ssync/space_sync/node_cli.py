@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import signal
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -20,7 +22,13 @@ from typing import Any
 
 from .checksums import checksum_type_named
 from .config_file import load_cli_config_defaults
-from .node_control import ControlError, ControlServer, call, default_control_socket
+from .node_control import (
+    ControlError,
+    ControlServer,
+    call,
+    default_control_socket,
+    find_control_socket,
+)
 from .types import DEFAULT_CHUNK_SIZE, SenderConfig
 
 
@@ -34,6 +42,11 @@ def _peer(value: str) -> tuple[str, int]:
 def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentParser:
     d = defaults or {}
     parser = argparse.ArgumentParser(prog="ssync node", description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Read settings only from this TOML file (e.g. /etc/ssync/node.toml)",
+    )
     commands = parser.add_subparsers(dest="node_command", required=True)
 
     def locate(sub: argparse.ArgumentParser) -> None:
@@ -91,6 +104,11 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
     )
     run.add_argument("--control-socket", type=Path, default=d.get("control_socket"))
     run.add_argument(
+        "--control-group",
+        default=d.get("control_group"),
+        help="Let members of this group use the control socket (default: owner only)",
+    )
+    run.add_argument(
         "--log-level",
         default=d.get("log_level", "INFO"),
         choices=["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"],
@@ -124,12 +142,16 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
 
 
 def main(argv: list[str]) -> int:
+    # `--config FILE` may appear anywhere; it picks the file the defaults come from.
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path)
+    known, rest = pre.parse_known_args(argv)
     try:
-        defaults = load_cli_config_defaults("node")
+        defaults = load_cli_config_defaults("node", explicit=known.config)
     except ValueError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
-    args = build_parser(defaults).parse_args(argv)
+    args = build_parser(defaults).parse_args(rest)
     if args.node_command == "run":
         return _run(args)
     return _client(args)
@@ -163,20 +185,27 @@ def _run(args: argparse.Namespace) -> int:
     stop = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
+    # Exit status tells a supervisor what to do: 0 stopped on request, 1 failed
+    # and is worth restarting, 2 misconfigured (restarting will not help).
     try:
         node.start()
         control_path = args.control_socket or default_control_socket(node.endpoint.bind_port)
-        control = ControlServer(node, control_path)
-    except (OSError, ValueError) as exc:
+        control = ControlServer(node, control_path, group=args.control_group)
+    except ValueError as exc:
         node.stop()
         print(f"ssync node: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        node.stop()
+        print(f"ssync node: {exc}", file=sys.stderr)
+        return 1
     control.start()
     print(
         f"node on port {node.endpoint.bind_port}, peer {args.peer[0]}:{args.peer[1]}, "
         f"control {control_path}",
         flush=True,
     )
+    notify_service("READY=1\nSTATUS=running")
     failed = False
     try:
         while not stop.wait(0.5):
@@ -188,13 +217,28 @@ def _run(args: argparse.Namespace) -> int:
                 failed = True
                 break
     finally:
+        notify_service("STOPPING=1")
         control.stop()
         node.stop()
     return 1 if failed else 0
 
 
+def notify_service(state: str) -> bool:
+    """Tell systemd (Type=notify) about the service; a no-op elsewhere."""
+    target = os.environ.get("NOTIFY_SOCKET")
+    if not target:
+        return False
+    address = "\0" + target[1:] if target.startswith("@") else target
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(state.encode(), address)
+    except OSError:
+        return False
+    return True
+
+
 def _client(args: argparse.Namespace) -> int:
-    path = args.control_socket or default_control_socket(args.port)
+    path = args.control_socket or find_control_socket(args.port)
     command = args.node_command
     request: dict[str, Any] = {"op": command}
     if command == "ls":

@@ -243,3 +243,135 @@ def test_monitor_reports_an_unreachable_node(tmp_path: Path) -> None:
             assert app.status_message is not None and "No peer file" in app.status_message[0]
 
     asyncio.run(scenario())
+
+
+def test_explicit_config_file_is_the_only_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ssync.space_sync.config_file import load_cli_config_defaults
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".ssync.toml").write_text('[node]\npeer = "10.0.0.9:1"\nbind_port = 1\n')
+    service = tmp_path / "node.toml"
+    service.write_text('[node]\npeer = "10.0.0.2:9000"\n[global]\nlog_level = "DEBUG"\n')
+    loaded = load_cli_config_defaults("node", explicit=service)
+    assert loaded == {"peer": "10.0.0.2:9000", "log_level": "DEBUG"}
+    assert cli.main(["node", "--config", str(tmp_path / "missing.toml"), "status"]) == 2
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_control_group_opens_the_socket_to_that_group(
+    tmp_path: Path, ports: tuple[int, int]
+) -> None:
+    import grp
+
+    group = grp.getgrgid(os.getgid()).gr_name
+    path = tmp_path / "run" / "node.sock"
+    with make_node(ports[0], ports[1], tmp_path / "n") as node:
+        control = ControlServer(node, path, group=group)
+        try:
+            assert path.stat().st_mode & 0o777 == 0o660
+            assert path.parent.stat().st_mode & 0o777 == 0o750
+            assert path.stat().st_gid == os.getgid()
+        finally:
+            control.stop()
+        with pytest.raises(ValueError, match="no group"):
+            ControlServer(node, tmp_path / "other.sock", group="no-such-group-ssync")
+
+
+def test_clients_find_a_service_socket_when_they_have_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import node_control
+
+    monkeypatch.delenv("RUNTIME_DIRECTORY", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "user"))
+    service_dir = tmp_path / "service"
+    monkeypatch.setattr(node_control, "SERVICE_SOCKET_DIR", service_dir)
+    own = tmp_path / "user" / "ssync" / "node-9000.sock"
+    assert node_control.find_control_socket(9000) == own
+    service_dir.mkdir()
+    (service_dir / "node-9000.sock").touch()
+    assert node_control.find_control_socket(9000) == service_dir / "node-9000.sock"
+    own.parent.mkdir(parents=True)
+    own.touch()
+    assert node_control.find_control_socket(9000) == own  # the user's own node wins
+    monkeypatch.setenv("RUNTIME_DIRECTORY", "/run/ssync")
+    assert node_control.default_control_socket(9001) == Path("/run/ssync/node-9001.sock")
+
+
+def test_service_lifecycle_notifies_and_exits_by_cause(tmp_path: Path) -> None:
+    """READY after start, STOPPING on SIGTERM, then 0; bad config 2; a taken port 1."""
+    import signal
+    import subprocess
+    import sys
+
+    sock_path = Path(f"/tmp/ssync-notify-{os.getpid()}.sock")
+    notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    notify.bind(str(sock_path))
+    notify.settimeout(20)
+    port = free_port()
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; from ssync.space_sync.cli import main; raise SystemExit(main(sys.argv[1:]))",
+        "node",
+        "run",
+        "--peer",
+        f"127.0.0.1:{free_port()}",
+        "--bind-host",
+        "127.0.0.1",
+        "--log-level",
+        "WARNING",
+    ]
+    environment = {**os.environ, "NOTIFY_SOCKET": str(sock_path)}
+    try:
+        node = subprocess.Popen(
+            [*command, "--bind-port", str(port), "--control-socket", str(tmp_path / "c.sock")],
+            env=environment,
+        )
+        try:
+            assert notify.recv(4096).startswith(b"READY=1")
+            busy = subprocess.run(
+                [*command, "--bind-port", str(port), "--control-socket", str(tmp_path / "d.sock")],
+                env=environment,
+                capture_output=True,
+                timeout=30,
+            )
+            assert busy.returncode == 1, busy.stderr  # worth retrying
+            node.send_signal(signal.SIGTERM)
+            assert notify.recv(4096) == b"STOPPING=1"
+            assert node.wait(20) == 0
+        finally:
+            node.kill()
+        misconfigured = subprocess.run(
+            [*command, "--bind-port", str(free_port()), "--control-group", "no-such-group-ssync"],
+            env=environment,
+            capture_output=True,
+            timeout=30,
+        )
+        assert misconfigured.returncode == 2  # restarting will not help
+    finally:
+        notify.close()
+        sock_path.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("unit", ["ssync-node.service", "ssync-node@.service"])
+def test_packaged_commands_parse(unit: str) -> None:
+    import configparser
+    import shlex
+
+    from ssync.space_sync.node_cli import build_parser
+
+    root = Path(__file__).resolve().parents[1] / "packaging"
+    text = (root / "systemd" / unit).read_text()
+    exec_start = next(line for line in text.splitlines() if line.startswith("ExecStart="))
+    supervisor = configparser.ConfigParser()
+    supervisor.read(root / "supervisor" / "ssync-node.conf")
+    for command in (exec_start.split("=", 1)[1], supervisor["program:ssync-node"]["command"]):
+        argv = shlex.split(command)[1:]
+        assert argv[:2] == ["node", "run"] and argv[2] == "--config"
+        build_parser({"peer": "10.0.0.2:9000"}).parse_args(argv[1:2] + argv[4:])
+    assert "RestartPreventExitStatus=2" in text
+    assert supervisor["program:ssync-node"]["exitcodes"] == "0,2"

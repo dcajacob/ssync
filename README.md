@@ -237,6 +237,9 @@ stopped. `ssync node cancel PATH` stops a file the peer is sending, and
 list to the monitor: `g` gets the selected file now, `c` cancels the selected
 incoming file. Settings can also go in a `[node]` config section.
 
+To run a node as a system service under systemd or supervisord, see
+[Running a node as a service](docs/deployment.md#running-a-node-as-a-service).
+
 The `send`, `receive`, `ssyncd` and sync commands still work as before, without
 a node.
 
