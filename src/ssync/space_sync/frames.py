@@ -165,7 +165,7 @@ def encode_manifest(manifest: TransferManifest) -> bytes:
         raise ValueError("file_name must not be empty")
     if len(file_name_bytes) > MAX_FILE_NAME_BYTES:
         raise ValueError("file_name too long")
-    if len(manifest.sha256) != CHECKSUM_DIGEST_SIZES[ChecksumType(manifest.checksum_type)]:
+    if len(manifest.sha256) not in {0, CHECKSUM_DIGEST_SIZES[ChecksumType(manifest.checksum_type)]}:
         raise ValueError("digest size does not match checksum type")
     tlv_bytes = encode_tlvs(manifest.metadata)
     fixed = MANIFEST_FIXED_STRUCT.pack(
@@ -198,7 +198,8 @@ def decode_manifest(payload: bytes) -> TransferManifest:
         digest_size,
     ) = MANIFEST_FIXED_STRUCT.unpack_from(payload, 0)
     checksum_type = ChecksumType(raw_checksum_type)
-    if digest_size != CHECKSUM_DIGEST_SIZES[checksum_type]:
+    # Zero means the sender is still hashing; a later METADATA carries the digest.
+    if digest_size not in {0, CHECKSUM_DIGEST_SIZES[checksum_type]}:
         raise ValueError("Manifest digest size does not match its checksum type")
     cursor = MANIFEST_FIXED_STRUCT.size
     if len(payload) - cursor < digest_size + 2:

@@ -806,8 +806,30 @@ class SpaceSyncReceiver:
             if existing is not None and self._manifest_signature(
                 existing.manifest
             ) != self._manifest_signature(manifest):
-                return
+                if not self._fill_digest_locked(existing, manifest):
+                    return
             self._prepare_transfer_locked(sock, manifest, source_addr)
+
+    def _fill_digest_locked(self, transfer: _TransferStateData, manifest: TransferManifest) -> bool:
+        """Take the digest a sender has finished computing; nothing else may change."""
+        held = transfer.manifest
+        if not held.digest_pending or manifest.digest_pending:
+            return False
+        if (
+            held.file_name,
+            held.file_size,
+            held.chunk_size,
+            held.checksum_type,
+        ) != (manifest.file_name, manifest.file_size, manifest.chunk_size, manifest.checksum_type):
+            return False
+        old_signature = self._manifest_signature(held)
+        if self._transfer_ids_by_signature.get(old_signature) == held.transfer_id:
+            del self._transfer_ids_by_signature[old_signature]
+        held.sha256 = manifest.sha256
+        self._transfer_ids_by_signature[self._manifest_signature(held)] = held.transfer_id
+        self._mark_journal_dirty_locked()
+        LOGGER.debug("transfer_id=%s digest received", held.transfer_id.hex())
+        return True
 
     @staticmethod
     def _content_kind(manifest: TransferManifest) -> int:
@@ -1174,8 +1196,8 @@ class SpaceSyncReceiver:
                 if before.st_size != manifest.file_size:
                     return False
                 identity = self._file_identity(before)
-                if manifest.checksum_type == ChecksumType.NONE:
-                    return False  # nothing to compare the existing bytes with
+                if manifest.checksum_type == ChecksumType.NONE or manifest.digest_pending:
+                    return False  # nothing (yet) to compare the existing bytes with
                 sha256 = manifest.checksum_type == ChecksumType.SHA256
                 with self._lock:
                     cached = self._completed_hash_cache.get(final_path) if sha256 else None
@@ -1279,7 +1301,7 @@ class SpaceSyncReceiver:
         return (
             0 <= manifest.file_size <= self.config.max_file_size_bytes
             and 1 <= manifest.chunk_size <= 65475
-            and len(manifest.sha256) == CHECKSUM_DIGEST_SIZES[manifest.checksum_type]
+            and len(manifest.sha256) in {0, CHECKSUM_DIGEST_SIZES[manifest.checksum_type]}
             and len(manifest.transfer_id) == TRANSFER_ID_SIZE
             and manifest.total_chunks
             == (manifest.file_size + manifest.chunk_size - 1) // manifest.chunk_size
@@ -1918,6 +1940,10 @@ class SpaceSyncReceiver:
                 or transfer.cancelled
             ):
                 return
+            if transfer.manifest.digest_pending and not missing_ranges:
+                # Every chunk is here but the sender is still hashing; its final
+                # METADATA brings the digest and maintenance finalizes then.
+                return
             transfer.finalized = True
             try:
                 self._close_transfer_mmap(transfer)
@@ -2479,11 +2505,17 @@ class SpaceSyncReceiver:
             self._mark_journal_dirty_locked()
 
     def _manifest_signature(self, manifest: TransferManifest) -> tuple[int, int, int, bytes, str]:
+        content = manifest.sha256
+        if manifest.digest_pending:
+            # Until the digest arrives, only the same source version may resume
+            # this coverage: its mtime stands in, or nothing does.
+            mtime = manifest.metadata.get(int(MetadataType.SOURCE_MTIME_NS))
+            content = b"pending:" + (mtime if mtime else manifest.transfer_id)
         return (
             manifest.file_size,
             manifest.chunk_size,
             int(manifest.checksum_type),
-            manifest.sha256,
+            content,
             manifest.file_name,
         )
 
@@ -2824,9 +2856,7 @@ class SpaceSyncReceiver:
             return RemoteFileInfo(path=remote_path, exists=False)
 
     @staticmethod
-    def _hash_stream(
-        stream: BinaryIO, checksum_type: ChecksumType = ChecksumType.SHA256
-    ) -> bytes:
+    def _hash_stream(stream: BinaryIO, checksum_type: ChecksumType = ChecksumType.SHA256) -> bytes:
         """Every whole-file digest the receiver computes goes through here."""
         return stream_digest(stream, checksum_type)
 

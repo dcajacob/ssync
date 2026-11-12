@@ -583,6 +583,15 @@ def _add_streaming_args(
             ),
         )
         parser.add_argument(
+            "--hash-first",
+            action="store_true",
+            default=g("hash_first", False),
+            help=(
+                "Hash each file before sending instead of while sending: the first byte "
+                "waits, but a receiver that already has the file confirms it at once"
+            ),
+        )
+        parser.add_argument(
             "--uplink-max-repeat-passes",
             type=int,
             default=g("uplink_max_repeat_passes", 3),
@@ -1331,6 +1340,7 @@ def _run_sender(args: argparse.Namespace) -> int:
             uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
             uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
             checksum_type=checksum_type_named(getattr(args, "checksum_type", "sha256")),
+            hash_while_sending=not getattr(args, "hash_first", False),
             chunk_size=args.chunk_size,
             manifest_repeats=args.manifest_repeats,
             inter_packet_delay_s=args.inter_packet_delay_s,
@@ -1687,6 +1697,7 @@ def _run_sync(args: argparse.Namespace) -> int:
             uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
             uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
             checksum_type=checksum_type_named(getattr(args, "checksum_type", "sha256")),
+            hash_while_sending=not getattr(args, "hash_first", False),
             chunk_size=args.chunk_size,
             manifest_repeats=args.manifest_repeats,
             inter_packet_delay_s=args.inter_packet_delay_s,

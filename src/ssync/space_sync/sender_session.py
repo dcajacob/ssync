@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
-from .checksums import file_digest
+from .checksums import Hasher, file_digest, new_hasher
 from .frames import (
     NodeBeacon,
     decode_beacon,
@@ -104,6 +104,10 @@ class TransferHandle:
     # Higher goes first; a file asked for "now" pre-empts the current one, which
     # keeps its cursor and resumes after.
     priority: int = 0
+    # Hashing while sending: the first pass feeds every chunk in order, and the
+    # digest goes out with the EOF METADATA.
+    hasher: Hasher | None = None
+    hashed_chunks: int = 0
     primary_done: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     result: SendResult | None = None
@@ -269,7 +273,19 @@ class SenderSession:
             raise ValueError("file exceeds sender session allocation limit")
         checksum_type = self.config.checksum_type
         checksum = local_sha256_override if checksum_type == ChecksumType.SHA256 else None
-        if checksum is None or len(checksum) != 32:
+        total_chunks = math.ceil(stat.st_size / self.config.chunk_size)
+        # A file sent from its start is hashed as it goes, so its first byte
+        # leaves at once; a revisit (no first pass) needs the digest up front.
+        hash_while_sending = (
+            self.config.hash_while_sending
+            and (checksum is None or len(checksum) != 32)
+            and send_initial_data
+            and total_chunks > 0
+            and checksum_type != ChecksumType.NONE
+        )
+        if hash_while_sending:
+            checksum = b""
+        elif checksum is None or len(checksum) != 32:
             checksum = file_digest(source, checksum_type)
         stream = source.open("rb")
         try:
@@ -302,6 +318,7 @@ class SenderSession:
                 _identity(stat),
                 RepairRequestDeduplicator(self.config.repair_duplicate_suppression_s),
                 priority=priority,
+                hasher=new_hasher(checksum_type) if hash_while_sending else None,
                 cursor=0 if send_initial_data else total,
                 repair_frontier=previously_sent_chunks,
                 started_s=budget_started_s_override if budget_started_s_override is not None else 0,
@@ -1032,6 +1049,11 @@ class SenderSession:
                         continue
                     if primary.started_s == 0:
                         primary.started_s = now
+                    if primary.hasher is not None:
+                        if primary.hashed_chunks != primary.manifest.total_chunks:
+                            raise AssertionError("first pass skipped a chunk while hashing")
+                        primary.manifest.sha256 = primary.hasher.digest()
+                        primary.hasher = None
                     primary.primary_finished_s = time.monotonic()
                     primary.primary_done.set()
                     primary.last_metadata_s = float("-inf")
@@ -1105,6 +1127,14 @@ class SenderSession:
                 with self.cv:
                     self._finish(h, "source_changed")
                 continue
+            if (
+                h.hasher is not None
+                and not use_repair
+                and not repeating
+                and index == h.hashed_chunks
+            ):
+                h.hasher.update(payload)
+                h.hashed_chunks += 1
             dropped = (
                 not use_repair
                 and not repeating

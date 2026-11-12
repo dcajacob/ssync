@@ -21,6 +21,11 @@ class TransferManifest:
     metadata: dict[int, bytes] = field(default_factory=dict)
     checksum_type: ChecksumType = ChecksumType.SHA256
 
+    @property
+    def digest_pending(self) -> bool:
+        """The sender hashes while sending; the digest comes in a later METADATA."""
+        return not self.sha256 and self.checksum_type != ChecksumType.NONE
+
     @classmethod
     def from_file(
         cls,

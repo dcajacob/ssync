@@ -159,6 +159,10 @@ class SenderConfig:
     uplink_max_repeat_passes: int = 3
     # Whole-file digest sent in METADATA and checked by the receiver.
     checksum_type: ChecksumType = ChecksumType.SHA256
+    # Hash during the first pass so the first byte leaves at once. Hashing
+    # first instead lets a receiver that already has the file confirm it from
+    # the first METADATA, before any DATA is sent.
+    hash_while_sending: bool = True
     max_live_files: int = 64
     max_live_bytes: int = 32 * 1024**3
 

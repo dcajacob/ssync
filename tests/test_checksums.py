@@ -114,3 +114,110 @@ def test_config_file_accepts_checksum_type(tmp_path: Path, monkeypatch: pytest.M
     config.write_text('[send]\nchecksum_type = "md5"\n')
     with pytest.raises(ValueError, match="checksum_type"):
         load_cli_config_defaults("send")
+
+
+def test_session_hashes_while_sending_and_sends_the_digest_at_eof(tmp_path: Path) -> None:
+    import socket
+
+    from ssync.space_sync.types import FrameType
+
+    data = os.urandom(50_000)
+    source = tmp_path / "source.bin"
+    source.write_bytes(data)
+    sender = SpaceSyncSender(SenderConfig(chunk_size=1000, auto_feedback_discovery=False))
+    digests: list[bytes] = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+        sink.bind(("127.0.0.1", 0))
+        sink.settimeout(0.5)
+        with sender.open_session("127.0.0.1", sink.getsockname()[1]) as session:
+            handle = session.submit(source)
+            assert handle.manifest.sha256 == b"" and handle.hasher is not None
+            assert handle.wait(5).outcome == "sent_unconfirmed"
+            while True:
+                try:
+                    frame = decode_frame(sink.recv(65535))
+                except TimeoutError:
+                    break
+                if frame.frame_type == FrameType.METADATA:
+                    digests.append(decode_manifest(frame.payload).sha256)
+    assert digests[0] == b""  # the first byte left before any hashing
+    assert digests[-1] == hashlib.sha256(data).digest()
+
+
+def test_revisit_and_precomputed_digest_skip_streaming_hash(tmp_path: Path) -> None:
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"z" * 5000)
+    known = hashlib.sha256(b"z" * 5000).digest()
+    sender = SpaceSyncSender(SenderConfig(chunk_size=1000, auto_feedback_discovery=False))
+    with sender.open_session("127.0.0.1", 9) as session:
+        given = session.submit(source, local_sha256_override=known, remote_name="a")
+        revisit = session.submit(source, send_initial_data=False, remote_name="b")
+        for handle in (given, revisit):
+            assert handle.hasher is None and handle.manifest.sha256 == known
+            session.cancel_transfer(handle)
+
+
+def pending_manifest(data: bytes, mtime: int | None = 7) -> TransferManifest:
+    from ssync.space_sync.types import MetadataType
+
+    metadata = (
+        {} if mtime is None else {int(MetadataType.SOURCE_MTIME_NS): mtime.to_bytes(8, "big")}
+    )
+    return TransferManifest(
+        os.urandom(16), "late.bin", len(data), 10, -(-len(data) // 10), b"", metadata
+    )
+
+
+@pytest.mark.parametrize("right", [True, False])
+def test_receiver_waits_for_a_late_digest_before_publishing(tmp_path: Path, right: bool) -> None:
+    import socket
+    import time
+
+    data = os.urandom(95)
+    receiver = SpaceSyncReceiver("127.0.0.1", 0, ReceiverConfig(tmp_path / "rx"))
+    receiver.start()
+    peer = ("127.0.0.1", 40000)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            manifest = pending_manifest(data)
+            receiver._prepare_transfer(sock, manifest, peer)
+            for index in range(manifest.total_chunks):
+                chunk = data[index * 10 : index * 10 + 10]
+                receiver._accept_data(sock, manifest.transfer_id, index, chunk, peer)
+            time.sleep(0.3)
+            assert not (tmp_path / "rx" / "late.bin").exists()  # all chunks, no digest yet
+            final = TransferManifest(
+                manifest.transfer_id,
+                manifest.file_name,
+                manifest.file_size,
+                manifest.chunk_size,
+                manifest.total_chunks,
+                hashlib.sha256(data if right else b"other").digest(),
+                dict(manifest.metadata),
+            )
+            receiver._prepare_transfer(sock, final, peer)
+            deadline = time.monotonic() + 5
+            while not receiver.completed_transfers and time.monotonic() < deadline:
+                time.sleep(0.02)
+        [info] = receiver.completed_transfers
+        assert info.completed is right and info.hash_mismatch is not right
+        assert (tmp_path / "rx" / "late.bin").exists() is right
+    finally:
+        receiver.stop()
+
+
+def test_pending_digest_resumes_only_the_same_source_version(tmp_path: Path) -> None:
+    import socket
+
+    receiver = SpaceSyncReceiver("127.0.0.1", 0, ReceiverConfig(tmp_path / "rx"))
+    peer = ("127.0.0.1", 40000)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, receiver._lock:
+        first = pending_manifest(b"a" * 50, mtime=7)
+        receiver._prepare_transfer(sock, first, peer)
+        same_version = pending_manifest(b"a" * 50, mtime=7)
+        assert receiver._find_transfer_by_manifest_locked(same_version) is not None
+        other_version = pending_manifest(b"b" * 50, mtime=8)
+        assert receiver._find_transfer_by_manifest_locked(other_version) is None
+        unknown = pending_manifest(b"c" * 50, mtime=None)
+        assert receiver._find_transfer_by_manifest_locked(unknown) is None
+    receiver.stop()

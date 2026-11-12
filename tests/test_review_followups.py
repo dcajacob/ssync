@@ -376,6 +376,8 @@ def test_f4_existing_file_completion_interrupts_forward_pacing(
                 enable_feedback=True,
                 auto_feedback_discovery=False,
                 feedback_wait_s=0.1,
+                # The existing-file shortcut needs the digest in the first METADATA.
+                hash_while_sending=False,
             )
         )
         started = time.monotonic()
