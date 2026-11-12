@@ -28,6 +28,8 @@ _NODE_KEYS: Final[frozenset[str]] = frozenset(
         "export",
         "outbox",
         "outbox_prefix",
+        "open_loop_passes",
+        "pass_interval_s",
         "max_data_rate_bps",
         "chunk_size",
         "checksum_type",

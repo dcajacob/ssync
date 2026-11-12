@@ -375,3 +375,69 @@ def test_packaged_commands_parse(unit: str) -> None:
         build_parser({"peer": "10.0.0.2:9000"}).parse_args(argv[1:2] + argv[4:])
     assert "RestartPreventExitStatus=2" in text
     assert supervisor["program:ssync-node"]["exitcodes"] == "0,2"
+
+
+def test_outbox_completes_a_file_over_a_lossy_one_way_link_by_repeated_passes(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    """No return path and 30% DATA loss: each pass fills holes the last one left."""
+    import random
+
+    from ssync.space_sync.frames import decode_frame
+    from ssync.space_sync.types import FrameType
+
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    payload = outbox / "pass.bin"
+    payload.write_bytes(os.urandom(60_000))
+    received = tmp_path / "ground" / "in" / "pass.bin"
+    loss = random.Random(7)
+    lost: list[int] = []
+    with make_node(ports[1], ports[0], tmp_path / "ground") as ground:
+        deliver = ground.endpoint._dispatch
+
+        def lossy(raw: bytes, addr: tuple[str, int]) -> None:
+            if decode_frame(raw).frame_type == FrameType.DATA and loss.random() < 0.3:
+                lost.append(1)
+                return
+            deliver(raw, addr)
+
+        ground.endpoint._dispatch = lossy  # type: ignore[method-assign]
+        craft = make_node(
+            ports[0],
+            ports[1],
+            tmp_path / "craft",
+            outbox_dir=outbox,
+            outbox_open_loop_passes=12,
+            outbox_pass_interval_s=0.2,
+        )
+        with craft:
+            craft.endpoint._dispatch = lambda raw, addr: None  # type: ignore[method-assign]
+            wait_for(lambda: received.exists(), timeout=60)
+            assert received.read_bytes() == payload.read_bytes()
+            [row] = craft.outbox_status()
+            assert row["passes"] >= 1 and lost  # it took more than one pass
+            # Unconfirmed, it keeps going up to its pass limit, then stops.
+            wait_for(lambda: craft.outbox_status()[0]["finished"], timeout=60)
+            assert craft.outbox_status()[0]["passes"] == 12
+            # Every pass reused one identity, so the receiver kept its chunks.
+            ids = {h.manifest.transfer_id for h in craft.session().handles}
+            assert len(ids) == 1
+
+
+def test_unconfirmed_passes_resume_after_a_restart(ports: tuple[int, int], tmp_path: Path) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "a.bin").write_bytes(os.urandom(3000))
+    config: dict[str, object] = {
+        "outbox_dir": outbox,
+        "outbox_open_loop_passes": 4,
+        "outbox_pass_interval_s": 0.2,
+    }
+    with make_node(ports[0], ports[1], tmp_path / "craft", **config) as craft:
+        wait_for(lambda: any(row["passes"] >= 2 for row in craft.outbox_status()), timeout=30)
+        first_id = craft.session().handles[0].manifest.transfer_id
+    with make_node(ports[0], ports[1], tmp_path / "craft", **config) as craft:
+        wait_for(lambda: any(row["finished"] for row in craft.outbox_status()), timeout=30)
+        assert craft.outbox_status()[0]["passes"] == 4
+        assert {h.manifest.transfer_id for h in craft.session().handles} == {first_id}

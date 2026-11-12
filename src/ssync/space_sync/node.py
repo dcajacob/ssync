@@ -33,9 +33,9 @@ from .types import ReceiverConfig, SenderConfig
 LOGGER = logging.getLogger(__name__)
 
 # Outcomes after which a file version is not sent again until it changes.
-_SETTLED = frozenset(
-    {"verified_complete", "sent_unconfirmed", "cancelled", "refused", "superseded"}
-)
+_FINAL = frozenset({"verified_complete", "cancelled", "refused", "superseded"})
+# Sent with nobody confirming: sent again, up to outbox_open_loop_passes.
+_UNCONFIRMED = "sent_unconfirmed"
 
 
 @dataclass
@@ -51,6 +51,12 @@ class NodeConfig:
     outbox_scan_interval_s: float = 5.0
     # A file that ended incomplete is retried after this long.
     outbox_retry_after_s: float = 30.0
+    # With no confirmation from the peer (a one-way link), a file is sent this
+    # many times in all, under one transfer ID so the receiver keeps every chunk
+    # that got through; 0 keeps sending until it is confirmed or changes.
+    outbox_open_loop_passes: int = 10
+    # Time between passes of the same file.
+    outbox_pass_interval_s: float = 30.0
     auto_list: bool = True
     auto_list_interval_s: float = 60.0
     idle_beacon_interval_s: float = 2.0
@@ -64,6 +70,10 @@ class _OutboxEntry:
     outcome: str = ""
     handle: TransferHandle | None = None
     retry_after_s: float = 0.0
+    # Open-loop passes so far, and the identity reused for each of them.
+    passes: int = 0
+    transfer_id: bytes | None = None
+    digest: bytes | None = None
 
 
 class Node:
@@ -182,10 +192,20 @@ class Node:
                         continue  # in flight
                     if entry.handle is not None:
                         self._settle(relative, entry)
-                    if entry.outcome in _SETTLED or now < entry.retry_after_s:
+                    if self._finished(entry) or now < entry.retry_after_s:
                         continue
+                else:
+                    entry = None  # a new file, or a new version of one
+            repeat = entry is not None and entry.outcome == _UNCONFIRMED
             try:
-                handle = self.session().submit(path, remote_name=self._remote_name(relative))
+                handle = self.session().submit(
+                    path,
+                    remote_name=self._remote_name(relative),
+                    # Another pass of the same version: same identity, so the
+                    # receiver adds to the chunks it already holds.
+                    transfer_id=entry.transfer_id if repeat and entry else None,
+                    local_sha256_override=entry.digest if repeat and entry else None,
+                )
             except (OSError, ValueError) as exc:
                 LOGGER.warning("outbox file %s not sent: %s", relative, exc)
                 with self._outbox_lock:
@@ -196,16 +216,37 @@ class Node:
             except InterruptedError:
                 return  # the node is stopping
             with self._outbox_lock:
-                self._outbox[relative] = _OutboxEntry(version, handle=handle)
+                self._outbox[relative] = _OutboxEntry(
+                    version,
+                    handle=handle,
+                    passes=entry.passes if repeat and entry else 0,
+                    transfer_id=handle.manifest.transfer_id,
+                )
         self._save_outbox_state()
+
+    def _finished(self, entry: _OutboxEntry) -> bool:
+        if entry.outcome in _FINAL:
+            return True
+        limit = self.config.outbox_open_loop_passes
+        return entry.outcome == _UNCONFIRMED and limit > 0 and entry.passes >= limit
 
     def _settle(self, relative: str, entry: _OutboxEntry) -> None:
         assert entry.handle is not None and entry.handle.result is not None
         entry.outcome = entry.handle.result.outcome
+        digest = entry.handle.manifest.sha256
+        entry.digest = digest if len(digest) == 32 else None
         entry.handle = None
-        if entry.outcome not in _SETTLED:
+        if entry.outcome == _UNCONFIRMED:
+            entry.passes += 1
+            entry.retry_after_s = time.monotonic() + self.config.outbox_pass_interval_s
+        elif entry.outcome not in _FINAL:
             entry.retry_after_s = time.monotonic() + self.config.outbox_retry_after_s
-        LOGGER.info("outbox file %s: %s", relative, entry.outcome)
+        LOGGER.info(
+            "outbox file %s: %s%s",
+            relative,
+            entry.outcome,
+            f" (pass {entry.passes})" if entry.outcome == _UNCONFIRMED else "",
+        )
 
     def outbox_status(self) -> list[dict[str, Any]]:
         with self._outbox_lock:
@@ -220,11 +261,14 @@ class Node:
                         "path": relative,
                         "size": entry.version[0],
                         "state": "sending" if handle is not None else entry.outcome or "queued",
+                        "passes": entry.passes,
+                        "finished": handle is None and self._finished(entry),
                     }
                 )
             return rows
 
-    # Settled outcomes survive a restart, so the outbox is not sent again.
+    # Outcomes survive a restart: finished files are not sent again, and an
+    # unconfirmed one continues its passes under the same identity.
 
     def _state_file(self) -> Path | None:
         state = self.state_dir
@@ -241,9 +285,19 @@ class Node:
             return
         with self._outbox_lock:
             for relative, item in raw.items():
-                if item.get("outcome") in _SETTLED:
-                    version = (int(item["size"]), int(item["mtime_ns"]))
-                    self._outbox[relative] = _OutboxEntry(version, item["outcome"])
+                outcome = item.get("outcome")
+                if outcome not in _FINAL and outcome != _UNCONFIRMED:
+                    continue
+                version = (int(item["size"]), int(item["mtime_ns"]))
+                self._outbox[relative] = _OutboxEntry(
+                    version,
+                    outcome,
+                    passes=int(item.get("passes", 0)),
+                    transfer_id=bytes.fromhex(item["transfer_id"])
+                    if item.get("transfer_id")
+                    else None,
+                    digest=bytes.fromhex(item["digest"]) if item.get("digest") else None,
+                )
 
     def _save_outbox_state(self) -> None:
         path = self._state_file()
@@ -251,9 +305,16 @@ class Node:
             return
         with self._outbox_lock:
             settled = {
-                relative: {"size": e.version[0], "mtime_ns": e.version[1], "outcome": e.outcome}
+                relative: {
+                    "size": e.version[0],
+                    "mtime_ns": e.version[1],
+                    "outcome": e.outcome,
+                    "passes": e.passes,
+                    "transfer_id": e.transfer_id.hex() if e.transfer_id else None,
+                    "digest": e.digest.hex() if e.digest else None,
+                }
                 for relative, e in self._outbox.items()
-                if e.outcome in _SETTLED
+                if e.outcome in _FINAL or e.outcome == _UNCONFIRMED
             }
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -214,8 +214,11 @@ ssync node run --peer craft.example:9000 --incoming /data/downlink
 ```
 
 - `--outbox` is the default behaviour: everything in it is sent to the peer,
-  oldest first, with no client attached and no return path needed. A file is
-  sent again only when it changes.
+  oldest first, with no client attached and no return path needed. With no
+  confirmation (a one-way link), each file is sent again every
+  `--pass-interval-s` (30 s), up to `--open-loop-passes` (10) times, under one
+  transfer ID so each pass fills the holes the last one left. A confirmed file
+  is sent again only when it changes.
 - `--incoming` accepts files from the peer; without it the node only sends.
 - `--export` lets the peer list and fetch files; without it those requests are
   refused. Only the configured peer is listened to.

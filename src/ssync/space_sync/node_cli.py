@@ -88,6 +88,21 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         default=d.get("outbox_prefix", ""),
         help="Directory on the peer that outbox files land in",
     )
+    run.add_argument(
+        "--open-loop-passes",
+        type=int,
+        default=d.get("open_loop_passes", 10),
+        help=(
+            "Times to send an outbox file that nobody confirms (a one-way link); "
+            "each pass fills holes left by the last. 0: until confirmed"
+        ),
+    )
+    run.add_argument(
+        "--pass-interval-s",
+        type=float,
+        default=d.get("pass_interval_s", 30.0),
+        help="Wait between passes of the same unconfirmed file",
+    )
     run.add_argument("--max-data-rate-bps", type=int, default=d.get("max_data_rate_bps", 0))
     run.add_argument("--chunk-size", type=int, default=d.get("chunk_size", DEFAULT_CHUNK_SIZE))
     run.add_argument(
@@ -164,6 +179,9 @@ def _run(args: argparse.Namespace) -> int:
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    if args.open_loop_passes < 0 or args.pass_interval_s < 0:
+        print("ssync node: --open-loop-passes and --pass-interval-s must be >= 0", file=sys.stderr)
+        return 2
     sender = SenderConfig(
         chunk_size=args.chunk_size,
         max_data_rate_bps=args.max_data_rate_bps,
@@ -178,6 +196,8 @@ def _run(args: argparse.Namespace) -> int:
         export_dir=args.export,
         outbox_dir=args.outbox,
         outbox_remote_prefix=args.outbox_prefix,
+        outbox_open_loop_passes=args.open_loop_passes,
+        outbox_pass_interval_s=args.pass_interval_s,
         auto_list=args.auto_list,
         sender=sender,
     )
@@ -291,7 +311,10 @@ def _print(command: str, answer: dict[str, Any]) -> None:
         if status["outbox_dir"]:
             counts: dict[str, int] = {}
             for item in status["outbox"]:
-                counts[item["state"]] = counts.get(item["state"], 0) + 1
+                state = item["state"]
+                if state == "sent_unconfirmed" and not item.get("finished", True):
+                    state = "unconfirmed, more passes due"
+                counts[state] = counts.get(state, 0) + 1
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             print(f"outbox {status['outbox_dir']}: {summary or 'empty'}")
         if status["peer_listing_age_s"] is not None:

@@ -6,6 +6,10 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Repeat unconfirmed outbox files: on a one-way link a node sends each file up
+  to `--open-loop-passes` times (10), `--pass-interval-s` apart, under one
+  transfer ID so the receiver accumulates chunks across passes; progress
+  survives a restart.
 - Run the lab's two sides as nodes by default (`--no-nodes` restores the separate
   workers): one port each, node beacons, uplink, and requests over the impaired
   link. The dashboard lists the spacecraft's files and fetches one now (F9).

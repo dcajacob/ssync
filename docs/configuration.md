@@ -164,6 +164,8 @@ Settings for `ssync node run`; client commands use `bind_port` (or
 | `export` | none: LIST and GET are refused |
 | `outbox` | none: no standing job |
 | `outbox_prefix` | `""` |
+| `open_loop_passes` | `10` (0: until confirmed) |
+| `pass_interval_s` | `30.0` |
 | `max_data_rate_bps` | `0` |
 | `chunk_size` | `1200` |
 | `checksum_type` | `"sha256"` |
