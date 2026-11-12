@@ -22,6 +22,17 @@
   files at a time and takes `--scratch-dir`; a node refuses a control-socket
   directory owned by another user; an unresolvable peer name is a plain error
   (exit 1) instead of a traceback.
+- Fix problems found running two nodes over the netem lab link: after a 20 s
+  outage mid-file, a 40 MiB outbox file never completed (each retry hit the
+  64-round repair limit and started again from nothing under a new transfer
+  ID). Nodes now repair without a round limit by default
+  (`--max-repair-rounds`), and outbox retries resume under the same transfer
+  ID, sending only what the peer asks for; a node stopping no longer marks its
+  outbox files cancelled. A file cancelled by its sender is now dropped by the
+  receiver: the sender sends a new result code, CANCELLED (8), where before the
+  receiver kept asking for the whole file over the uplink.
+- A digest the caller already has is reused for any checksum type, not only
+  SHA-256.
 - Repeat unconfirmed outbox files: on a one-way link a node sends each file up
   to `--open-loop-passes` times (10), `--pass-interval-s` apart, under one
   transfer ID so the receiver accumulates chunks across passes; progress

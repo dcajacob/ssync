@@ -84,6 +84,9 @@ class ResultCode(IntEnum):
     TOO_LARGE = 5
     BAD_REQUEST = 6
     SUPERSEDED = 7
+    # Sender to receiver: this transfer was cancelled here and will not be sent;
+    # drop it rather than keep asking for its chunks.
+    CANCELLED = 8
 
 
 class ChecksumType(IntEnum):

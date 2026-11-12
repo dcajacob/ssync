@@ -296,15 +296,25 @@ class Node:
             if not room or (flying_bytes and flying_bytes + info.st_size > byte_limit):
                 self._outbox_backlog = True
                 break  # the rest wait their turn, leaving the session room for requests
+            # Another try at the same version keeps its identity, so the receiver
+            # adds to the chunks it already holds rather than starting over.
+            resume = entry if entry is not None and entry.transfer_id is not None else None
             repeat = entry is not None and entry.outcome == _UNCONFIRMED
+            # A transfer that ended incomplete while the peer was answering: if it
+            # still answers, send it what it asks for, not the whole file again.
+            revisit = (
+                resume is not None
+                and not repeat
+                and resume.digest is not None
+                and self.endpoint.link_state() == "two-way"
+            )
             try:
                 handle = self.session().submit(
                     path,
                     remote_name=self._remote_name(relative),
-                    # Another pass of the same version: same identity, so the
-                    # receiver adds to the chunks it already holds.
-                    transfer_id=entry.transfer_id if repeat and entry else None,
-                    local_sha256_override=entry.digest if repeat and entry else None,
+                    transfer_id=resume.transfer_id if resume else None,
+                    local_sha256_override=resume.digest if resume else None,
+                    send_initial_data=not revisit,
                 )
             except InterruptedError:  # an OSError too, so it must come first
                 return  # the node is stopping
@@ -338,8 +348,10 @@ class Node:
     def _settle(self, relative: str, entry: _OutboxEntry) -> None:
         assert entry.handle is not None and entry.handle.result is not None
         entry.outcome = entry.handle.result.outcome
+        if entry.outcome == "cancelled" and self._stop.is_set():
+            entry.outcome = "interrupted"  # the node stopping is not a cancel: retry
         digest = entry.handle.manifest.sha256
-        entry.digest = digest if len(digest) == 32 else None
+        entry.digest = bytes(digest) if digest else None
         entry.handle = None
         if entry.outcome == _UNCONFIRMED:
             entry.passes += 1
@@ -372,8 +384,8 @@ class Node:
                 )
             return rows
 
-    # Outcomes survive a restart: finished files are not sent again, and an
-    # unconfirmed one continues its passes under the same identity.
+    # Outcomes survive a restart: finished files are not sent again, and the
+    # rest continue under the same identity, keeping what the peer holds.
 
     def _state_file(self) -> Path | None:
         state = self.state_dir
@@ -395,8 +407,9 @@ class Node:
             for relative, item in raw.items():
                 try:
                     outcome = item.get("outcome")
-                    if outcome not in _FINAL and outcome != _UNCONFIRMED:
+                    if not isinstance(outcome, str) or not outcome:
                         continue
+                    # Anything else ended early and is retried now, resuming.
                     version = (int(item["size"]), int(item["mtime_ns"]))
                     self._outbox[relative] = _OutboxEntry(
                         version,
@@ -417,6 +430,9 @@ class Node:
         if path is None:
             return
         with self._outbox_lock:
+            for relative, entry in self._outbox.items():
+                if entry.handle is not None and entry.handle.done.is_set():
+                    self._settle(relative, entry)
             settled = {
                 relative: {
                     "size": e.version[0],
@@ -427,7 +443,7 @@ class Node:
                     "digest": e.digest.hex() if e.digest else None,
                 }
                 for relative, e in self._outbox.items()
-                if e.outcome in _FINAL or e.outcome == _UNCONFIRMED
+                if e.outcome and e.handle is None
             }
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

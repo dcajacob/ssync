@@ -211,3 +211,74 @@ def test_a_send_only_node_refuses_files_at_once(tmp_path: Path) -> None:
         with session:
             result = session.submit(source).wait(5)
     assert result.outcome == "refused" and result.reason == "not_permitted"
+
+
+def test_a_cancelled_transfer_is_dropped_by_the_receiver(tmp_path: Path) -> None:
+    """The receiver stops asking for chunks of a file the sender cancelled."""
+    source = tmp_path / "big.bin"
+    source.write_bytes(os.urandom(600_000))
+    with (
+        node(None, drop_every_nth_data=4, max_data_rate_bps=400_000) as a,
+        node(tmp_path / "b") as b,
+        a.open_session("127.0.0.1", b.bind_port) as session,
+    ):
+        assert b.receiver is not None
+        handle = session.submit(source)
+        deadline = time.monotonic() + 10
+        while b.receiver.active_transfer_count() == 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        time.sleep(0.5)  # holes behind the frontier: the receiver asks for them
+        session.cancel_transfer(handle)
+        assert handle.wait(5).outcome == "cancelled"
+        deadline = time.monotonic() + 10
+        while b.receiver.active_transfer_count():
+            assert time.monotonic() < deadline, "receiver kept the cancelled transfer"
+            time.sleep(0.05)
+        assert not list((tmp_path / "b").glob("big.bin"))
+
+
+def test_a_transfer_ended_by_stopping_is_not_announced_as_cancelled(tmp_path: Path) -> None:
+    """Closing a session (the node stopping) leaves the receiver's chunks for a resume."""
+    source = tmp_path / "big.bin"
+    source.write_bytes(os.urandom(600_000))
+    with (
+        node(None, drop_every_nth_data=4, max_data_rate_bps=400_000) as a,
+        node(tmp_path / "b") as b,
+    ):
+        assert b.receiver is not None
+        session = a.open_session("127.0.0.1", b.bind_port)
+        session.submit(source)
+        deadline = time.monotonic() + 10
+        while b.receiver.active_transfer_count() == 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        session.close(cancel=True)
+        time.sleep(2)
+        assert b.receiver.active_transfer_count() == 1
+
+
+def test_a_file_cancelled_before_any_data_is_dropped_by_the_receiver(tmp_path: Path) -> None:
+    """With no chunks to ask for, the receiver learns of the cancel from the notice."""
+    first, queued = tmp_path / "first.bin", tmp_path / "queued.bin"
+    first.write_bytes(os.urandom(400_000))
+    queued.write_bytes(os.urandom(200_000))
+    with (
+        node(None, max_data_rate_bps=200_000) as a,
+        node(tmp_path / "b") as b,
+        a.open_session("127.0.0.1", b.bind_port) as session,
+    ):
+        assert b.receiver is not None
+        session.submit(first)
+        waiting = session.submit(queued)  # its METADATA goes out; DATA waits its turn
+        deadline = time.monotonic() + 10
+        while b.receiver.active_transfer_count() < 2:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert waiting.cursor == 0
+        session.cancel_transfer(waiting)
+        deadline = time.monotonic() + 5
+        while b.receiver.active_transfer_count() > 1:
+            assert time.monotonic() < deadline, "receiver kept the cancelled transfer"
+            time.sleep(0.05)
+        session.cancel_transfer(session.live_handles()[0])

@@ -259,6 +259,7 @@ to that transfer's METADATA). The state byte is a result code:
 | 5 | TOO_LARGE | Over this node's file or format limits |
 | 6 | BAD_REQUEST | Required fields missing or malformed |
 | 7 | SUPERSEDED | Replaced by a newer version of the same path |
+| 8 | CANCELLED | Sender to receiver: this transfer was cancelled and will not be sent |
 
 A feedback-enabled receiver refuses a transfer with NOT_PERMITTED (unsafe
 path), TOO_LARGE (over its admission limits) or BUSY (path owned, or active
@@ -267,6 +268,13 @@ supersedes a partial transfer, the old transfer's sender is sent SUPERSEDED,
 and its late METADATA repeats are answered the same way. Receivers without
 feedback send nothing. A sender ends a transfer on any refusal except BUSY,
 which only means not yet.
+
+CANCELLED travels the other way. A sender that cancels a transfer on purpose
+sends it, keyed by the transfer ID, three times at once, and again (at most once
+a second) in answer to feedback for that transfer. The receiver drops the
+transfer and its staged chunks and remembers the ID so late frames do not
+recreate it. A sender that stops (shuts down, or gives up after its limits)
+does not send CANCELLED, so the receiver keeps what it holds for a resume.
 
 ## BEACON (type 10)
 

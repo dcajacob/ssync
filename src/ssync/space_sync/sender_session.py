@@ -29,6 +29,7 @@ from .frames import (
     encode_beacon,
     encode_data_chunk,
     encode_metadata,
+    encode_request_result,
     peer_age_ms,
     try_decode_status,
 )
@@ -37,6 +38,7 @@ from .ranges import iter_range_chunks, merge_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .storage import payload_parts
 from .types import (
+    CHECKSUM_DIGEST_SIZES,
     ChecksumType,
     FrameType,
     MetadataType,
@@ -203,6 +205,8 @@ class SenderSession:
             self.config.uplink_recovery_hold_s,
         )
         self._recent_ids: dict[bytes, None] = {}
+        # Transfers cancelled on purpose, and when the receiver was last told so.
+        self._withdrawn: dict[bytes, float] = {}
         self._peer_heard_s = 0.0
         self._auto_feedback_active = False
         self._repeat_rotation = 0
@@ -280,20 +284,27 @@ class SenderSession:
         if stat.st_size > self.config.max_live_bytes:
             raise ValueError("file exceeds sender session allocation limit")
         checksum_type = self.config.checksum_type
-        checksum = local_sha256_override if checksum_type == ChecksumType.SHA256 else None
+        # A digest the caller already has is used when it is of this file's type.
+        checksum = (
+            local_sha256_override
+            if checksum_type != ChecksumType.NONE
+            and local_sha256_override is not None
+            and len(local_sha256_override) == CHECKSUM_DIGEST_SIZES[checksum_type]
+            else None
+        )
         total_chunks = math.ceil(stat.st_size / self.config.chunk_size)
         # A file sent from its start is hashed as it goes, so its first byte
         # leaves at once; a revisit (no first pass) needs the digest up front.
         hash_while_sending = (
             self.config.hash_while_sending
-            and (checksum is None or len(checksum) != 32)
+            and checksum is None
             and send_initial_data
             and total_chunks > 0
             and checksum_type != ChecksumType.NONE
         )
         if hash_while_sending:
             checksum = b""
-        elif checksum is None or len(checksum) != 32:
+        elif checksum is None:
             checksum = file_digest(source, checksum_type)
         stream = source.open("rb")
         try:
@@ -363,6 +374,7 @@ class SenderSession:
                     raise ValueError("destination has a newer source owner")
                 if manifest.transfer_id in self.live:
                     raise ValueError("transfer ID already active")
+                self._withdrawn.pop(manifest.transfer_id, None)  # sent again after all
                 if not self.live:
                     self.uplink.begin(time.monotonic())
                 self.paths.add(manifest.file_name)
@@ -554,12 +566,27 @@ class SenderSession:
             )
 
     def cancel_transfer(self, handle: TransferHandle) -> None:
+        """Stop sending a file on purpose: the receiver is told to drop it."""
         with self.cv:
+            self._withdrawn[handle.manifest.transfer_id] = 0.0
+            while len(self._withdrawn) > 1024:
+                self._withdrawn.pop(next(iter(self._withdrawn)))
             handle.cancelled = True
             handle.cancel_event.set()
             handle.repair_cancel_event.set()
             handle.repeat_cancel_event.set()
             self.cv.notify_all()
+            announce = handle.metadata_sent
+        if announce:
+            # Tell the receiver now: if none of the file went out it has nothing
+            # to ask for, so it would never hear the answer to a repair request.
+            notice = encode_request_result(handle.manifest.transfer_id, ResultCode.CANCELLED)
+            for _ in range(3):
+                try:
+                    self.tx.sendto(notice, self.destination)
+                except OSError:
+                    LOGGER.debug("cancellation notice not sent", exc_info=True)
+                    break
 
     def drain(self) -> list[SendResult]:
         return [h.wait() for h in list(self.handles)]
@@ -742,6 +769,15 @@ class SenderSession:
             return
         with self.cv:
             h = self.live.get(tid) if tid is not None else None
+            if (
+                h is None
+                and tid is not None
+                and status is not None
+                and status.kind == StatusKind.TRANSFER
+                and tid in self._withdrawn
+            ):
+                self._tell_withdrawn(tid, addr)
+                return
             if not (self.config.enable_feedback or self.config.auto_feedback_discovery) or (
                 status is not None
                 and status.kind not in {StatusKind.TRANSFER, StatusKind.REQUEST_RESULT}
@@ -798,6 +834,17 @@ class SenderSession:
                     indexes = iter(iter_range_chunks(ranges, frontier))
                     h.requests.append(_Request(ranges, indexes, next(indexes), h.last_activity_s))
             self.cv.notify_all()
+
+    def _tell_withdrawn(self, tid: bytes, addr: tuple[str, int]) -> None:
+        """Answer feedback for a cancelled transfer, at most once a second."""
+        now = time.monotonic()
+        if now - self._withdrawn[tid] < 1.0:
+            return
+        self._withdrawn[tid] = now
+        try:
+            self.tx.sendto(encode_request_result(tid, ResultCode.CANCELLED), addr)
+        except OSError:
+            LOGGER.debug("cancellation notice for %s not sent", tid.hex(), exc_info=True)
 
     def _heard_beacon(self, beacon: NodeBeacon) -> None:
         """A peer beacon is evidence the return path works, not about one transfer."""

@@ -103,6 +103,15 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         default=d.get("pass_interval_s", 30.0),
         help="Wait between passes of the same unconfirmed file",
     )
+    run.add_argument(
+        "--max-repair-rounds",
+        type=int,
+        default=d.get("max_repair_rounds", 0),
+        help=(
+            "Give up repairing a file after this many repair requests once its "
+            "first pass is done; 0 (default): keep repairing while the peer asks"
+        ),
+    )
     run.add_argument("--max-data-rate-bps", type=int, default=d.get("max_data_rate_bps", 0))
     run.add_argument("--chunk-size", type=int, default=d.get("chunk_size", DEFAULT_CHUNK_SIZE))
     run.add_argument(
@@ -179,12 +188,17 @@ def _run(args: argparse.Namespace) -> int:
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    if args.open_loop_passes < 0 or args.pass_interval_s < 0:
-        print("ssync node: --open-loop-passes and --pass-interval-s must be >= 0", file=sys.stderr)
+    if args.open_loop_passes < 0 or args.pass_interval_s < 0 or args.max_repair_rounds < 0:
+        print(
+            "ssync node: --open-loop-passes, --pass-interval-s and --max-repair-rounds "
+            "must be >= 0",
+            file=sys.stderr,
+        )
         return 2
     sender = SenderConfig(
         chunk_size=args.chunk_size,
         max_data_rate_bps=args.max_data_rate_bps,
+        max_repair_rounds=args.max_repair_rounds,
         checksum_type=checksum_type_named(args.checksum_type),
         hash_while_sending=not args.hash_first,
     )

@@ -220,7 +220,12 @@ ssync node run --peer craft.example:9000 --incoming /data/downlink
   transfer ID so each pass fills the holes the last one left. When the link
   becomes two-way, unconfirmed files are offered again, so files sent while
   nobody was listening are not lost. A confirmed file is sent again only when
-  it changes.
+  it changes. A file that ends incomplete, or is interrupted by the node
+  stopping, is retried under the same transfer ID, so the peer keeps what it
+  has; while the peer is answering, a retry sends only what it asks for.
+- A node keeps repairing a file for as long as the peer asks for chunks
+  (`--max-repair-rounds`, default 0: no limit), so a long outage mid-file is
+  recovered in one go rather than in a series of retries.
 - `--incoming` accepts files from the peer; without it the node only sends.
 - `--export` lets the peer list and fetch files; without it those requests are
   refused. Only the configured peer is listened to.

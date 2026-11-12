@@ -165,6 +165,7 @@ Settings for `ssync node run`; client commands use `bind_port` (or
 | `outbox` | none: no standing job |
 | `outbox_prefix` | `""` |
 | `open_loop_passes` | `10` (0: until confirmed) |
+| `max_repair_rounds` | `0` (no limit: repair while the peer asks) |
 | `pass_interval_s` | `30.0` |
 | `max_data_rate_bps` | `0` |
 | `chunk_size` | `1200` |

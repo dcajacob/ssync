@@ -30,6 +30,7 @@ _NODE_KEYS: Final[frozenset[str]] = frozenset(
         "outbox_prefix",
         "open_loop_passes",
         "pass_interval_s",
+        "max_repair_rounds",
         "max_data_rate_bps",
         "chunk_size",
         "checksum_type",

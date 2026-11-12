@@ -611,3 +611,107 @@ def test_node_run_reports_a_peer_name_that_does_not_resolve(
     command = ["node", "run", "--peer", "ground.invalid:9000", "--bind-port", str(free_port())]
     assert cli.main(command) == 1  # worth a retry: the name may resolve later
     assert "cannot resolve the peer ground.invalid" in capsys.readouterr().err
+
+
+def test_outbox_retries_resume_under_the_same_identity(
+    ports: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that ended incomplete is retried as the same transfer; when the
+    peer is answering, only what it asks for is sent, not the whole file."""
+    from ssync.space_sync.node import _OutboxEntry
+    from ssync.space_sync.sender_session import SenderSession
+
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    source = outbox / "a.bin"
+    source.write_bytes(os.urandom(5_000))
+    info = source.stat()
+    craft = make_node(ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox)
+    submitted: list[dict[str, object]] = []
+    original = SenderSession.submit
+
+    def recording(self: SenderSession, path: Path, **kwargs: object) -> object:
+        submitted.append(kwargs)
+        return original(self, path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SenderSession, "submit", recording)
+    craft.endpoint.start()  # the endpoint only: scans are driven by hand
+    try:
+        transfer_id, digest = os.urandom(16), os.urandom(32)
+        craft._outbox["a.bin"] = _OutboxEntry(
+            (info.st_size, info.st_mtime_ns), "incomplete", transfer_id=transfer_id, digest=digest
+        )
+        monkeypatch.setattr(craft.endpoint, "link_state", lambda: "two-way")
+        craft._scan_outbox()
+        assert submitted[-1]["transfer_id"] == transfer_id
+        assert submitted[-1]["local_sha256_override"] == digest
+        assert submitted[-1]["send_initial_data"] is False
+
+        # With nobody answering, the retry sends the whole file, still resuming.
+        craft._outbox["a.bin"] = _OutboxEntry(
+            (info.st_size, info.st_mtime_ns), "incomplete", transfer_id=transfer_id, digest=digest
+        )
+        craft.session().cancel_transfer(craft.session().live_handles()[0])
+        wait_for(lambda: not craft.session().live_handles())
+        monkeypatch.setattr(craft.endpoint, "link_state", lambda: "silent")
+        craft._scan_outbox()
+        assert submitted[-1]["transfer_id"] == transfer_id
+        assert submitted[-1]["send_initial_data"] is True
+    finally:
+        craft._stop.set()
+        craft.endpoint.stop()
+
+
+def test_stopping_the_node_does_not_mark_its_outbox_cancelled(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    import json
+
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "slow.bin").write_bytes(os.urandom(400_000))
+    slow = SenderConfig(chunk_size=1000, feedback_wait_s=0.3, max_data_rate_bps=200_000)
+    craft = make_node(ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox, sender=slow)
+    with craft:
+        wait_for(lambda: outbox_states(craft).get("slow.bin") == "sending")
+        transfer_id = craft.session().live_handles()[0].manifest.transfer_id
+    state = json.loads((tmp_path / "craft" / "in" / ".ssync-state" / "outbox.json").read_text())
+    assert state["slow.bin"]["outcome"] == "interrupted"
+    assert state["slow.bin"]["transfer_id"] == transfer_id.hex()
+    # After a restart it carries on under the same identity.
+    with make_node(ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox, sender=slow) as again:
+        wait_for(lambda: bool(again.session().live_handles()))
+        assert again.session().live_handles()[0].manifest.transfer_id == transfer_id
+
+
+def test_a_precomputed_digest_of_any_type_is_used(tmp_path: Path) -> None:
+    import zlib
+
+    from ssync.space_sync.checksums import checksum_type_named
+    from ssync.space_sync.endpoint import Endpoint
+    from ssync.space_sync.sender import SpaceSyncSender
+
+    source = tmp_path / "f.bin"
+    source.write_bytes(os.urandom(3_000))
+    crc = zlib.crc32(source.read_bytes()).to_bytes(4, "big")
+    config = SenderConfig(chunk_size=1000, checksum_type=checksum_type_named("crc32"))
+    with Endpoint("127.0.0.1", 0, sender=SpaceSyncSender(config)) as endpoint:
+        session = endpoint.open_session("127.0.0.1", free_port())
+        try:
+            handle = session.submit(source, local_sha256_override=crc, send_initial_data=False)
+            assert handle.manifest.sha256 == crc
+            # A digest of the wrong size is not trusted.
+            other = tmp_path / "g.bin"
+            other.write_bytes(source.read_bytes())
+            wrong = session.submit(other, local_sha256_override=b"\0" * 32, send_initial_data=False)
+            assert wrong.manifest.sha256 == crc
+        finally:
+            session.close(cancel=True)
+
+
+def test_node_run_rejects_a_negative_repair_round_limit(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    command = ["node", "run", "--peer", "127.0.0.1:9", "--max-repair-rounds", "-1"]
+    assert cli.main(command) == 2
+    assert "--max-repair-rounds" in capsys.readouterr().err

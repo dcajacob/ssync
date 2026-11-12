@@ -306,6 +306,32 @@ class SpaceSyncReceiver:
                 LOGGER.warning("cancellation journal update will retry", exc_info=True)
             return cancelled
 
+    def withdraw_transfer(self, transfer_id: bytes, source_host: str) -> bool:
+        """The sender cancelled this transfer: stop asking for it and drop it."""
+        with self._lock:
+            transfer = self._transfers.get(transfer_id)
+            if transfer is None or transfer.cancelled or transfer.source_addr[0] != source_host:
+                return False
+            if transfer.finalized and not transfer.repair_suspended:
+                return False  # already being verified: let it finish
+            transfer.cancelled = True
+            self._remember_cancelled_id(transfer_id)
+            transfer.finalized = True
+            transfer.repair_suspended = True
+            transfer.repair_pipeline.batches.clear()
+            self._mark_journal_dirty_locked()
+            self._retry_cancelled_transfers_locked()
+            try:
+                self._flush_journal_locked(force=True)
+            except OSError:
+                LOGGER.warning("cancellation journal update will retry", exc_info=True)
+        LOGGER.info(
+            "transfer_id=%s file=%s cancelled by the sender",
+            transfer_id.hex(),
+            transfer.manifest.file_name,
+        )
+        return True
+
     def _retry_cancelled_transfers_locked(self) -> None:
         now = time.monotonic()
         pending = [

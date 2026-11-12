@@ -33,7 +33,7 @@ from .receiver import SpaceSyncReceiver
 from .repair_window import RepairLink
 from .sender import SpaceSyncSender
 from .sender_session import SenderSession
-from .types import FrameType, NodeCapability, ReceiverConfig, ResultCode
+from .types import FrameType, NodeCapability, ReceiverConfig, ResultCode, StatusKind
 
 LOGGER = logging.getLogger(__name__)
 _IDLE_TICK_S = 0.05
@@ -298,6 +298,14 @@ class Endpoint:
         if frame.frame_type == FrameType.STATUS:
             status = try_decode_status(frame.payload)
             if status is not None and self.requests.resolve(status):
+                return
+            if (
+                status is not None
+                and status.kind == StatusKind.REQUEST_RESULT
+                and status.result == ResultCode.CANCELLED
+            ):
+                if self.receiver is not None:
+                    self.receiver.withdraw_transfer(status.transfer_id, addr[0])
                 return
             session = self.session_if_open(addr)
             if session is not None:
