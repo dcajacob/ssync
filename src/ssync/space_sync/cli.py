@@ -104,6 +104,11 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
     from .lab import add_arguments as add_lab_arguments
 
     add_lab_arguments(subparsers.add_parser("lab", help="Open a local tc/netem test lab"))
+    from .bench import add_arguments as add_bench_arguments
+
+    add_bench_arguments(
+        subparsers.add_parser("bench", help="Measure hashing and packet speed on this machine")
+    )
 
     recv = subparsers.add_parser("receive", help="Run a Space Sync receiver")
     _add_receiver_limits(recv, g)
@@ -2503,6 +2508,10 @@ def _run_monitor(args: argparse.Namespace) -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
+    if argv and argv[0] == "bench":
+        from .bench import main as bench_main
+
+        return bench_main(argv[1:])
     if argv and argv[0] == "lab":
         from .lab import main as lab_main
 
