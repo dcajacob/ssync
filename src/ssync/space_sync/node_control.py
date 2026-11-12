@@ -161,6 +161,7 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
                 str(request.get("path", "")),
                 recursive=bool(request.get("recursive", True)),
                 pattern=request.get("pattern") or None,
+                now=True,  # someone is waiting at a prompt
             )
             return {"files": files}
         if op == "get":

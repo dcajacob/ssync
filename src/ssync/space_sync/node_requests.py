@@ -58,7 +58,8 @@ _REPLY_KINDS = {
 }
 _LISTING_LIMIT = 200_000
 _SERVED_TOKEN_LIMIT = 1024
-# Listings are small and answer someone waiting; they go ahead of any file.
+# A listing asked for "now" (someone is waiting) goes ahead of any file; a
+# background refresh queues behind the files already going down.
 _REPLY_PRIORITY = 1 << 40
 
 
@@ -165,14 +166,18 @@ class RequestClient:
         *,
         recursive: bool = True,
         pattern: str | None = None,
+        now: bool = False,
         timeout: float = 30.0,
     ) -> list[dict[str, Any]]:
+        """The peer's export listing. ``now`` sends it ahead of the peer's files;
+        without it, it waits its turn (as an automatic refresh should)."""
         fields = {int(RequestField.RECURSIVE): b"\x01" if recursive else b"\x00"}
         if path:
             fields[int(RequestField.PATH)] = path.encode("utf-8")
         if pattern:
             fields[int(RequestField.PATTERN)] = pattern.encode("utf-8")
-        pending = self.ask(RequestOp.LIST, fields, timeout=timeout)
+        flags = int(RequestFlag.NOW) if now else 0
+        pending = self.ask(RequestOp.LIST, fields, flags=flags, timeout=timeout)
         return _parse_lines(pending.content or b"")
 
     def get(
@@ -200,8 +205,10 @@ class RequestClient:
             fields[int(RequestField.PATH)] = path.encode("utf-8")
         self.ask(RequestOp.CANCEL, fields, timeout=timeout)
 
-    def queue_info(self, *, timeout: float = 30.0) -> list[dict[str, Any]]:
-        return _parse_lines(self.ask(RequestOp.QUEUE_INFO, timeout=timeout).content or b"")
+    def queue_info(self, *, now: bool = True, timeout: float = 30.0) -> list[dict[str, Any]]:
+        flags = int(RequestFlag.NOW) if now else 0
+        pending = self.ask(RequestOp.QUEUE_INFO, flags=flags, timeout=timeout)
+        return _parse_lines(pending.content or b"")
 
 
 def _parse_lines(content: bytes) -> list[dict[str, Any]]:
@@ -268,7 +275,9 @@ class RequestServer:
         if op == RequestOp.CANCEL:
             return self._cancel(request, addr), None
         if op == RequestOp.QUEUE_INFO:
-            return ResultCode.ACCEPTED, lambda: self._send_queue_info(request.token, addr)
+            return ResultCode.ACCEPTED, lambda: self._send_queue_info(
+                request.token, addr, _now(request)
+            )
         if self.export_dir is None:
             return ResultCode.NOT_SUPPORTED, None
         if op == RequestOp.LIST:
@@ -278,7 +287,7 @@ class RequestServer:
             recursive = request.fields.get(int(RequestField.RECURSIVE), b"\x01")[:1] != b"\x00"
             pattern = _text(request, RequestField.PATTERN) or None
             return ResultCode.ACCEPTED, lambda: self._send_listing(
-                request.token, addr, target, recursive, pattern
+                request.token, addr, target, recursive, pattern, _now(request)
             )
         # GET
         path = _text(request, RequestField.PATH)
@@ -351,12 +360,12 @@ class RequestServer:
         target: Path,
         recursive: bool,
         pattern: str | None,
+        now: bool,
     ) -> None:
-        self._send_reply(
-            token, addr, ContentKind.DIRECTORY_LISTING, self._listing(target, recursive, pattern)
-        )
+        listing = self._listing(target, recursive, pattern)
+        self._send_reply(token, addr, ContentKind.DIRECTORY_LISTING, listing, now)
 
-    def _send_queue_info(self, token: bytes, addr: tuple[str, int]) -> None:
+    def _send_queue_info(self, token: bytes, addr: tuple[str, int], now: bool) -> None:
         session = self.endpoint.session_if_open(addr)
         lines: list[str] = []
         if session is not None:
@@ -372,10 +381,15 @@ class RequestServer:
                 }
                 lines.append(json.dumps(entry, separators=(",", ":")))
         content = ("\n".join(lines) + "\n").encode() if lines else b""
-        self._send_reply(token, addr, ContentKind.QUEUE_LISTING, content)
+        self._send_reply(token, addr, ContentKind.QUEUE_LISTING, content, now)
 
     def _send_reply(
-        self, token: bytes, addr: tuple[str, int], kind: ContentKind, content: bytes
+        self,
+        token: bytes,
+        addr: tuple[str, int],
+        kind: ContentKind,
+        content: bytes,
+        now: bool,
     ) -> None:
         spooled = self._spool / f"{token.hex()}.jsonl"
         spooled.write_bytes(content)
@@ -385,7 +399,7 @@ class RequestServer:
                 spooled,
                 remote_name=f"reply-{token.hex()}.jsonl",
                 metadata=_reply_metadata(token, kind),
-                priority=_REPLY_PRIORITY,
+                priority=_REPLY_PRIORITY if now else 0,
             )
         except BaseException:
             spooled.unlink(missing_ok=True)
@@ -432,6 +446,10 @@ class RequestServer:
                 session.cancel_transfer(handle)
                 return ResultCode.ACCEPTED
         return ResultCode.NOT_FOUND
+
+
+def _now(request: Request) -> bool:
+    return bool(request.flags & RequestFlag.NOW)
 
 
 def _text(request: Request, field_tag: RequestField) -> str:

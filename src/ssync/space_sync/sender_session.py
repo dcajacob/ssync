@@ -1080,12 +1080,13 @@ class SenderSession:
                     ):
                         self._metadata(h, now)
                     self._beacon(h, time.monotonic())
-                # Highest priority first; equal priorities keep submission order.
-                primary = max(
-                    (h for h in self.live.values() if not h.primary_done.is_set()),
-                    key=lambda h: h.priority,
-                    default=None,
-                )
+                pending = [h for h in self.live.values() if not h.primary_done.is_set()]
+                # A file with nothing left to send (e.g. empty) finishes its first
+                # pass at once, so priority can never hold it back.
+                primary = next(
+                    (h for h in pending if h.cursor >= h.manifest.total_chunks), None
+                ) or max(pending, key=lambda h: h.priority, default=None)
+                # Otherwise highest priority first; equal priorities keep submission order.
                 repeating = False
                 if primary is None and self.uplink.repeat_due(now):
                     replay = [

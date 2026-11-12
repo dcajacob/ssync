@@ -271,3 +271,18 @@ def test_idle_link_is_detected_and_listed_with_no_transfers(tmp_path: Path, expo
 def test_idle_beacon_interval_must_fit_the_two_way_window() -> None:
     with pytest.raises(ValueError, match="below"):
         Endpoint("127.0.0.1", 0, sender=SpaceSyncSender(), idle_beacon_interval_s=6)
+
+
+def test_an_empty_file_is_not_held_back_by_a_higher_priority_one(tmp_path: Path) -> None:
+    big, empty = tmp_path / "big.bin", tmp_path / "empty.bin"
+    big.write_bytes(os.urandom(200_000))
+    empty.touch()
+    sender = SpaceSyncSender(
+        SenderConfig(chunk_size=1000, auto_feedback_discovery=False, max_data_rate_bps=8_000)
+    )
+    with sender.open_session("127.0.0.1", 9) as session:
+        slow = session.submit(big, priority=10)
+        nothing = session.submit(empty)
+        assert nothing.wait_primary(2)  # the slow file would take 200 s
+        assert not slow.primary_done.is_set()
+        session.cancel_transfer(slow)
