@@ -21,6 +21,7 @@ from ssync.space_sync.monitor import (
     _estimate_transfer_mode,
     _format_transfer_file_name,
     _merge_monitor_ipc_events,
+    _position_meter,
     _read_transfer_snapshots,
     _repair_window_label,
     _stabilize_overall_mode,
@@ -1461,3 +1462,12 @@ def test_selection_follows_a_repeat_of_an_already_verified_file(tmp_path: Path) 
     finally:
         receiver.stop()
         app.close_ipc()
+
+
+def test_position_meter_marks_the_visible_slice_of_the_file() -> None:
+    assert _position_meter(0, 100, 1000, width=10).plain == "[█─────────]  10% of file"
+    assert _position_meter(450, 550, 1000, width=10).plain == "[────██────]  55% of file"
+    assert _position_meter(900, 1000, 1000, width=10).plain == "[─────────█] 100% of file"
+    # A page much smaller than one cell still shows, and the whole file fills the bar.
+    assert _position_meter(999_990, 1_000_000, 1_000_000, width=10).plain.count("█") == 1
+    assert _position_meter(0, 5, 5, width=10).plain == "[██████████] 100% of file"

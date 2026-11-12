@@ -462,6 +462,19 @@ def _progress_bar(width: int, ratio: float) -> Text:
     return text
 
 
+def _position_meter(start: int, stop: int, total: int, width: int = 24) -> Text:
+    """A short bar marking which slice of the file the chunk map is showing."""
+    total = max(1, total)
+    first = min(width - 1, max(0, start) * width // total)
+    last = max(first + 1, min(width, -(-max(start + 1, stop) * width // total)))
+    text = Text("[", style="grey70")
+    text.append("─" * first, style="grey42")
+    text.append("█" * (last - first), style="cyan")
+    text.append("─" * (width - last), style="grey42")
+    text.append(f"] {min(100, max(0, stop) * 100 // total):3d}% of file", style="grey70")
+    return text
+
+
 def _autoselect_active_transfer_index(
     snapshots: list[TransferSnapshot],
     *,
@@ -1157,10 +1170,10 @@ class MonitorApp(App[int]):
         if repairs:
             text.append(f"  backfills={repairs}", style="cyan")
         if page.count:
+            text.append("\n")
+            text.append(_position_meter(page.start, page.stop, selected.total_chunks))
             text.append(
-                f"\nChunk indexes {page.start:,}–{page.stop - 1:,} · "
-                f"page {page.number}/{page.count} · "
-                f"{'following cursor' if self.chunk_map_follow else 'page held'}\n",
+                f" · {'following cursor' if self.chunk_map_follow else 'view held'}\n",
                 style="grey70",
             )
         else:
