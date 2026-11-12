@@ -14,6 +14,7 @@ import stat
 import threading
 import time
 import uuid
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -76,6 +77,7 @@ _MONITOR_IPC_MIN_UPDATE_INTERVAL_S = 0.05
 _TERMINAL_TRANSFER_LIMIT = 1024
 _CANCELLATION_TOMBSTONE_LIMIT = 4096
 _JOURNAL_SAVE_COST_MULTIPLE = 20
+_BLOCK_REPAIR_LIMIT = 3
 
 
 @dataclass(slots=True)
@@ -114,6 +116,11 @@ class _TransferStateData:
     repair_suspended: bool = False
     last_matching_control_s: float = 0
     existing_check_pending: bool = False
+    # Per-block CRC-32s from the sender's METADATA pages, used only to find the
+    # damaged blocks when the whole-file check fails.
+    block_chunks: int = 0
+    block_crcs: dict[int, bytes] = field(default_factory=dict)
+    block_repairs: int = 0
     finalization_retry_after_s: float = 0.0
     cancelled: bool = False
     cancellation_retry_after_s: float = 0.0
@@ -809,6 +816,29 @@ class SpaceSyncReceiver:
                 if not self._fill_digest_locked(existing, manifest):
                     return
             self._prepare_transfer_locked(sock, manifest, source_addr)
+            current = self._transfers.get(manifest.transfer_id)
+            if current is not None:
+                self._merge_block_crcs_locked(current, manifest)
+
+    @staticmethod
+    def _merge_block_crcs_locked(transfer: _TransferStateData, manifest: TransferManifest) -> None:
+        raw_chunks = manifest.metadata.get(int(MetadataType.BLOCK_CHUNKS), b"")
+        page = manifest.metadata.get(int(MetadataType.BLOCK_CRCS), b"")
+        if len(raw_chunks) != 4 or len(page) < 8 or (len(page) - 4) % 4:
+            return
+        block_chunks = int.from_bytes(raw_chunks, "big")
+        total = transfer.manifest.total_chunks
+        if not 0 < block_chunks < total:
+            return
+        if block_chunks != transfer.block_chunks:
+            transfer.block_chunks, transfer.block_crcs = block_chunks, {}
+        blocks = -(-total // block_chunks)
+        first = int.from_bytes(page[:4], "big")
+        crcs = [page[i : i + 4] for i in range(4, len(page), 4)]
+        if first + len(crcs) > blocks:
+            return
+        for offset, crc in enumerate(crcs):
+            transfer.block_crcs[first + offset] = crc
 
     def _fill_digest_locked(self, transfer: _TransferStateData, manifest: TransferManifest) -> bool:
         """Take the digest a sender has finished computing; nothing else may change."""
@@ -2008,6 +2038,13 @@ class SpaceSyncReceiver:
             if verified_existing or missing_ranges
             else self._stream_file_digest(part_path, manifest.checksum_type)
         )
+        if (
+            not missing_ranges
+            and not verified_existing
+            and actual_hash != expected_sha256
+            and self._reopen_damaged_blocks(transfer, part_path)
+        ):
+            return
         with self._lock:
             if (
                 self._transfers.get(transfer_id) is not transfer
@@ -2129,6 +2166,55 @@ class SpaceSyncReceiver:
                     source_addr,
                     reason="final_status",
                 )
+
+    def _reopen_damaged_blocks(self, transfer: _TransferStateData, part_path: Path) -> bool:
+        """After a whole-file mismatch, re-request only the blocks whose CRC is wrong.
+
+        Needs every block's CRC from the sender. Gives up (so the transfer ends as a
+        hash mismatch) when they are incomplete, when every block checks out, or
+        after three rounds.
+        """
+        with self._lock:
+            block_chunks, crcs = transfer.block_chunks, dict(transfer.block_crcs)
+            total, chunk_size = transfer.manifest.total_chunks, transfer.manifest.chunk_size
+            attempts = transfer.block_repairs
+        blocks = -(-total // block_chunks) if block_chunks else 0
+        if not blocks or len(crcs) != blocks or attempts >= _BLOCK_REPAIR_LIMIT:
+            return False
+        relative = str(part_path.relative_to(self.config.output_dir))
+        damaged: list[int] = []
+        with self._storage.open(relative, internal=True) as stream:
+            for block in range(blocks):
+                crc = zlib.crc32(stream.read(block_chunks * chunk_size)).to_bytes(4, "big")
+                if crc != crcs[block]:
+                    damaged.append(block)
+        if not damaged:
+            return False
+        with self._lock:
+            if (
+                self._transfers.get(transfer.manifest.transfer_id) is not transfer
+                or not transfer.finalized
+                or transfer.cancelled
+            ):
+                return True
+            for block in damaged:
+                transfer.tracker.discard_range(block * block_chunks, (block + 1) * block_chunks)
+            transfer.block_repairs += 1
+            transfer.finalized = False
+            transfer.done = False
+            transfer.repair_suspended = False
+            transfer.last_activity_s = time.monotonic()
+            transfer.last_activity_wall_s = time.time()
+            self._ensure_mapped_file_locked(transfer)
+            self._mark_journal_dirty_locked()
+        LOGGER.warning(
+            "transfer_id=%s whole-file check failed; re-requesting %d of %d blocks: %s",
+            transfer.manifest.transfer_id.hex(),
+            len(damaged),
+            blocks,
+            damaged[:16],
+        )
+        return True
 
     def _deliver_reply(self, manifest: TransferManifest) -> None:
         reply_destination = self._reply_destination(manifest)

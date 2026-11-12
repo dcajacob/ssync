@@ -127,6 +127,7 @@ def test_session_hashes_while_sending_and_sends_the_digest_at_eof(tmp_path: Path
     sender = SpaceSyncSender(SenderConfig(chunk_size=1000, auto_feedback_discovery=False))
     digests: list[bytes] = []
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+        sink.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         sink.bind(("127.0.0.1", 0))
         sink.settimeout(0.5)
         with sender.open_session("127.0.0.1", sink.getsockname()[1]) as session:
@@ -221,3 +222,122 @@ def test_pending_digest_resumes_only_the_same_source_version(tmp_path: Path) -> 
         unknown = pending_manifest(b"c" * 50, mtime=None)
         assert receiver._find_transfer_by_manifest_locked(unknown) is None
     receiver.stop()
+
+
+def test_tracker_discard_range_reopens_chunks() -> None:
+    from ssync.space_sync.ranges import ChunkTracker
+
+    tracker = ChunkTracker(10)
+    for index in range(10):
+        tracker.add(index)
+    assert tracker.discard_range(4, 8) == 4
+    assert tracker.missing_ranges() == [(4, 8)] and tracker.received_count() == 6
+    assert tracker.discard_range(6, 20) == 2  # only what was still held
+    assert tracker.missing_ranges() == [(4, 10)] and tracker.received_count() == 4
+
+
+def corrupting_receiver(tmp_path: Path, bad_chunk: int) -> tuple[SpaceSyncReceiver, list[int]]:
+    """A receiver that stores the first copy of one chunk with a flipped byte."""
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1",
+        0,
+        ReceiverConfig(tmp_path / "rx", enable_feedback=True, periodic_repair_request_s=0.05),
+    )
+    original = receiver._accept_data
+    corrupted: list[int] = []
+
+    def accept(sock, transfer_id, index, payload, source_addr=None):  # type: ignore[no-untyped-def]
+        if index == bad_chunk and not corrupted:
+            corrupted.append(index)
+            payload = bytes([payload[0] ^ 0xFF]) + payload[1:]
+        return original(sock, transfer_id, index, payload, source_addr)
+
+    receiver._accept_data = accept  # type: ignore[method-assign]
+    return receiver, corrupted
+
+
+@pytest.mark.parametrize("kind", [ChecksumType.SHA256, ChecksumType.CRC32])
+def test_corrupted_block_is_resent_alone(tmp_path: Path, kind: ChecksumType) -> None:
+    source = tmp_path / "source.bin"
+    source.write_bytes(os.urandom(20_000))  # 20 chunks, 5 blocks of 4
+    receiver, corrupted = corrupting_receiver(tmp_path, bad_chunk=9)
+    receiver.start()
+    try:
+        sender = SpaceSyncSender(
+            SenderConfig(
+                chunk_size=1000,
+                enable_feedback=True,
+                auto_feedback_discovery=False,
+                block_digest_bytes=4000,
+                checksum_type=kind,
+                feedback_wait_s=0.3,
+            )
+        )
+        with sender.open_session("127.0.0.1", receiver.bind_port) as session:
+            result = session.submit(source).wait(15)
+        assert corrupted == [9]
+        assert result.outcome == "verified_complete"
+        assert result.repaired_chunks == 4  # block 2 only: chunks 8-11
+        assert (tmp_path / "rx" / "source.bin").read_bytes() == source.read_bytes()
+    finally:
+        receiver.stop()
+
+
+def test_corruption_without_block_crcs_is_a_hash_mismatch(tmp_path: Path) -> None:
+    source = tmp_path / "source.bin"
+    source.write_bytes(os.urandom(20_000))
+    receiver, corrupted = corrupting_receiver(tmp_path, bad_chunk=9)
+    receiver.start()
+    try:
+        sender = SpaceSyncSender(
+            SenderConfig(
+                chunk_size=1000,
+                enable_feedback=True,
+                auto_feedback_discovery=False,
+                block_digest_bytes=0,
+            )
+        )
+        with sender.open_session("127.0.0.1", receiver.bind_port) as session:
+            assert session.submit(source).wait(15).outcome == "hash_mismatch"
+        assert corrupted == [9]
+    finally:
+        receiver.stop()
+
+
+def test_block_crcs_span_several_metadata_pages(tmp_path: Path) -> None:
+    import socket
+    import zlib
+
+    from ssync.space_sync.types import FrameType, MetadataType
+
+    data = os.urandom(300 * 200)  # 200 chunks of 300 bytes, one block each
+    source = tmp_path / "source.bin"
+    source.write_bytes(data)
+    sender = SpaceSyncSender(
+        SenderConfig(chunk_size=300, auto_feedback_discovery=False, block_digest_bytes=300)
+    )
+    pages: dict[int, bytes] = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+        # Read only after the send: hold every datagram until then.
+        sink.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        sink.bind(("127.0.0.1", 0))
+        sink.settimeout(0.5)
+        with sender.open_session("127.0.0.1", sink.getsockname()[1]) as session:
+            session.submit(source).wait(10)
+            while True:
+                try:
+                    frame = decode_frame(sink.recv(65535))
+                except TimeoutError:
+                    break
+                if frame.frame_type == FrameType.METADATA:
+                    raw = encode_manifest(decode_manifest(frame.payload))
+                    assert len(raw) <= 300 + 10 + 22  # no bigger than a DATA frame
+                    page = decode_manifest(frame.payload).metadata.get(int(MetadataType.BLOCK_CRCS))
+                    if page:
+                        pages[int.from_bytes(page[:4], "big")] = page[4:]
+    assert len(pages) > 1
+    crcs = b"".join(pages[first] for first in sorted(pages))
+    expected = b"".join(
+        zlib.crc32(data[i : i + 300]).to_bytes(4, "big") for i in range(0, len(data), 300)
+    )
+    assert crcs == expected

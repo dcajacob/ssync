@@ -113,6 +113,10 @@ class MetadataType(IntEnum):
     PRIMARY_FRONTIER = 5
     IN_REPLY_TO = 6
     CONTENT_KIND = 7
+    # Per-block CRC-32s, sent after the first pass so a receiver whose whole-file
+    # check fails can find and re-request just the damaged blocks.
+    BLOCK_CHUNKS = 8  # 4 bytes: chunks per block
+    BLOCK_CRCS = 9  # 4-byte first block index, then one 4-byte CRC-32 per block
 
 
 Range = tuple[int, int]
@@ -163,6 +167,8 @@ class SenderConfig:
     # first instead lets a receiver that already has the file confirm it from
     # the first METADATA, before any DATA is sent.
     hash_while_sending: bool = True
+    # Block size for per-block CRC-32s (rounded down to whole chunks); 0 disables.
+    block_digest_bytes: int = 4 * 1024 * 1024
     max_live_files: int = 64
     max_live_bytes: int = 32 * 1024**3
 

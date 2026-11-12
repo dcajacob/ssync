@@ -164,6 +164,26 @@ class ChunkTracker:
                 hi = mid
         return lo
 
+    def discard_range(self, start: int, end: int) -> int:
+        """Forget chunks in [start, end) so they are requested again; returns how many."""
+        start, end = max(0, start), min(end, self.total_chunks)
+        if end <= start:
+            return 0
+        kept: list[Range] = []
+        removed = 0
+        for low, high in self._received_ranges:
+            if high <= start or low >= end:
+                kept.append((low, high))
+                continue
+            removed += min(high, end) - max(low, start)
+            if low < start:
+                kept.append((low, start))
+            if high > end:
+                kept.append((end, high))
+        self._received_ranges = kept
+        self._received_count -= removed
+        return removed
+
     def contains(self, chunk_index: int) -> bool:
         # The last range starting at or before the chunk is the only candidate.
         at = bisect_right(self._received_ranges, (chunk_index, self.total_chunks + 1))

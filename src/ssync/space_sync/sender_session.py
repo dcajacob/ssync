@@ -6,6 +6,7 @@ whole-request deduplication claims remain live across scheduling quanta.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import os
@@ -108,6 +109,13 @@ class TransferHandle:
     # digest goes out with the EOF METADATA.
     hasher: Hasher | None = None
     hashed_chunks: int = 0
+    # Per-block CRC-32s, also built during the first pass (block_chunks 0: none).
+    block_chunks: int = 0
+    block_hasher: Hasher | None = None
+    block_crcs: list[bytes] = field(default_factory=list)
+    block_fed_chunks: int = 0
+    block_page_next: int = 0
+    block_pages_burst: bool = False
     primary_done: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     result: SendResult | None = None
@@ -319,6 +327,9 @@ class SenderSession:
                 RepairRequestDeduplicator(self.config.repair_duplicate_suppression_s),
                 priority=priority,
                 hasher=new_hasher(checksum_type) if hash_while_sending else None,
+                block_chunks=self._block_chunks(total_chunks, checksum_type)
+                if send_initial_data
+                else 0,
                 cursor=0 if send_initial_data else total,
                 repair_frontier=previously_sent_chunks,
                 started_s=budget_started_s_override if budget_started_s_override is not None else 0,
@@ -474,6 +485,63 @@ class SenderSession:
         with self.cv:
             handle.priority = priority
             self.cv.notify_all()
+
+    def _block_chunks(self, total_chunks: int, checksum_type: ChecksumType) -> int:
+        """Chunks per CRC block, or 0 when the file is one block or unchecked."""
+        if checksum_type == ChecksumType.NONE or self.config.block_digest_bytes <= 0:
+            return 0
+        per_block = max(1, self.config.block_digest_bytes // self.config.chunk_size)
+        return per_block if total_chunks > per_block else 0
+
+    def _feed_block(self, h: TransferHandle, index: int, payload: bytes) -> None:
+        if not h.block_chunks or index != h.block_fed_chunks:
+            return
+        if h.block_hasher is None:
+            h.block_hasher = new_hasher(ChecksumType.CRC32)
+        h.block_hasher.update(payload)
+        h.block_fed_chunks += 1
+        if h.block_fed_chunks % h.block_chunks == 0 or (
+            h.block_fed_chunks == h.manifest.total_chunks
+        ):
+            h.block_crcs.append(h.block_hasher.digest())
+            h.block_hasher = None
+
+    def _block_pages(self, h: TransferHandle) -> list[dict[int, bytes]]:
+        """Block CRCs split into METADATA-sized pages, once the first pass is done."""
+        blocks = -(-h.manifest.total_chunks // h.block_chunks) if h.block_chunks else 0
+        if not blocks or len(h.block_crcs) != blocks:
+            return []
+        base = len(encode_metadata(h.manifest))
+        room = max(64, self.config.chunk_size - base - 16)
+        per_page = max(1, (room - 4) // 4)
+        header = h.block_chunks.to_bytes(4, "big")
+        return [
+            {
+                int(MetadataType.BLOCK_CHUNKS): header,
+                int(MetadataType.BLOCK_CRCS): first.to_bytes(4, "big")
+                + b"".join(h.block_crcs[first : first + per_page]),
+            }
+            for first in range(0, blocks, per_page)
+        ]
+
+    def _metadata_frames(self, h: TransferHandle, repeats: int) -> list[bytes]:
+        """METADATA to send now: after the first pass, block CRC pages ride along,
+        all of them once, then one page per later METADATA in rotation."""
+        pages = self._block_pages(h) if h.primary_done.is_set() else []
+        if not pages:
+            return [encode_metadata(h.manifest)] * repeats
+
+        def with_page(page: dict[int, bytes]) -> bytes:
+            return encode_metadata(
+                dataclasses.replace(h.manifest, metadata={**h.manifest.metadata, **page})
+            )
+
+        if not h.block_pages_burst:
+            h.block_pages_burst = True
+            return [encode_metadata(h.manifest)] * repeats + [with_page(p) for p in pages]
+        page = pages[h.block_page_next % len(pages)]
+        h.block_page_next += 1
+        return [with_page(page)] * repeats
 
     def live_handles(self) -> list[TransferHandle]:
         with self.cv:
@@ -793,12 +861,12 @@ class SenderSession:
         h.manifest.metadata[int(MetadataType.PRIMARY_FRONTIER)] = max(
             h.cursor, h.repair_frontier
         ).to_bytes(4, "big")
-        raw = encode_metadata(h.manifest)
         repeats = self.config.manifest_repeats if h.last_metadata_s == float("-inf") else 1
+        frames = self._metadata_frames(h, repeats)
         deadline = self._control_deadline(h, now)
         self.cv.release()
         try:
-            for repeat in range(repeats):
+            for repeat, raw in enumerate(frames):
                 if not self.sender._sendto_with_interrupt(
                     sock=self.tx,
                     payload=raw,
@@ -1135,6 +1203,8 @@ class SenderSession:
             ):
                 h.hasher.update(payload)
                 h.hashed_chunks += 1
+            if not use_repair and not repeating:
+                self._feed_block(h, index, payload)
             dropped = (
                 not use_repair
                 and not repeating
