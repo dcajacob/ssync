@@ -35,6 +35,7 @@ _MODE_MIN_SWITCH_DWELL_S = 2.0
 _BEACON_FLASH_WINDOW_S = 0.6
 _IPC_MAX_EVENTS_PER_REFRESH = 512
 _REPLAY_CURSOR_IDLE_S = 1.0
+_MANUAL_SELECTION_HOLD_S = 10.0
 _RETIRED_BACKFILL_CACHE_SIZE = 1024
 _PENDING_CLEAR_TERMINAL_LIMIT = 4096
 _FILE_COLUMN_WIDTH = 40
@@ -609,6 +610,9 @@ class MonitorApp(App[int]):
         self.chunk_map_follow = True
         self.chunk_map_transfer_id: str | None = None
         self.previous_active_ids: set[str] = set()
+        self._last_arrival_by_id: dict[str, float] = {}
+        self._arrival_seen_s: dict[str, float] = {}
+        self._manual_selection_until_s = 0.0
         self.last_backfill_by_id: dict[str, int] = {}
         self.backfill_baseline_by_id: dict[str, int] = {}
         self.retired_backfill_by_id: dict[str, int] = {}
@@ -823,11 +827,44 @@ class MonitorApp(App[int]):
         )
 
         self._update_completed_replays(events, now)
+        selected_id = self._follow_resumed_arrivals(selected_id or fallback_id, now)
         indices = {snapshot.transfer_id_hex: index for index, snapshot in enumerate(self.snapshots)}
         self.selected_index = indices.get(selected_id or "", indices.get(fallback_id or "", 0))
         if self.status_message is not None and now >= self.status_message_until_s:
             self.status_message = None
         self.update_dashboard()
+
+    def _follow_resumed_arrivals(self, selected_id: str | None, now: float) -> str | None:
+        """Move the selection to a file whose DATA resumed while the shown one is idle.
+
+        A repeat pass reuses its transfer ID, so no new row announces it. The
+        selection stays put while its own cursor is moving, and for a short
+        hold after the operator picks a row.
+        """
+        arriving: list[TransferSnapshot] = []
+        for snapshot in self.snapshots:
+            if snapshot.last_arrival_s <= 0:
+                continue
+            previous = self._last_arrival_by_id.get(snapshot.transfer_id_hex)
+            if previous is not None and snapshot.last_arrival_s <= previous:
+                continue
+            self._arrival_seen_s[snapshot.transfer_id_hex] = now
+            # A row seen for the first time is new work, which has its own
+            # selection rule; only a replayed verified file arrives as a repeat.
+            if previous is not None or snapshot.completed_replay:
+                arriving.append(snapshot)
+        self._last_arrival_by_id = {s.transfer_id_hex: s.last_arrival_s for s in self.snapshots}
+        self._arrival_seen_s = {
+            tid: seen
+            for tid, seen in self._arrival_seen_s.items()
+            if tid in self._last_arrival_by_id
+        }
+        if not arriving or now < self._manual_selection_until_s:
+            return selected_id
+        shown_seen_s = self._arrival_seen_s.get(selected_id or "", float("-inf"))
+        if now - shown_seen_s <= _REPLAY_CURSOR_IDLE_S:
+            return selected_id
+        return max(arriving, key=lambda snapshot: snapshot.last_arrival_s).transfer_id_hex
 
     def _update_completed_replays(self, events: list[dict[str, object]], now: float) -> None:
         for event in events:
@@ -865,6 +902,7 @@ class MonitorApp(App[int]):
             self.snapshots.sort(key=lambda snapshot: (snapshot.file_name, snapshot.transfer_id_hex))
 
     def action_select_transfer(self, delta: int) -> None:
+        self._manual_selection_until_s = time.monotonic() + _MANUAL_SELECTION_HOLD_S
         self.selected_index = max(0, min(self.selected_index + delta, len(self.snapshots) - 1))
         self.update_dashboard()
 
@@ -873,6 +911,7 @@ class MonitorApp(App[int]):
         for index, snapshot in enumerate(self.snapshots):
             if snapshot.transfer_id_hex == event.row_key.value:
                 if index != self.selected_index:
+                    self._manual_selection_until_s = time.monotonic() + _MANUAL_SELECTION_HOLD_S
                     self.selected_index = index
                     self.update_dashboard()
                 break
@@ -920,6 +959,9 @@ class MonitorApp(App[int]):
         self.snapshots = []
         self._completed_replays.clear()
         self.previous_active_ids.clear()
+        self._last_arrival_by_id.clear()
+        self._arrival_seen_s.clear()
+        self._manual_selection_until_s = 0.0
         self.last_backfill_by_id.clear()
         self.backfill_baseline_by_id.clear()
         self.retired_backfill_by_id.clear()

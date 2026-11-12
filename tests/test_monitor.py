@@ -1344,3 +1344,120 @@ def test_follow_cursor_tracks_duplicate_arrivals_before_and_after_verification(
         asyncio.run(scenario())
     finally:
         receiver.stop()
+
+
+def test_selection_follows_a_repeat_pass_onto_an_idle_transfer(tmp_path: Path) -> None:
+    from ssync.space_sync import monitor as monitor_module
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.types import ReceiverConfig
+
+    output = tmp_path / "received"
+    ipc = tmp_path / "monitor.sock"
+    app = MonitorApp(output, refresh_interval_s=60, monitor_ipc_socket=ipc)
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1", 0, ReceiverConfig(output, enable_feedback=False, monitor_ipc_socket=ipc)
+    )
+    peer = ("127.0.0.1", 9001)
+    first = TransferManifest.from_bytes(raw=b"ab" * 8, file_name="a.bin", chunk_size=2)
+    second = TransferManifest.from_bytes(raw=b"cd" * 8, file_name="b.bin", chunk_size=2)
+    idle = monitor_module._REPLAY_CURSOR_IDLE_S
+
+    def selected() -> str:
+        return app.snapshots[app.selected_index].file_name
+
+    async def scenario() -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            async with app.run_test(size=(100, 42)) as pilot:
+                await pilot.pause()
+                # First pass: both files arrive with holes, so both stay active.
+                for manifest in (first, second):
+                    receiver._prepare_transfer(sock, manifest, peer)
+                    receiver._accept_data(sock, manifest.transfer_id, 0, manifest_chunk, peer)
+                    with receiver._lock:
+                        receiver._flush_journal_locked(force=True)
+                    app.refresh_transfers()
+                assert selected() == "b.bin"
+
+                # The repeat starts on the first file while the shown one is still
+                # arriving: the selection does not flicker between them.
+                receiver._accept_data(sock, first.transfer_id, 1, manifest_chunk, peer)
+                app.refresh_transfers()
+                assert selected() == "b.bin"
+
+                # Once the shown file is idle, a repeat on the other one takes over.
+                app._arrival_seen_s[second.transfer_id.hex()] -= idle + 0.1
+                await asyncio.sleep(0.06)
+                receiver._accept_data(sock, first.transfer_id, 2, manifest_chunk, peer)
+                app.refresh_transfers()
+                assert selected() == "a.bin"
+                assert app.chunk_map_transfer_id == first.transfer_id.hex()
+
+                # A row the operator picked is held for a while.
+                app.action_select_transfer(1)
+                assert selected() == "b.bin"
+                app._arrival_seen_s[second.transfer_id.hex()] -= idle + 0.1
+                await asyncio.sleep(0.06)
+                receiver._accept_data(sock, first.transfer_id, 3, manifest_chunk, peer)
+                app.refresh_transfers()
+                assert selected() == "b.bin"
+                app._manual_selection_until_s = 0.0
+                await asyncio.sleep(0.06)
+                receiver._accept_data(sock, first.transfer_id, 3, manifest_chunk, peer)
+                app.refresh_transfers()
+                assert selected() == "a.bin"  # a duplicate chunk still moves the cursor
+
+    manifest_chunk = b"zz"
+    try:
+        asyncio.run(scenario())
+    finally:
+        receiver.stop()
+        app.close_ipc()
+
+
+def test_selection_follows_a_repeat_of_an_already_verified_file(tmp_path: Path) -> None:
+    from ssync.space_sync import monitor as monitor_module
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.types import ReceiverConfig
+
+    output = tmp_path / "received"
+    ipc = tmp_path / "monitor.sock"
+    app = MonitorApp(output, refresh_interval_s=60, monitor_ipc_socket=ipc)
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1", 0, ReceiverConfig(output, enable_feedback=False, monitor_ipc_socket=ipc)
+    )
+    peer = ("127.0.0.1", 9001)
+    done = TransferManifest.from_bytes(raw=b"abcd", file_name="done.bin", chunk_size=2)
+    partial = TransferManifest.from_bytes(raw=b"efgh", file_name="partial.bin", chunk_size=2)
+
+    async def scenario() -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            async with app.run_test(size=(100, 42)) as pilot:
+                await pilot.pause()
+                receiver._prepare_transfer(sock, done, peer)
+                receiver._accept_data(sock, done.transfer_id, 0, b"ab", peer)
+                receiver._accept_data(sock, done.transfer_id, 1, b"cd", peer)
+                receiver._prepare_transfer(sock, partial, peer)
+                receiver._accept_data(sock, partial.transfer_id, 0, b"ef", peer)
+                with receiver._lock:
+                    receiver._flush_journal_locked(force=True)
+                app.refresh_transfers()
+                assert [s.file_name for s in app.snapshots] == ["partial.bin"]
+                assert (output / "done.bin").read_bytes() == b"abcd"
+
+                # The sender loops back to the verified file after a quiet spell.
+                app._arrival_seen_s[partial.transfer_id.hex()] -= (
+                    monitor_module._REPLAY_CURSOR_IDLE_S + 0.1
+                )
+                receiver._accept_data(sock, done.transfer_id, 0, b"ab", peer)
+                app.refresh_transfers()
+                shown = app.snapshots[app.selected_index]
+                assert shown.file_name == "done.bin" and shown.completed_replay
+                assert shown.arrival_cursor_chunk == 0
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        receiver.stop()
+        app.close_ipc()
