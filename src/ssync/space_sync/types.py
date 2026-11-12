@@ -157,6 +157,8 @@ class SenderConfig:
     uplink_repeat_after_s: float = 30.0
     uplink_recovery_hold_s: float = 2.0
     uplink_max_repeat_passes: int = 3
+    # Whole-file digest sent in METADATA and checked by the receiver.
+    checksum_type: ChecksumType = ChecksumType.SHA256
     max_live_files: int = 64
     max_live_bytes: int = 32 * 1024**3
 

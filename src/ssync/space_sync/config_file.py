@@ -65,6 +65,7 @@ _SEND_KEYS: Final[frozenset[str]] = frozenset(
         "uplink_repeat_after_s",
         "uplink_recovery_hold_s",
         "uplink_max_repeat_passes",
+        "checksum_type",
         "repair_policy",
         "repair_share",
         "dest_host",
@@ -149,6 +150,7 @@ _SYNC_KEYS: Final[frozenset[str]] = frozenset(
         "uplink_repeat_after_s",
         "uplink_recovery_hold_s",
         "uplink_max_repeat_passes",
+        "checksum_type",
         "repair_policy",
         "repair_share",
         "destinations",
@@ -281,6 +283,10 @@ def _coerce_value(key: str, value: object, *, path: Path) -> object:
                 f"Invalid log_level {value!r} in {path}; choices: {sorted(_LOG_LEVEL_CHOICES)}"
             )
         return upper
+    if key == "checksum_type":
+        if not isinstance(value, str) or value not in {"sha256", "crc32", "none"}:
+            raise ValueError(f"checksum_type in {path} must be sha256, crc32 or none")
+        return value
     if key == "repair_policy":
         if not isinstance(value, str) or value not in {"priority", "weighted"}:
             raise ValueError(f"repair_policy in {path} must be priority or weighted")

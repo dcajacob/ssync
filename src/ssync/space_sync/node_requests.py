@@ -390,6 +390,7 @@ class RequestServer:
         except BaseException:
             spooled.unlink(missing_ok=True)
             raise
+
         # The spooled copy is the source until the transfer ends.
         def cleanup() -> None:
             handle.done.wait()

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, BinaryIO
 if TYPE_CHECKING:
     from .sender_session import SenderSession
 
+from .checksums import file_digest
 from .frames import (
     BEACON_PEER_AGE_NEVER,
     NodeBeacon,
@@ -36,6 +37,7 @@ from .pacing import DataPacing
 from .ranges import iter_range_chunks, limit_ranges_to_chunk_budget, merge_ranges, summarize_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .types import (
+    ChecksumType,
     FrameType,
     MetadataType,
     NodeCapability,
@@ -178,9 +180,10 @@ class SpaceSyncSender:
         file_stat = file_path.stat()
         file_size = file_stat.st_size
         total_chunks = math.ceil(file_size / self.config.chunk_size) if file_size else 0
-        file_checksum = local_sha256_override
+        checksum_type = self.config.checksum_type
+        file_checksum = local_sha256_override if checksum_type == ChecksumType.SHA256 else None
         if file_checksum is None or len(file_checksum) != 32:
-            file_checksum = self.local_file_checksum(file_path)
+            file_checksum = file_digest(file_path, checksum_type)
         metadata: dict[int, bytes] = {}
         if 0 <= file_stat.st_mtime_ns < 2**64:
             metadata[int(MetadataType.SOURCE_MTIME_NS)] = int(file_stat.st_mtime_ns).to_bytes(
@@ -195,6 +198,7 @@ class SpaceSyncSender:
             total_chunks=total_chunks,
             sha256=file_checksum,
             metadata=metadata,
+            checksum_type=checksum_type,
         )
         destination = (socket.gethostbyname(destination_host), destination_port)
         repaired_chunks = 0

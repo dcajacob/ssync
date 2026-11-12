@@ -265,10 +265,10 @@ def test_cancellation_during_hashing_never_publishes_after_cleanup_failure(
     entered, release = threading.Event(), threading.Event()
     original_hash, original_unlink = receiver._hash_stream, receiver._storage.unlink
 
-    def blocked_hash(stream: Any) -> bytes:
+    def blocked_hash(stream: Any, *kind: Any) -> bytes:
         entered.set()
         assert release.wait(2)
-        return original_hash(stream)
+        return original_hash(stream, *kind)
 
     def unlink_once(relative: str, **kwargs: Any) -> None:
         monkeypatch.setattr(receiver._storage, "unlink", original_unlink)

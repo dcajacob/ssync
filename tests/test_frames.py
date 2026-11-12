@@ -183,10 +183,10 @@ def test_manifest_carries_its_checksum_type_and_digest() -> None:
     assert decode_manifest(payload).checksum_type == ChecksumType.SHA256
     with pytest.raises(ValueError, match="digest size"):
         encode_manifest(TransferManifest(b"\x01" * 16, "a.bin", 10, 4, 3, b"\x07" * 4))
-    # Other algorithms are defined on the wire but not accepted until phase 4.
+    # A digest size that does not match its type is rejected.
     crc = bytearray(payload)
-    crc[MANIFEST_FIXED_STRUCT.size - 2 : MANIFEST_FIXED_STRUCT.size] = bytes([1, 4])
-    with pytest.raises(ValueError, match="not supported"):
+    crc[MANIFEST_FIXED_STRUCT.size - 2 : MANIFEST_FIXED_STRUCT.size] = bytes([1, 32])
+    with pytest.raises(ValueError, match="digest size"):
         decode_manifest(bytes(crc))
 
 

@@ -187,10 +187,10 @@ def test_f1_streaming_skip_checks_after_previous_writer_finishes(
     receiver = SpaceSyncReceiver("127.0.0.1", 0, ReceiverConfig(root, enable_feedback=True))
     original_hash = receiver._hash_stream
 
-    def slow_old_file(stream: Any) -> bytes:
+    def slow_old_file(stream: Any, *kind: Any) -> bytes:
         if os.pread(stream.fileno(), 3, 0) == b"old":
             time.sleep(0.25)
-        return original_hash(stream)
+        return original_hash(stream, *kind)
 
     monkeypatch.setattr(receiver, "_hash_stream", slow_old_file)
     receiver.start()
@@ -407,11 +407,11 @@ def test_f5_checksum_query_does_not_block_data_or_return_cleared_file(
     entered, release = threading.Event(), threading.Event()
     original = receiver._hash_stream
 
-    def slow_hash(stream: Any) -> bytes:
+    def slow_hash(stream: Any, *kind: Any) -> bytes:
         if os.fstat(stream.fileno()).st_ino == inode:
             entered.set()
             assert release.wait(3)
-        return original(stream)
+        return original(stream, *kind)
 
     monkeypatch.setattr(receiver, "_hash_stream", slow_hash)
     receiver.start()

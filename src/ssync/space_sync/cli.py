@@ -19,6 +19,7 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .checksums import checksum_type_named
 from .config_file import detect_cli_command, load_cli_config_defaults
 from .receiver import SpaceSyncReceiver
 from .sender import SpaceSyncSender
@@ -567,6 +568,15 @@ def _add_streaming_args(
             parser.add_argument(
                 "--" + name.replace("_", "-"), type=float, default=g(name, default), help=help_text
             )
+        parser.add_argument(
+            "--checksum-type",
+            choices=("sha256", "crc32", "none"),
+            default=g("checksum_type", "sha256"),
+            help=(
+                "Whole-file digest the receiver checks (default sha256). "
+                "crc32 is cheaper; none trusts the link's own integrity"
+            ),
+        )
         parser.add_argument(
             "--uplink-max-repeat-passes",
             type=int,
@@ -1315,6 +1325,7 @@ def _run_sender(args: argparse.Namespace) -> int:
             uplink_repeat_after_s=getattr(args, "uplink_repeat_after_s", 30.0),
             uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
             uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
+            checksum_type=checksum_type_named(getattr(args, "checksum_type", "sha256")),
             chunk_size=args.chunk_size,
             manifest_repeats=args.manifest_repeats,
             inter_packet_delay_s=args.inter_packet_delay_s,
@@ -1670,6 +1681,7 @@ def _run_sync(args: argparse.Namespace) -> int:
             uplink_repeat_after_s=getattr(args, "uplink_repeat_after_s", 30.0),
             uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
             uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
+            checksum_type=checksum_type_named(getattr(args, "checksum_type", "sha256")),
             chunk_size=args.chunk_size,
             manifest_repeats=args.manifest_repeats,
             inter_packet_delay_s=args.inter_packet_delay_s,

@@ -198,8 +198,6 @@ def decode_manifest(payload: bytes) -> TransferManifest:
         digest_size,
     ) = MANIFEST_FIXED_STRUCT.unpack_from(payload, 0)
     checksum_type = ChecksumType(raw_checksum_type)
-    if checksum_type != ChecksumType.SHA256:
-        raise ValueError(f"Checksum type {checksum_type.name} is not supported yet")
     if digest_size != CHECKSUM_DIGEST_SIZES[checksum_type]:
         raise ValueError("Manifest digest size does not match its checksum type")
     cursor = MANIFEST_FIXED_STRUCT.size

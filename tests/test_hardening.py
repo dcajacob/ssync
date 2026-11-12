@@ -200,7 +200,7 @@ def test_finalization_io_failure_is_retryable(
     failed = Mock(side_effect=OSError("simulated I/O failure"))
     with monkeypatch.context() as patch:
         if stage == "hash":
-            patch.setattr(rx, "_stream_file_sha256", failed)
+            patch.setattr(rx, "_stream_file_digest", failed)
         elif stage == "publish":
             patch.setattr(rx._storage, "replace", failed)
         else:

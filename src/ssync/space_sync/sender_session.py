@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
+from .checksums import file_digest
 from .frames import (
     NodeBeacon,
     decode_beacon,
@@ -35,6 +36,7 @@ from .ranges import iter_range_chunks, merge_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .storage import payload_parts
 from .types import (
+    ChecksumType,
     FrameType,
     MetadataType,
     NodeCapability,
@@ -265,9 +267,10 @@ class SenderSession:
             raise OSError("source changed since payload preparation")
         if stat.st_size > self.config.max_live_bytes:
             raise ValueError("file exceeds sender session allocation limit")
-        checksum = local_sha256_override
+        checksum_type = self.config.checksum_type
+        checksum = local_sha256_override if checksum_type == ChecksumType.SHA256 else None
         if checksum is None or len(checksum) != 32:
-            checksum = self.sender.local_file_checksum(source)
+            checksum = file_digest(source, checksum_type)
         stream = source.open("rb")
         try:
             if _identity(stat) != _identity(os.fstat(stream.fileno())):
@@ -290,6 +293,7 @@ class SenderSession:
                 total,
                 checksum,
                 metadata,
+                checksum_type,
             )
             handle = TransferHandle(
                 manifest,

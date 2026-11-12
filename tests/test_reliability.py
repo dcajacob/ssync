@@ -147,14 +147,14 @@ def test_hashing_allows_other_data_and_clear_invalidates_publication(
     receiver._prepare_transfer(sock, b, ADDR)
     entered, release, accepted = threading.Event(), threading.Event(), threading.Event()
 
-    def slow_hash(path: Path) -> bytes:
+    def slow_hash(path: Path, *kind: Any) -> bytes:
         relative = str(path.relative_to(receiver.config.output_dir))
         with receiver._storage.open(relative, internal=True) as stream:
             entered.set()
             assert release.wait(3)
-            return receiver._hash_stream(stream)
+            return receiver._hash_stream(stream, *kind)
 
-    monkeypatch.setattr(receiver, "_stream_file_sha256", slow_hash)
+    monkeypatch.setattr(receiver, "_stream_file_digest", slow_hash)
     worker = threading.Thread(target=receiver._accept_data, args=(sock, a.transfer_id, 0, b"data"))
     worker.start()
     try:
@@ -202,12 +202,12 @@ def test_cold_existing_hash_accepts_data_and_deduplicates_checks(
     original = receiver._hash_stream
     hashes = []
 
-    def slow_hash(stream: Any) -> bytes:
+    def slow_hash(stream: Any, *kind: Any) -> bytes:
         if os.fstat(stream.fileno()).st_ino == inode:
             hashes.append(inode)
             entered.set()
             assert release.wait(3)
-        return original(stream)
+        return original(stream, *kind)
 
     monkeypatch.setattr(receiver, "_hash_stream", slow_hash)
     receiver.start()

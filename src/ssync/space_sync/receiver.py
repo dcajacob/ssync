@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import hashlib
 import json
 import logging
 import math
@@ -20,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
+from .checksums import stream_digest
 from .frames import (
     BEACON_PEER_AGE_NEVER,
     NodeBeacon,
@@ -51,8 +51,10 @@ from .repair_window import RepairLink
 from .storage import STATE_DIR, ReceiverStorage, payload_parts
 from .streaming_frontier import PrimaryFrontier
 from .types import (
+    CHECKSUM_DIGEST_SIZES,
     DEFAULT_SOCKET_TIMEOUT,
     TRANSFER_ID_SIZE,
+    ChecksumType,
     ContentKind,
     FrameType,
     MetadataType,
@@ -189,7 +191,7 @@ class SpaceSyncReceiver:
         # awaited for a request token, and where to hand it once verified.
         self.reply_expected: Callable[[bytes, int], bool] | None = None
         self.reply_received: Callable[[bytes, int, bytes], None] | None = None
-        self._transfer_ids_by_signature: dict[tuple[int, int, bytes, str], bytes] = {}
+        self._transfer_ids_by_signature: dict[tuple[int, int, int, bytes, str], bytes] = {}
         self._completed: dict[bytes, _TerminalTransfer] = {}
         self._thread: threading.Thread | None = None
         self._maintenance_thread: threading.Thread | None = None
@@ -1172,21 +1174,25 @@ class SpaceSyncReceiver:
                 if before.st_size != manifest.file_size:
                     return False
                 identity = self._file_identity(before)
+                if manifest.checksum_type == ChecksumType.NONE:
+                    return False  # nothing to compare the existing bytes with
+                sha256 = manifest.checksum_type == ChecksumType.SHA256
                 with self._lock:
-                    cached = self._completed_hash_cache.get(final_path)
+                    cached = self._completed_hash_cache.get(final_path) if sha256 else None
                     if cached is not None and cached[0] == identity:
                         return cached[1] == manifest.sha256
                 if not allow_hash:
                     return False
-                digest = self._hash_stream(stream)
+                digest = self._hash_stream(stream, manifest.checksum_type)
                 if identity != self._file_identity(os.fstat(stream.fileno())):
                     return False
                 # The opened descriptor may outlive a clear or replacement.
                 with self._lock, self._storage.open(relative) as current:
                     if identity != self._file_identity(os.fstat(current.fileno())):
                         return False
-                    self._completed_hash_cache[final_path] = (identity, digest)
-                    self._trim_completed_hash_cache()
+                    if sha256:
+                        self._completed_hash_cache[final_path] = (identity, digest)
+                        self._trim_completed_hash_cache()
                 return digest == manifest.sha256
         except (OSError, ValueError):
             with self._lock:
@@ -1273,7 +1279,7 @@ class SpaceSyncReceiver:
         return (
             0 <= manifest.file_size <= self.config.max_file_size_bytes
             and 1 <= manifest.chunk_size <= 65475
-            and len(manifest.sha256) == 32
+            and len(manifest.sha256) == CHECKSUM_DIGEST_SIZES[manifest.checksum_type]
             and len(manifest.transfer_id) == TRANSFER_ID_SIZE
             and manifest.total_chunks
             == (manifest.file_size + manifest.chunk_size - 1) // manifest.chunk_size
@@ -1974,7 +1980,7 @@ class SpaceSyncReceiver:
         actual_hash = (
             expected_sha256
             if verified_existing or missing_ranges
-            else self._stream_file_sha256(part_path)
+            else self._stream_file_digest(part_path, manifest.checksum_type)
         )
         with self._lock:
             if (
@@ -2472,10 +2478,11 @@ class SpaceSyncReceiver:
             self._clear_boot_id = None
             self._mark_journal_dirty_locked()
 
-    def _manifest_signature(self, manifest: TransferManifest) -> tuple[int, int, bytes, str]:
+    def _manifest_signature(self, manifest: TransferManifest) -> tuple[int, int, int, bytes, str]:
         return (
             manifest.file_size,
             manifest.chunk_size,
+            int(manifest.checksum_type),
             manifest.sha256,
             manifest.file_name,
         )
@@ -2499,6 +2506,7 @@ class SpaceSyncReceiver:
                         "chunk_size": transfer.manifest.chunk_size,
                         "total_chunks": transfer.manifest.total_chunks,
                         "sha256_hex": transfer.manifest.sha256.hex(),
+                        "checksum_type": int(transfer.manifest.checksum_type),
                         "metadata": {
                             str(key): value.hex()
                             for key, value in transfer.manifest.metadata.items()
@@ -2698,6 +2706,9 @@ class SpaceSyncReceiver:
                 total_chunks=int(manifest_raw["total_chunks"]),
                 sha256=bytes.fromhex(str(manifest_raw["sha256_hex"])),
                 metadata=metadata,
+                checksum_type=ChecksumType(
+                    int(str(manifest_raw.get("checksum_type", int(ChecksumType.SHA256))))
+                ),
             )
             part_relative = Path(str(raw["part_path"]))
             final_relative = Path(str(raw["final_path"]))
@@ -2813,16 +2824,16 @@ class SpaceSyncReceiver:
             return RemoteFileInfo(path=remote_path, exists=False)
 
     @staticmethod
-    def _hash_stream(stream: BinaryIO) -> bytes:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-        return digest.digest()
+    def _hash_stream(
+        stream: BinaryIO, checksum_type: ChecksumType = ChecksumType.SHA256
+    ) -> bytes:
+        """Every whole-file digest the receiver computes goes through here."""
+        return stream_digest(stream, checksum_type)
 
-    def _stream_file_sha256(self, path: Path) -> bytes:
+    def _stream_file_digest(self, path: Path, checksum_type: ChecksumType) -> bytes:
         relative = str(path.relative_to(self.config.output_dir))
         with self._storage.open(relative, internal=relative.startswith(STATE_DIR + "/")) as stream:
-            return self._hash_stream(stream)
+            return self._hash_stream(stream, checksum_type)
 
     @staticmethod
     def _coerce_optional_int(value: object, default: int) -> int:
