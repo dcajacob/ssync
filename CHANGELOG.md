@@ -11,6 +11,13 @@
   slot; a send-only node refuses uploads at once; failed automatic listings back
   off; the outbox skips files modified in the last 2 s (`outbox_settle_s`),
   forgets deleted files, and does not retry a file too large to send.
+- Fix the outbox on real links: files whose open-loop passes ran out while
+  nobody was listening are offered again when the link becomes two-way; the
+  outbox hands the session at most 16 files (and half its byte allowance) at a
+  time, so "get now", listings and `push --now` go ahead of a long queue instead
+  of waiting for a slot; a file dated ahead of the clock is sent once it stops
+  changing; a damaged outbox record no longer stops the node; a client that may
+  not use the control socket gets a plain error.
 - Repeat unconfirmed outbox files: on a one-way link a node sends each file up
   to `--open-loop-passes` times (10), `--pass-interval-s` apart, under one
   transfer ID so the receiver accumulates chunks across passes; progress

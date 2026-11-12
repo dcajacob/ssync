@@ -480,3 +480,105 @@ def test_outbox_does_not_retry_a_file_too_large_to_send(
         wait_for(lambda: bool(craft.outbox_status()), timeout=10)
         [row] = craft.outbox_status()
         assert row["state"] == "refused" and row["finished"]
+
+
+def test_unconfirmed_files_are_offered_again_when_the_link_comes_up(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    payload = os.urandom(20_000)
+    (outbox / "a.bin").write_bytes(payload)
+    craft = make_node(
+        ports[0],
+        ports[1],
+        tmp_path / "craft",
+        outbox_dir=outbox,
+        outbox_open_loop_passes=2,
+        outbox_pass_interval_s=0.2,
+    )
+    with craft:
+        # Nobody is listening: the passes run out.
+        wait_for(lambda: any(row["finished"] for row in craft.outbox_status()), 20)
+        with make_node(ports[1], ports[0], tmp_path / "ground"):
+            received = tmp_path / "ground" / "in" / "a.bin"
+            wait_for(received.exists, 20)
+            assert received.read_bytes() == payload
+            wait_for(lambda: outbox_states(craft) == {"a.bin": "verified_complete"})
+
+
+def test_outbox_leaves_the_session_room_for_requests(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    craft_root = tmp_path / "craft"
+    (craft_root / "outbox").mkdir(parents=True)
+    (craft_root / "export").mkdir()
+    for index in range(5):
+        (craft_root / "outbox" / f"f{index}.bin").write_bytes(os.urandom(120_000))
+    (craft_root / "export" / "urgent.txt").write_bytes(b"urgent")
+    craft = make_node(
+        ports[0],
+        ports[1],
+        craft_root,
+        outbox_dir=craft_root / "outbox",
+        export_dir=craft_root / "export",
+        outbox_max_in_flight=2,
+        # Each outbox file takes about two seconds; the session holds three at most.
+        sender=SenderConfig(
+            chunk_size=1000, feedback_wait_s=0.3, max_data_rate_bps=480_000, max_live_files=3
+        ),
+    )
+    incoming = tmp_path / "ground" / "in"
+    with make_node(ports[1], ports[0], tmp_path / "ground") as ground, craft:
+        wait_for(lambda: len(craft.session().live_handles()) == 2)
+        started = time.monotonic()
+        ground.endpoint.requests.get("urgent.txt", now=True)
+        wait_for((incoming / "urgent.txt").exists, 5)
+        # It went ahead of the queue rather than waiting for a file to finish.
+        assert time.monotonic() - started < 1.0
+        # The rest follow on without waiting for the next directory scan.
+        wait_for(lambda: len(list(incoming.glob("f*.bin"))) == 5, 40)
+        assert len(craft.session().live_handles()) <= 2
+
+
+def test_outbox_sends_a_file_dated_ahead_of_the_clock(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "future.bin").write_bytes(os.urandom(3_000))
+    ahead = time.time() + 3600
+    os.utime(outbox / "future.bin", (ahead, ahead))
+    craft = make_node(
+        ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox, outbox_settle_s=0.5
+    )
+    with make_node(ports[1], ports[0], tmp_path / "ground"), craft:
+        wait_for((tmp_path / "ground" / "in" / "future.bin").exists, 10)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may open any socket")
+def test_client_reports_a_socket_it_may_not_use(ports: tuple[int, int], tmp_path: Path) -> None:
+    with make_node(ports[0], ports[1], tmp_path / "node") as node:
+        control = ControlServer(node, tmp_path / "ctl" / "n.sock")
+        control.start()
+        try:
+            os.chmod(control.path, 0o000)
+            with pytest.raises(ControlError, match="not allowed"):
+                call(control.path, {"op": "status"}, timeout=2)
+        finally:
+            control.stop()
+
+
+@pytest.mark.parametrize(
+    "state", ['{"a.bin": {"outcome": "verified_complete"}}', "[1]", '{"a": 3}']
+)
+def test_a_damaged_outbox_record_does_not_stop_the_node(
+    ports: tuple[int, int], tmp_path: Path, state: str
+) -> None:
+    root = tmp_path / "craft"
+    (root / "outbox").mkdir(parents=True)
+    (root / "outbox" / "a.bin").write_bytes(b"a" * 2000)
+    (root / "in" / ".ssync-state").mkdir(parents=True)
+    (root / "in" / ".ssync-state" / "outbox.json").write_text(state)
+    with make_node(ports[0], ports[1], root, outbox_dir=root / "outbox") as craft:
+        wait_for(lambda: outbox_states(craft).get("a.bin") not in (None, "queued", "sending"))

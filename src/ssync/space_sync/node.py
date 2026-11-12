@@ -61,6 +61,11 @@ class NodeConfig:
     outbox_open_loop_passes: int = 10
     # Time between passes of the same file.
     outbox_pass_interval_s: float = 30.0
+    # Outbox files handed to the sending session at once. Kept well below the
+    # session's own limits so a request ("get this now", a listing) always finds
+    # room and can go ahead of the queue. The outbox also uses at most half of
+    # the session's byte allowance.
+    outbox_max_in_flight: int = 16
     auto_list: bool = True
     auto_list_interval_s: float = 60.0
     idle_beacon_interval_s: float = 2.0
@@ -104,6 +109,11 @@ class Node:
         self.started_s = 0.0
         self._outbox: dict[str, _OutboxEntry] = {}
         self._outbox_lock = threading.Lock()
+        self._outbox_listing: list[tuple[str, Path, os.stat_result]] = []
+        self._outbox_backlog = False
+        # Files dated ahead of the clock: (version, when first seen, monotonic).
+        self._future_dated: dict[str, tuple[tuple[int, int], float]] = {}
+        self._link_was_two_way = False
         self._stop = threading.Event()
         self._job: threading.Thread | None = None
 
@@ -157,7 +167,57 @@ class Node:
                 self._scan_outbox()
             except Exception:  # Keep the standing job alive; the next scan retries.
                 LOGGER.exception("outbox scan failed")
-            self._stop.wait(self.config.outbox_scan_interval_s)
+            next_walk = time.monotonic() + self.config.outbox_scan_interval_s
+            # Between walks of the directory, hand over waiting files as room appears.
+            while not self._stop.wait(min(0.02, max(0.0, next_walk - time.monotonic()))):
+                if time.monotonic() >= next_walk:
+                    break
+                if self._outbox_backlog and self._outbox_room()[0]:
+                    try:
+                        self._scan_outbox(walk=False)
+                    except Exception:
+                        LOGGER.exception("outbox top-up failed")
+
+    def _outbox_room(self) -> tuple[bool, int]:
+        """Whether another outbox file may be handed over, and bytes in flight."""
+        with self._outbox_lock:
+            flying = [
+                e
+                for e in self._outbox.values()
+                if e.handle is not None and not e.handle.done.is_set()
+            ]
+        return len(flying) < max(1, self.config.outbox_max_in_flight), sum(
+            e.version[0] for e in flying
+        )
+
+    def _settled(self, relative: str, info: os.stat_result) -> bool:
+        """False while a file may still be being written."""
+        settle_ns = int(self.config.outbox_settle_s * 1e9)
+        wall = time.time_ns()
+        if info.st_mtime_ns <= wall - settle_ns:
+            self._future_dated.pop(relative, None)
+            return True
+        if info.st_mtime_ns <= wall:
+            self._future_dated.pop(relative, None)
+            return False  # modified just now
+        # Dated ahead of the clock (the clock was set back, or the file came from
+        # elsewhere): the clock cannot say, so wait until it has stopped changing.
+        version = (info.st_size, info.st_mtime_ns)
+        seen = self._future_dated.get(relative)
+        if seen is None or seen[0] != version:
+            self._future_dated[relative] = (version, time.monotonic())
+            return self.config.outbox_settle_s <= 0
+        return time.monotonic() - seen[1] >= self.config.outbox_settle_s
+
+    def _link_came_up(self) -> None:
+        """Files sent with nobody confirming get a fresh set of passes: the peer
+        can now say what it holds, which ends them at once if they arrived."""
+        with self._outbox_lock:
+            for relative, entry in self._outbox.items():
+                if entry.outcome == _UNCONFIRMED and entry.handle is None:
+                    if self._finished(entry):
+                        LOGGER.info("outbox file %s: offered again, the link is two-way", relative)
+                    entry.passes, entry.retry_after_s = 0, 0.0
 
     def _outbox_files(self) -> list[tuple[str, Path, os.stat_result]]:
         """Regular files in the outbox, oldest first; links are not followed."""
@@ -183,20 +243,42 @@ class Node:
         prefix = self.config.outbox_remote_prefix.strip("/")
         return "/".join(payload_parts(f"{prefix}/{relative}" if prefix else relative))
 
-    def _scan_outbox(self) -> None:
+    def _scan_outbox(self, walk: bool = True) -> None:
+        """Hand waiting outbox files to the session, oldest first.
+
+        ``walk`` reads the directory again; without it the last listing is used,
+        which is how files queued behind the in-flight limit follow on promptly.
+        """
         now = time.monotonic()
-        files = self._outbox_files()
-        present = {relative for relative, _, _ in files}
-        with self._outbox_lock:
-            for gone in [
-                r for r, e in self._outbox.items() if r not in present and e.handle is None
-            ]:
-                del self._outbox[gone]
-        settled_before = time.time_ns() - int(self.config.outbox_settle_s * 1e9)
-        for relative, path, info in files:
+        two_way = self.endpoint.link_state() == "two-way"
+        if two_way and not self._link_was_two_way:
+            self._link_came_up()
+        self._link_was_two_way = two_way
+        if walk:
+            self._outbox_listing = self._outbox_files()
+            present = {relative for relative, _, _ in self._outbox_listing}
+            with self._outbox_lock:
+                for gone in [
+                    r
+                    for r, e in self._outbox.items()
+                    if r not in present and (e.handle is None or e.handle.done.is_set())
+                ]:
+                    del self._outbox[gone]
+            for gone in [r for r in self._future_dated if r not in present]:
+                del self._future_dated[gone]
+        self._outbox_backlog = False
+        byte_limit = self.config.sender.max_live_bytes // 2
+        for relative, path, info in self._outbox_listing:
             if self._stop.is_set():
                 return
-            if info.st_mtime_ns > settled_before:
+            if not walk:
+                try:
+                    info = os.lstat(path)  # the listing may be seconds old
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+            if not self._settled(relative, info):
                 continue  # still being written, perhaps; wait until it settles
             version = (info.st_size, info.st_mtime_ns)
             with self._outbox_lock:
@@ -210,6 +292,10 @@ class Node:
                         continue
                 else:
                     entry = None  # a new file, or a new version of one
+            room, flying_bytes = self._outbox_room()
+            if not room or (flying_bytes and flying_bytes + info.st_size > byte_limit):
+                self._outbox_backlog = True
+                break  # the rest wait their turn, leaving the session room for requests
             repeat = entry is not None and entry.outcome == _UNCONFIRMED
             try:
                 handle = self.session().submit(
@@ -302,21 +388,29 @@ class Node:
         except (OSError, ValueError):
             LOGGER.warning("outbox state unreadable; files will be sent again", exc_info=True)
             return
+        if not isinstance(raw, dict):
+            LOGGER.warning("outbox state is not a record of files; files will be sent again")
+            return
         with self._outbox_lock:
             for relative, item in raw.items():
-                outcome = item.get("outcome")
-                if outcome not in _FINAL and outcome != _UNCONFIRMED:
-                    continue
-                version = (int(item["size"]), int(item["mtime_ns"]))
-                self._outbox[relative] = _OutboxEntry(
-                    version,
-                    outcome,
-                    passes=int(item.get("passes", 0)),
-                    transfer_id=bytes.fromhex(item["transfer_id"])
-                    if item.get("transfer_id")
-                    else None,
-                    digest=bytes.fromhex(item["digest"]) if item.get("digest") else None,
-                )
+                try:
+                    outcome = item.get("outcome")
+                    if outcome not in _FINAL and outcome != _UNCONFIRMED:
+                        continue
+                    version = (int(item["size"]), int(item["mtime_ns"]))
+                    self._outbox[relative] = _OutboxEntry(
+                        version,
+                        outcome,
+                        passes=int(item.get("passes", 0)),
+                        transfer_id=bytes.fromhex(item["transfer_id"])
+                        if item.get("transfer_id")
+                        else None,
+                        digest=bytes.fromhex(item["digest"]) if item.get("digest") else None,
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    LOGGER.warning(
+                        "outbox state for %s unreadable; it will be sent again", relative
+                    )
 
     def _save_outbox_state(self) -> None:
         path = self._state_file()

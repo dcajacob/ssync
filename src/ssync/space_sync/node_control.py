@@ -79,9 +79,19 @@ def call(path: Path, request: dict[str, Any], timeout: float = 60.0) -> dict[str
         raise ControlError(f"the node at {path} is not accepting requests") from None
     except TimeoutError:
         raise ControlError("the node did not answer in time") from None
+    except PermissionError:
+        raise ControlError(
+            f"not allowed to use the node at {path}; "
+            "run as the node's user or join its control group"
+        ) from None
+    except OSError as exc:
+        raise ControlError(f"cannot reach the node at {path}: {exc}") from None
     if not line:
         raise ControlError("the node closed the connection without answering")
-    answer: dict[str, Any] = json.loads(line)
+    try:
+        answer: dict[str, Any] = json.loads(line)
+    except ValueError:
+        raise ControlError("the node sent an answer that could not be read") from None
     if not answer.get("ok"):
         raise ControlError(str(answer.get("error", "request failed")))
     return answer
