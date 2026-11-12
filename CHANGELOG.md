@@ -2,6 +2,14 @@
 
 ## Unreleased — announcement-readiness candidate
 
+- Wire format version 2 (version 1 is rejected): add a REQUEST frame with
+  request tokens and result codes, and name the checksum algorithm and digest
+  size in METADATA. File-info queries now use REQUEST instead of a METADATA
+  frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Refuse transfers with a reason (not permitted, too large, busy, superseded)
+  instead of dropping them silently; senders end refused transfers at once
+  with outcome `refused` or `superseded`.
+
 - Keep receive cost flat as received ranges fragment: look up duplicates by
   bisection, check completeness from the received count, build each repair
   window from only the lowest holes, and save a large journal less often.

@@ -1,10 +1,16 @@
-# Space Sync protocol v1 — implementation specification
+# Space Sync protocol v2 — implementation specification
 
-Author: Dan CaJacob. Updated September 2026. Experimental, Linux reference
+Author: Dan CaJacob. Updated November 2026. Experimental, Linux reference
 implementation. This is a project design/specification document, **not a claim
 of IETF submission, standardization, or IANA assignment**. Port 9000 is a local
 default, not an assigned service port. Future incompatible changes require a new
 wire version. Independent vectors live in `tests/test_protocol_vectors.py`.
+
+Version 2 adds the REQUEST frame and result codes, names the checksum
+algorithm in METADATA, and moves the file-info query off its METADATA disguise.
+Version 1 was never released; it is rejected, with no compatibility mode.
+Node-level beacons, a single shared port per node, and the remaining request
+operations are planned and described as such below.
 
 ## Encapsulation and common header
 
@@ -15,8 +21,8 @@ is not a recommended packet size. The default DATA payload is 1200 bytes.
 | Offset | Bytes | Field |
 |---|---:|---|
 | 0 | 2 | Magic `SS` (`53 53`) |
-| 2 | 1 | Version `1` |
-| 3 | 1 | Type: METADATA=1, DATA=2, STATUS=4, BEACON=10 |
+| 2 | 1 | Version `2` |
+| 3 | 1 | Type: METADATA=1, DATA=2, REQUEST=3, STATUS=4, BEACON=10 |
 | 4 | 1 | Flags, zero when sending |
 | 5 | 1 | Reserved, zero when sending |
 | 6 | 4 | Payload byte count |
@@ -34,7 +40,9 @@ No legacy FIN, REPAIR_REQUEST, or TRANSFER_COMPLETE frame is implemented.
 | 8 | File size |
 | 4 | Chunk size |
 | 4 | Total chunks |
-| 32 | SHA-256 |
+| 1 | Checksum type: NONE=0, CRC-32=1, SHA-256=2 |
+| 1 | Digest size, which must match the type (0, 4 or 32) |
+| variable | Whole-file digest |
 | 2 | UTF-8 filename length |
 | variable | UTF-8 filename (1–4096 bytes) |
 | 2 | Total TLV byte count |
@@ -59,9 +67,12 @@ ordinary operation should stay well below it and within path MTU.
 | 3 | Optional source mtime, 8-byte unsigned nanoseconds |
 | 4 | Sender reply UDP port, 2 bytes; nonzero overrides source port |
 | 5 | Optional streaming primary frontier, 4-byte unsigned exclusive original cursor |
-| 100 | File-info query path, UTF-8 |
-| 101 | File-info checksum requested; first byte nonzero means yes |
-| 102 | File-info query token; response echo limited to 255 bytes |
+| 6 | In reply to: the 16-byte token of the REQUEST this transfer answers (defined; not yet sent) |
+| 7 | Content kind: FILE=0, DIRECTORY_LISTING=1, QUEUE_LISTING=2 (defined; not yet sent) |
+
+The reference implementation currently sends and accepts only SHA-256; the
+other checksum types are reserved for selectable checksums and are refused on
+decode until implemented.
 
 A valid primary frontier is in `0..total_chunks`. Initial zero advertises
 streaming support; `total_chunks` advertises natural original-pass EOF (including
@@ -73,12 +84,8 @@ quiet periods never expose an unadvertised tail. EOF metadata repeats until a
 terminal outcome or a budget/cancellation limit. See [Streaming repairs](streaming-repairs.md)
 for session scheduling and shared per-peer request budgets.
 
-A query uses filename `__status_query__` with TLV 100; it is answered through
-STATUS kind 1 and does not create a transfer. The reply is sent to the querying
-source address. Queries obey the same payload path boundary as writes.
-Checksum queries run in bounded worker work so whole-file hashing does not block
-DATA reception. Source mtimes outside the unsigned range are omitted rather than
-preventing byte delivery.
+Source mtimes outside the unsigned range are omitted rather than preventing
+byte delivery.
 
 Matching transfer identity is `(file_size, chunk_size, sha256, file_name)`.
 Conflicting metadata for an active transfer ID is ignored. Matching identity
@@ -109,13 +116,53 @@ Unknown-transfer DATA may enter the bounded, expiring pre-metadata buffer; it
 is validated against the manifest before replay. This is deliberate buffering,
 not permission to publish unknown or unverified data.
 
+## REQUEST (type 3)
+
+| Bytes | Field |
+|---:|---|
+| 16 | Token, chosen at random by the requester |
+| 1 | Operation |
+| 1 | Flags: bit 0 = NOW (pre-empt current work) |
+| 2 | Field byte count |
+| variable | Fields, encoded as METADATA TLVs |
+
+| Op | Name | Fields | Answer | Status |
+|---:|---|---|---|---|
+| 1 | FILE_INFO | PATH, INCLUDE_CHECKSUM | STATUS kind 1 | implemented |
+| 2 | LIST | PATH, RECURSIVE, PATTERN | transfer | planned |
+| 3 | GET | PATH, SAVE_AS | transfer | planned |
+| 4 | CANCEL | TRANSFER_ID or PATH | STATUS kind 2 | planned |
+| 5 | QUEUE_INFO | none | transfer | planned |
+| 6 | DELETE | PATH | NOT_SUPPORTED | reserved |
+| 7 | TAKE | PATH | NOT_SUPPORTED | reserved |
+
+Field tags: PATH=1 (UTF-8), INCLUDE_CHECKSUM=2 (first byte nonzero means yes),
+RECURSIVE=3, PATTERN=4, SAVE_AS=5, TRANSFER_ID=6.
+
+Every decodable request gets an answer under its token: the operation's
+answer, or a STATUS kind 2 result. Unknown, planned and reserved operations are
+answered NOT_SUPPORTED, so an old peer is distinguishable from a lost request.
+Undecodable requests are discarded and counted. Answers go to the request's
+source address.
+
+Requests are single datagrams on a lossy link, so the requester repeats a
+request until it sees an answer carrying its token, or its wait expires. The
+reference sender repeats FILE_INFO `manifest_repeats` times within its feedback
+wait; a BUSY answer keeps it waiting, and any other refusal ends the query.
+FILE_INFO is idempotent, so repeats need no de-duplication; operations that
+start work will be de-duplicated by token on the responder.
+
+FILE_INFO obeys the same payload path boundary as writes; a path outside it is
+reported as not existing. A checksum query runs on a bounded worker so hashing
+does not block DATA reception; when that queue is full the answer is BUSY.
+
 ## STATUS (type 4)
 
 | Bytes | Field |
 |---:|---|
 | 16 | Transfer ID |
-| 1 | Kind: TRANSFER=0, FILE_INFO_RESPONSE=1 |
-| 1 | State |
+| 1 | Kind: TRANSFER=0, FILE_INFO_RESPONSE=1, RESULT=2 |
+| 1 | State, or a result code for kind 2 |
 | 2 | Range count |
 | variable | Kind-specific tail |
 
@@ -130,12 +177,11 @@ materializing an arbitrary index list. COMPLETE means the receiver verified
 and published the file, including the content-verified existing-file shortcut.
 HASH_MISMATCH is terminal failure. INCOMPLETE requests missing chunks.
 
-For kind 1, range count is zero and the tail is:
+For kind 1, the ID field is the FILE_INFO request's token, range count is
+zero, and the tail is:
 
 | Bytes | Field |
 |---:|---|
-| 1 | Token length |
-| variable | Echoed token |
 | 1 | Exists flag |
 | 1 | Has-SHA-256 flag |
 | 8 | File size |
@@ -144,12 +190,35 @@ For kind 1, range count is zero and the tail is:
 | 2 | UTF-8 path length |
 | variable | UTF-8 path |
 
-A requester matches token and path and applies its own unchanged policy.
+A requester matches the token and path and applies its own unchanged policy.
 Size/mtime-only skip policy is heuristic and separate from verified transfer
 completion. Paths, response lengths, and tokens are bounded before encoding.
 The reference sender does not make a timestamp-only skip decision when the reply
 mtime is zero; this includes files timestamped exactly at the Unix epoch. A
 checksum comparison can still skip them safely.
+
+For kind 2, range count is zero and there is no tail. The ID field is either a
+request token (the answer to a request) or a transfer ID (the receiver's answer
+to that transfer's METADATA). The state byte is a result code:
+
+| Code | Name | Meaning |
+|---:|---|---|
+| 0 | ACCEPTED | Request accepted; for LIST/GET a transfer follows |
+| 1 | NOT_FOUND | No such path |
+| 2 | NOT_PERMITTED | Path outside what this node serves or accepts |
+| 3 | NOT_SUPPORTED | Unknown, planned or reserved operation |
+| 4 | BUSY | Not now: path owned by another transfer, or a limit is full |
+| 5 | TOO_LARGE | Over this node's file or format limits |
+| 6 | BAD_REQUEST | Required fields missing or malformed |
+| 7 | SUPERSEDED | Replaced by a newer version of the same path |
+
+A feedback-enabled receiver refuses a transfer with NOT_PERMITTED (unsafe
+path), TOO_LARGE (over its admission limits) or BUSY (path owned, or active
+transfer limits full) instead of discarding it silently. When a newer version
+supersedes a partial transfer, the old transfer's sender is sent SUPERSEDED,
+and its late METADATA repeats are answered the same way. Receivers without
+feedback send nothing. A sender ends a transfer on any refusal except BUSY,
+which only means not yet.
 
 ## BEACON (type 10)
 
@@ -172,7 +241,8 @@ or delivery signals. Only relevant matching STATUS enables automatic repair.
 4. Receiver retains received coverage and a finalizing journal record, hashes
    complete staging bytes, publishes atomically, then commits completion.
 5. In feedback mode, sender requires matching COMPLETE, including empty files.
-   Timeout/repair budget exhaustion means incomplete. Malformed frames are ignored.
+   Timeout/repair budget exhaustion means incomplete. A refusal ends the
+   transfer as `refused` or `superseded`. Malformed frames are ignored.
 6. In open-loop mode, local transmission can finish without remote confirmation:
    `sent_unconfirmed`, never proof of received bytes.
 

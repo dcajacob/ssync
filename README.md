@@ -209,6 +209,8 @@ selection, including when the source is the current directory.
 | `sent_unconfirmed` | Local open-loop transmission finished; remote delivery is unknown |
 | `incomplete` | Feedback timed out or transfer work remains |
 | `hash_mismatch` | Receiver reported an integrity failure |
+| `refused` | Receiver will not take the file; `reason` says why (`not_permitted`, `too_large`) |
+| `superseded` | A newer version of the same path replaced this transfer on the receiver |
 | `source_changed` | Source file changed or became unreadable during the send |
 | `network_error` | Local socket refused the send (interface down, destination not permitted) |
 | `failed` | Local file operation failed in a sync batch, or the sender stopped on an internal error |
