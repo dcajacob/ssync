@@ -199,6 +199,47 @@ improves the chance of delivery but cannot prove the receiver got the bytes.
 Sync excludes its configured state file and its temporary write file from payload
 selection, including when the source is the current directory.
 
+## Run a node on each end of a link
+
+A node is the always-on side of a direct link: one spacecraft and one ground
+station, each running `ssync node run` with the other as its peer. Each uses one
+UDP port for files in both directions.
+
+```bash
+ssync node run --peer ground.example:9000 --incoming /data/uplink --export /data/store --outbox /data/downlink --max-data-rate-bps 200000000
+```
+
+```bash
+ssync node run --peer craft.example:9000 --incoming /data/downlink
+```
+
+- `--outbox` is the default behaviour: everything in it is sent to the peer,
+  oldest first, with no client attached and no return path needed. A file is
+  sent again only when it changes.
+- `--incoming` accepts files from the peer; without it the node only sends.
+- `--export` lets the peer list and fetch files; without it those requests are
+  refused. Only the configured peer is listened to.
+- Once the link is two-way, a node fetches its peer's listing automatically.
+
+From either end, talk to the local node:
+
+```bash
+ssync node status
+ssync node ls logs
+ssync node get logs/pass-0042.bin --now
+ssync node push command.bin --as cmds/command.bin
+```
+
+`get --now` pre-empts whatever the peer is sending, which then resumes where it
+stopped. `ssync node cancel PATH` stops a file the peer is sending, and
+`ssync node queue` shows what it has in flight. On the ground,
+`ssync monitor --output-dir /data/downlink --node-port 9000` adds the peer's file
+list to the monitor: `g` gets the selected file now, `c` cancels the selected
+incoming file. Settings can also go in a `[node]` config section.
+
+The `send`, `receive`, `ssyncd` and sync commands still work as before, without
+a node.
+
 ## Outcomes and automation
 
 `--json` reports an explicit per-transfer `outcome`:

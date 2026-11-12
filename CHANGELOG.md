@@ -6,6 +6,11 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Add `ssync node`: an always-on node for one end of a direct link, with an
+  incoming directory, an export directory, and an outbox that is streamed to
+  the peer with no client attached. Local clients drive it over a private
+  control socket (`ssync node status | ls | get | cancel | queue | push`), and
+  `ssync monitor --node-port` shows the peer's files with get-now and cancel.
 - Make the whole-file checksum selectable (`--checksum-type sha256|crc32|none`).
   Hash files while sending them so the first byte leaves at once (`--hash-first`
   restores hashing beforehand). Send per-block CRC-32s so a failed whole-file

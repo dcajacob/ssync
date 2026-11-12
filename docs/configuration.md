@@ -150,6 +150,27 @@ CLI arguments override TOML. Config files load from `~/.config/ssync/config.toml
 | `status_repeat` | `3` |
 | `transfer_inactivity_timeout_s` | `10.0` |
 
+## [node]
+
+Settings for `ssync node run`; client commands use `bind_port` (or
+`control_socket`) to find the node.
+
+| Option | Default |
+|---|---|
+| `peer` | required, `"HOST:PORT"` |
+| `bind_host` | `"0.0.0.0"` |
+| `bind_port` | `9000` |
+| `incoming` | none: the node accepts no files |
+| `export` | none: LIST and GET are refused |
+| `outbox` | none: no standing job |
+| `outbox_prefix` | `""` |
+| `max_data_rate_bps` | `0` |
+| `chunk_size` | `1200` |
+| `checksum_type` | `"sha256"` |
+| `hash_first` | `false` |
+| `auto_list` | `true` |
+| `control_socket` | `$XDG_RUNTIME_DIR/ssync/node-PORT.sock` |
+
 ## [monitor]
 
 | Option | Default |
@@ -158,5 +179,7 @@ CLI arguments override TOML. Config files load from `~/.config/ssync/config.toml
 | `monitor_ipc_socket` | `null` |
 | `output_dir` | `"received"` |
 | `refresh_interval_s` | `0.5` |
+| `node_port` | `null` |
+| `control_socket` | `null` |
 
 Receiver file, active-transfer, allocation, and retention limits must be positive. Sender chunk size is 1–65475 bytes, but must also fit the actual path MTU. Feedback waits and metadata repeats must be positive. A DATA rate cap of zero means unpaced; choose explicit pacing for the link.
