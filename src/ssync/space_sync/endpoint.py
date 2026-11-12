@@ -42,6 +42,7 @@ class Endpoint:
         self.receiver: SpaceSyncReceiver | None = None
         self.sock: socket.socket | None = None
         self.failure: BaseException | None = None
+        self.control_bytes_charged = 0
         self._sessions: dict[tuple[str, int], SenderSession] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -76,6 +77,7 @@ class Endpoint:
                     self.sender.extra_capabilities |= NodeCapability.FEEDBACK
                 self.receiver.extra_capabilities = NodeCapability.SENDS
                 self.receiver.sending_transfers = self.sending_transfers
+                self.receiver.control_sent = self._control_sent
         except BaseException:
             sock.close()
             raise
@@ -113,6 +115,20 @@ class Endpoint:
             )
             self._sessions[destination] = session
         return session
+
+    def _control_sent(self, destination: tuple[str, int], frame_bytes: int) -> None:
+        """Feedback for files coming in shares the link with files going out.
+
+        It is sent at once and charged to the outgoing DATA budget for that peer,
+        so DATA yields: uplinking a file never delays the downlink's repairs.
+        """
+        config = self.sender.config
+        if self.sender._data_pacer is not None or config.max_data_rate_bps <= 0:
+            return
+        self.sender._pacing.charge(
+            destination, frame_bytes, config.max_data_rate_bps, config.chunk_size
+        )
+        self.control_bytes_charged += frame_bytes
 
     def sending_transfers(self) -> int:
         with self._lock:

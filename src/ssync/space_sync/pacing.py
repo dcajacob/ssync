@@ -53,3 +53,26 @@ class DataPacing:
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - now))
                 self._condition.wait(delay)
+
+    def charge(
+        self, destination: tuple[str, int], frame_bytes: int, rate_bps: int, burst_bytes: int
+    ) -> None:
+        """Account for bytes already sent to a destination outside this pacer.
+
+        Control frames go out at once; charging them here makes later DATA to
+        the same destination wait instead, so the link stays within its rate
+        and control is never queued behind DATA. Credit may go negative.
+        """
+        if rate_bps <= 0 or frame_bytes <= 0:
+            return
+        with self._condition:
+            now = time.monotonic()
+            budget = self._budgets.get(destination)
+            if budget is None or budget.rate != rate_bps:
+                budget = self._budgets[destination] = _Budget(rate_bps, now)
+            budget.tokens = min(
+                max(frame_bytes, burst_bytes),
+                budget.tokens + max(0.0, now - budget.updated) * rate_bps / 8,
+            )
+            budget.updated = now
+            budget.tokens -= frame_bytes

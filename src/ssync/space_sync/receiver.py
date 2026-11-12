@@ -181,6 +181,9 @@ class SpaceSyncReceiver:
         # and how many files it is sending, for the beacon.
         self.extra_capabilities = NodeCapability.NONE
         self.sending_transfers: Callable[[], int] = lambda: 0
+        # Set by a node endpoint: told of every control frame this receiver sends,
+        # so the node's DATA to that peer can yield link capacity to it.
+        self.control_sent: Callable[[tuple[str, int], int], None] | None = None
         self._transfer_ids_by_signature: dict[tuple[int, int, bytes, str], bytes] = {}
         self._completed: dict[bytes, _TerminalTransfer] = {}
         self._thread: threading.Thread | None = None
@@ -2859,7 +2862,9 @@ class SpaceSyncReceiver:
                 try:
                     tx.sendto(payload, destination)
                 except OSError:
-                    pass
+                    continue
+            if self.control_sent is not None:
+                self.control_sent(destination, len(payload))
 
     def _sendto_best_effort(
         self,

@@ -124,3 +124,35 @@ def test_a_node_has_one_persistent_identity_and_advertises_both_roles(tmp_path: 
         assert restarted.receiver is not None and restarted.receiver.node_id == node_id
     with node(tmp_path / "other") as other:
         assert other.receiver is not None and other.receiver.node_id != node_id
+
+
+def test_charged_control_bytes_delay_later_data() -> None:
+    from ssync.space_sync.pacing import DataPacing
+
+    pacing, peer = DataPacing(), ("127.0.0.1", 9)
+    pacing.charge(peer, 2000, 160_000, 1000)  # 0.1 s of link time at 20 kB/s
+    started = time.monotonic()
+    assert pacing.wait(peer, 1, 160_000, 1000, stop_requested=lambda: False)
+    assert 0.08 <= time.monotonic() - started < 0.5
+    pacing.charge(peer, 2000, 0, 1000)  # no rate cap: nothing to account
+    started = time.monotonic()
+    assert pacing.wait(peer, 1, 0, 1000, stop_requested=lambda: False)
+    assert time.monotonic() - started < 0.05
+
+
+def test_feedback_for_incoming_files_is_charged_to_outgoing_data(tmp_path: Path) -> None:
+    up, down = tmp_path / "up.bin", tmp_path / "down.bin"
+    up.write_bytes(os.urandom(200_000))
+    down.write_bytes(os.urandom(200_000))
+    with (
+        node(tmp_path / "ground", max_data_rate_bps=4_000_000) as ground,
+        node(tmp_path / "craft", drop_every_nth_data=4) as craft,
+        ground.open_session("127.0.0.1", craft.bind_port) as uplink,
+        craft.open_session("127.0.0.1", ground.bind_port) as downlink,
+    ):
+        sent_up, sent_down = uplink.submit(up), downlink.submit(down)
+        assert sent_down.wait(30).outcome == "verified_complete"
+        assert sent_up.wait(30).outcome == "verified_complete"
+        # Ground's repair requests for the lossy downlink shared the uplink budget.
+        assert ground.control_bytes_charged > 0
+        assert craft.control_bytes_charged == 0  # craft has no rate cap to share
