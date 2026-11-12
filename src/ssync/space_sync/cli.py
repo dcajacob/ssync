@@ -1391,7 +1391,8 @@ def _run_sender(args: argparse.Namespace) -> int:
             print(
                 f"source={file_path} transfer_id={result.transfer_id_hex} "
                 f"chunks={result.total_chunks} repaired={result.repaired_chunks} "
-                f"rounds={result.repair_rounds} completed={result.completed}"
+                f"rounds={result.repair_rounds} completed={result.completed} "
+                f"outcome={_outcome(result)}"
             )
 
     if should_stop:
@@ -2121,7 +2122,7 @@ def _run_sync(args: argparse.Namespace) -> int:
                     with revisit_lock:
                         revisit_active_keys.discard(revisit_key)
                     continue
-                if _outcome(result) in {"failed", "cancelled", "hash_mismatch"}:
+                if _outcome(result) in {"failed", "cancelled", "hash_mismatch", "network_error"}:
                     with counters_lock:
                         failed += 1
                     with revisit_lock:

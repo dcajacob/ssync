@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
@@ -163,6 +164,14 @@ class ChunkTracker:
                 hi = mid
         return lo
 
+    def contains(self, chunk_index: int) -> bool:
+        # The last range starting at or before the chunk is the only candidate.
+        at = bisect_right(self._received_ranges, (chunk_index, self.total_chunks + 1))
+        return at > 0 and chunk_index < self._received_ranges[at - 1][1]
+
+    def range_count(self) -> int:
+        return len(self._received_ranges)
+
     def is_complete(self) -> bool:
         return self._received_count == self.total_chunks
 
@@ -179,13 +188,25 @@ class ChunkTracker:
         bounded_end = max(0, min(end_exclusive, self.total_chunks))
         return self._missing_ranges_between(0, bounded_end)
 
+    def missing_prefix(self, end_exclusive: int, max_chunks: int) -> list[Range]:
+        """The lowest missing chunks below a bound, at most ``max_chunks`` of them.
+
+        The walk stops as soon as the budget is filled, so its cost follows the
+        budget and not the number of holes in the whole file.
+        """
+        bounded_end = max(0, min(end_exclusive, self.total_chunks))
+        return self._missing_ranges_between(0, bounded_end, max(0, max_chunks))
+
     def received_ranges(self) -> list[Range]:
         return list(self._received_ranges)
 
-    def _missing_ranges_between(self, start: int, end_exclusive: int) -> list[Range]:
-        if end_exclusive <= start:
+    def _missing_ranges_between(
+        self, start: int, end_exclusive: int, max_chunks: int | None = None
+    ) -> list[Range]:
+        if end_exclusive <= start or max_chunks == 0:
             return []
         cursor = start
+        budget = max_chunks
         missing: list[Range] = []
         for recv_start, recv_end in self._received_ranges:
             if recv_end <= cursor:
@@ -193,12 +214,19 @@ class ChunkTracker:
             if recv_start >= end_exclusive:
                 break
             if recv_start > cursor:
-                missing.append((cursor, min(recv_start, end_exclusive)))
+                stop = min(recv_start, end_exclusive)
+                if budget is not None:
+                    stop = min(stop, cursor + budget)
+                    budget -= stop - cursor
+                missing.append((cursor, stop))
+                if budget == 0:
+                    return missing
             cursor = max(cursor, min(recv_end, end_exclusive))
             if cursor >= end_exclusive:
                 break
         if cursor < end_exclusive:
-            missing.append((cursor, end_exclusive))
+            stop = end_exclusive if budget is None else min(end_exclusive, cursor + budget)
+            missing.append((cursor, stop))
         return missing
 
     @classmethod

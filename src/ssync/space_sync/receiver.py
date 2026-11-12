@@ -63,6 +63,7 @@ _REPAIR_PROGRESS_EARLY_RELEASE_RATIO = 0.75
 _MONITOR_IPC_MIN_UPDATE_INTERVAL_S = 0.05
 _TERMINAL_TRANSFER_LIMIT = 1024
 _CANCELLATION_TOMBSTONE_LIMIT = 4096
+_JOURNAL_SAVE_COST_MULTIPLE = 20
 
 
 @dataclass(slots=True)
@@ -179,6 +180,7 @@ class SpaceSyncReceiver:
         self._tx_sock: socket.socket | None = None
         self._journal_dirty = False
         self._last_journal_flush_s = 0.0
+        self._last_journal_save_cost_s = 0.0
         self._completed_hash_cache: dict[Path, tuple[tuple[int, ...], bytes]] = {}
         self._cancelled_prefixes: dict[str, None] = {}
         self._cancelled_ids: dict[bytes, None] = {}
@@ -549,7 +551,7 @@ class SpaceSyncReceiver:
                 for transfer in active_transfers:
                     if (
                         not transfer.finalized
-                        and not transfer.tracker.missing_ranges()
+                        and transfer.tracker.is_complete()
                         and time.monotonic() >= transfer.finalization_retry_after_s
                     ):
                         self._queue_finalization(self._rx_sock, transfer, [])
@@ -558,8 +560,8 @@ class SpaceSyncReceiver:
         for transfer_id, transfer in list(self._transfers.items()):
             if (
                 not transfer.finalized
-                and transfer.tracker.missing_ranges()
                 and time.time() - transfer.last_activity_wall_s > self.config.incomplete_retention_s
+                and not transfer.tracker.is_complete()
             ):
                 self._close_transfer_mmap(transfer)
                 self._storage.unlink(str(transfer.part_path.relative_to(self.config.output_dir)))
@@ -910,7 +912,7 @@ class SpaceSyncReceiver:
         now = time.monotonic()
         if (
             self.config.repair_pipeline_batches > 1 or transfer.primary_frontier is not None
-        ) and transfer.tracker.missing_ranges():
+        ) and not transfer.tracker.is_complete():
             # Metadata retries share the same window; an untracked status here
             # would re-request batches already in flight and bypass packet bounds.
             self._send_pipelined_repairs(sock, transfer, now)
@@ -1135,7 +1137,7 @@ class SpaceSyncReceiver:
             now_data = time.monotonic()
             transfer.last_chunk_seen = chunk_index
             transfer.last_arrival_s = now_data
-            if any(start <= chunk_index < end for start, end in transfer.tracker.received_ranges()):
+            if transfer.tracker.contains(chunk_index):
                 self._mark_journal_dirty_locked()
                 self._publish_transfer_update_locked(transfer, force=False)
                 return  # first valid chunk wins; duplicate bytes cannot overwrite it
@@ -1398,12 +1400,18 @@ class SpaceSyncReceiver:
             tick = int(now / 0.05)
             prior_tick, used = self._peer_emission.get(transfer.source_addr[0], (tick, 0))
             budget = max(0, 8 - (used if tick == prior_tick else 0))
+        batch_chunks = self.config.max_repair_chunks_per_request or MAX_BATCH_CHUNKS
+        # One window of new requests can only use the lowest holes: enough to
+        # fill every batch, skip chunks already requested, and size one more.
+        window_chunks = (batches + 1) * max(1, min(batch_chunks, MAX_BATCH_CHUNKS))
         requests = transfer.repair_pipeline.requests(
-            transfer.tracker.missing_ranges(),
+            transfer.tracker.missing_prefix(
+                frontier, window_chunks + transfer.repair_pipeline.pending_count
+            ),
             frontier,
             now=now,
             max_batches=batches,
-            batch_chunks=self.config.max_repair_chunks_per_request or MAX_BATCH_CHUNKS,
+            batch_chunks=batch_chunks,
             retry_timeout=self._repair_response_timeout(transfer),
             request_budget=budget,
             new_credit=credit,
@@ -1661,17 +1669,15 @@ class SpaceSyncReceiver:
         with self._lock:
             if transfer.finalized:
                 return
-            if self.config.transfer_inactivity_timeout_s <= 0 and transfer.tracker.missing_ranges():
+            incomplete = not transfer.tracker.is_complete()
+            if self.config.transfer_inactivity_timeout_s <= 0 and incomplete:
                 return
             inactivity_s = time.monotonic() - transfer.last_activity_s
-            if (
-                inactivity_s < self.config.transfer_inactivity_timeout_s
-                and transfer.tracker.missing_ranges()
-            ):
+            if inactivity_s < self.config.transfer_inactivity_timeout_s and incomplete:
                 return
             missing_ranges = transfer.tracker.missing_ranges()
             transfer_id_hex = transfer.manifest.transfer_id.hex()
-            if missing_ranges:
+            if incomplete:
                 if transfer.primary_frontier is not None:
                     transfer.repair_pipeline.batches.clear()
                     transfer.repair_suspended = True
@@ -2089,7 +2095,7 @@ class SpaceSyncReceiver:
                 "chunk_size": transfer.manifest.chunk_size,
                 "total_chunks": transfer.manifest.total_chunks,
                 "received_chunks": transfer.tracker.received_count(),
-                "range_count": len(transfer.tracker.received_ranges()),
+                "range_count": transfer.tracker.range_count(),
                 "stream_cursor_chunk": transfer.highest_chunk_seen,
                 "arrival_cursor_chunk": transfer.last_chunk_seen,
                 "last_arrival_s": transfer.last_arrival_s,
@@ -2295,7 +2301,7 @@ class SpaceSyncReceiver:
                     },
                     "part_path": str(transfer.part_path.relative_to(self.config.output_dir)),
                     "final_path": str(transfer.final_path.relative_to(self.config.output_dir)),
-                    "received_ranges": [list(item) for item in transfer.tracker.received_ranges()],
+                    "received_ranges": transfer.tracker.received_ranges(),
                     "highest_chunk_seen": transfer.highest_chunk_seen,
                     "last_chunk_seen": transfer.last_chunk_seen,
                     "last_arrival_s": transfer.last_arrival_s,
@@ -2338,12 +2344,19 @@ class SpaceSyncReceiver:
         if (
             not force
             and self.config.journal_flush_interval_s > 0
-            and now - self._last_journal_flush_s < self.config.journal_flush_interval_s
+            and now - self._last_journal_flush_s
+            < max(
+                self.config.journal_flush_interval_s,
+                # A large journal is written less often, so that saving it
+                # keeps the receive path locked for a few percent of the time.
+                _JOURNAL_SAVE_COST_MULTIPLE * self._last_journal_save_cost_s,
+            )
         ):
             return
         self._save_journal_locked()
         self._journal_dirty = False
         self._last_journal_flush_s = now
+        self._last_journal_save_cost_s = time.monotonic() - now
 
     def _load_journal(self) -> None:
         journal_path = self._journal_path()

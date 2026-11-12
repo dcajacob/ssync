@@ -566,7 +566,17 @@ def test_repeat_cycle_wraps_and_stops_without_another_trial(
             response = root / "control-responses" / f"{request_id}.json"
             await wait_for(response.exists)
             assert json.loads(response.read_text())["success"]
-            await wait_for(lambda: status()["cycle"]["completed"] >= len(CYCLE_PAYLOADS) + 1)
+            # Trials overlap after primary EOF, so a large one can still be
+            # verifying when later small ones finish; Stop would cancel it.
+            first_results = [
+                root / f"result-{number:03d}.json" for number in range(1, len(CYCLE_PAYLOADS) + 2)
+            ]
+            await wait_for(
+                lambda: (
+                    all(path.exists() for path in first_results)
+                    and status()["cycle"]["completed"] >= len(first_results)
+                )
+            )
             await pilot.press("f7")
             await wait_for(
                 lambda: not status()["cycle"]["enabled"] and not status()["sender_running"]

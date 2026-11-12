@@ -2,6 +2,13 @@
 
 ## Unreleased — announcement-readiness candidate
 
+- Keep receive cost flat as received ranges fragment: look up duplicates by
+  bisection, check completeness from the received count, build each repair
+  window from only the lowest holes, and save a large journal less often.
+- Report a failed socket send as `network_error`, and an unexpected sender
+  session error as `failed`; both were reported as `source_changed`. Print the
+  outcome in the `ssync send` text line.
+
 - Bound outage replay: a file starts at most one replay pass per
   `--uplink-repeat-after-s` and `--uplink-max-repeat-passes` (default 3) passes per
   outage, then ends as `sent_unconfirmed`. A send to a receiver that stops

@@ -800,12 +800,19 @@ class SenderSession:
     def _write(self) -> None:
         try:
             self._write_loop()
+        except OSError as exc:
+            # Source reads are checked where they happen; this is the socket.
+            LOGGER.error("send to %s:%d failed: %s", *self.destination, exc)
+            self._abort("network_error")
         except BaseException:
             LOGGER.exception("sender session failed")
-            with self.cv:
-                self._closed = True
-                for h in list(self.live.values()):
-                    self._finish(h, "source_changed" if not self._stopping() else "cancelled")
+            self._abort("failed")
+
+    def _abort(self, outcome: str) -> None:
+        with self.cv:
+            self._closed = True
+            for h in list(self.live.values()):
+                self._finish(h, "cancelled" if self._stopping() else outcome)
 
     def _tick_uplink(self, now: float) -> None:
         feedback_expected = self.config.enable_feedback or self._auto_feedback_active
