@@ -1,0 +1,157 @@
+"""Local control of a running node: a private Unix socket, one JSON line each way.
+
+Clients (``ssync node ...`` and the monitor) send ``{"op": ..., ...}`` and get
+``{"ok": true, ...}`` or ``{"ok": false, "error": ...}``. The socket lives in a
+directory only the node's user can enter, so only that user can drive the node.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import socket
+import socketserver
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .node_requests import RequestRefused
+from .storage import payload_parts
+
+if TYPE_CHECKING:
+    from .node import Node
+
+LOGGER = logging.getLogger(__name__)
+_MAX_REQUEST_BYTES = 64 * 1024
+
+
+def default_control_socket(bind_port: int) -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime) / "ssync" if runtime else Path(f"/tmp/ssync-{os.getuid()}")
+    return base / f"node-{bind_port}.sock"
+
+
+class ControlError(Exception):
+    pass
+
+
+def call(path: Path, request: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+    """Send one request to a node and return its answer; raise ControlError on failure."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(path))
+            sock.sendall(json.dumps(request).encode() + b"\n")
+            with sock.makefile("rb") as stream:
+                line = stream.readline()
+    except FileNotFoundError:
+        raise ControlError(f"no node is running at {path}") from None
+    except ConnectionRefusedError:
+        raise ControlError(f"the node at {path} is not accepting requests") from None
+    except TimeoutError:
+        raise ControlError("the node did not answer in time") from None
+    if not line:
+        raise ControlError("the node closed the connection without answering")
+    answer: dict[str, Any] = json.loads(line)
+    if not answer.get("ok"):
+        raise ControlError(str(answer.get("error", "request failed")))
+    return answer
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    server: ControlServer
+
+    def handle(self) -> None:
+        line = self.rfile.readline(_MAX_REQUEST_BYTES)
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("request must be a JSON object")
+            answer = {"ok": True, **self.server.dispatch(request)}
+        except RequestRefused as exc:
+            name = exc.result.name if exc.result is not None else "NO_ANSWER"
+            answer = {"ok": False, "error": str(exc), "result": name.lower()}
+        except TimeoutError as exc:
+            answer = {"ok": False, "error": f"no answer from the peer: {exc}"}
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+            answer = {"ok": False, "error": str(exc)}
+        self.wfile.write(json.dumps(answer, default=str).encode() + b"\n")
+
+
+class ControlServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, node: Node, path: Path) -> None:
+        self.node = node
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path.parent, 0o700)
+        if path.exists():
+            try:
+                call(path, {"op": "status"}, timeout=1)
+            except ControlError:
+                path.unlink()  # left behind by a node that stopped
+            else:
+                raise OSError(f"another node is already running at {path}")
+        super().__init__(str(path), _Handler)
+        os.chmod(path, 0o600)
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self.serve_forever, name="ssync-control", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.shutdown()
+        self.server_close()
+        self.path.unlink(missing_ok=True)
+
+    def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
+        node = self.node
+        requests = node.endpoint.requests
+        op = request.get("op")
+        if op == "status":
+            return {"status": node.status()}
+        if op == "ls":
+            if request.get("cached"):
+                return {"files": node.endpoint.peer_listing or []}
+            files = requests.list_files(
+                str(request.get("path", "")),
+                recursive=bool(request.get("recursive", True)),
+                pattern=request.get("pattern") or None,
+            )
+            return {"files": files}
+        if op == "get":
+            requests.get(
+                str(request["path"]),
+                now=bool(request.get("now", False)),
+                save_as=request.get("save_as") or None,
+            )
+            return {}
+        if op == "cancel":
+            path = "/".join(payload_parts(str(request["path"])))
+            if request.get("local"):
+                session = node.session()
+                handle = session.find_live(path)
+                if handle is None:
+                    raise ValueError(f"not sending {path}")
+                session.cancel_transfer(handle)
+            else:
+                requests.cancel(path=path)
+            return {}
+        if op == "queue":
+            if request.get("local"):
+                return {"files": node.status()["sending"]}
+            return {"files": requests.queue_info()}
+        if op == "push":
+            source = Path(str(request["source"]))
+            if not source.is_absolute():
+                raise ValueError("push needs an absolute source path")
+            remote = request.get("remote_name") or source.name
+            priority = 1 << 20 if request.get("now") else 0
+            handle = node.session().submit(source, remote_name=remote, priority=priority)
+            return {"transfer_id": handle.manifest.transfer_id.hex()}
+        raise ValueError(f"unknown operation {op!r}")

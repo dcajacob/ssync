@@ -525,6 +525,10 @@ class SpaceSyncReceiver:
             stream.write(node_id)
         return node_id
 
+    def active_transfer_count(self) -> int:
+        with self._lock:
+            return sum(not t.finalized for t in self._transfers.values())
+
     @property
     def running(self) -> bool:
         if self._shared_socket is not None:

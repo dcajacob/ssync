@@ -90,6 +90,7 @@ class Endpoint:
         self._next_auto_list_s = 0.0
         self._auto_listing = False
         self._peer_heard_s: dict[tuple[str, int], float] = {}
+        self._peer_hears_us_s = 0.0
         if idle_beacon_interval_s < 0:
             raise ValueError("idle_beacon_interval_s must be >= 0")
         if 0 < idle_beacon_interval_s >= _TWO_WAY_WINDOW_S:
@@ -323,6 +324,20 @@ class Endpoint:
             )
         )
 
+    def peer_heard_s(self) -> float | None:
+        """When the configured peer's beacon was last heard (monotonic), if ever."""
+        return self._peer_heard_s.get(self.peer) if self.peer is not None else None
+
+    def link_state(self) -> str:
+        """two-way, receiving only (the peer cannot hear us), or silent."""
+        heard = self.peer_heard_s()
+        now = time.monotonic()
+        if heard is None or now - heard >= _TWO_WAY_WINDOW_S:
+            return "silent"
+        if now - self._peer_hears_us_s < _TWO_WAY_WINDOW_S:
+            return "two-way"
+        return "receiving only"
+
     def _maybe_idle_beacon(self) -> None:
         peer = self.peer
         if peer is None or self.idle_beacon_interval_s <= 0:
@@ -356,6 +371,8 @@ class Endpoint:
             self._beacon_answered_s[addr] = now
             self.send_control(self.node_beacon(addr), addr)
         if not peer_cannot_hear_us:
+            if addr == self.peer:
+                self._peer_hears_us_s = now
             self._maybe_auto_list(beacon.capabilities, addr)
 
     def _maybe_auto_list(self, capabilities: int, addr: tuple[str, int]) -> None:

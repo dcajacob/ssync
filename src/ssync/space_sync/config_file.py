@@ -16,7 +16,25 @@ _LOG_LEVEL_CHOICES: Final[frozenset[str]] = frozenset(
 
 # TOML section names (top-level tables).
 _ALLOWED_SECTIONS: Final[frozenset[str]] = frozenset(
-    {"global", "receive", "send", "sync", "server", "monitor"}
+    {"global", "receive", "send", "sync", "server", "monitor", "node"}
+)
+
+_NODE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "peer",
+        "bind_host",
+        "bind_port",
+        "incoming",
+        "export",
+        "outbox",
+        "outbox_prefix",
+        "max_data_rate_bps",
+        "chunk_size",
+        "checksum_type",
+        "hash_first",
+        "auto_list",
+        "control_socket",
+    }
 )
 
 _GLOBAL_KEYS: Final[frozenset[str]] = frozenset({"log_level"})
@@ -196,7 +214,16 @@ _SYNC_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 _PATH_KEYS: Final[frozenset[str]] = frozenset(
-    {"output_dir", "root_dir", "monitor_ipc_socket", "state_file"}
+    {
+        "output_dir",
+        "root_dir",
+        "monitor_ipc_socket",
+        "state_file",
+        "incoming",
+        "export",
+        "outbox",
+        "control_socket",
+    }
 )
 
 _APPEND_LIST_KEYS: Final[frozenset[str]] = frozenset({"destinations", "include", "exclude"})
@@ -231,6 +258,8 @@ def _allowed_keys_for_command(command: str) -> frozenset[str]:
         return _GLOBAL_KEYS | _SERVER_KEYS
     if command == "sync":
         return _GLOBAL_KEYS | _SYNC_KEYS
+    if command == "node":
+        return _GLOBAL_KEYS | _NODE_KEYS
     raise ValueError(f"unsupported command for config: {command!r}")
 
 

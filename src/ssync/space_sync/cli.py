@@ -104,6 +104,9 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
     from .lab import add_arguments as add_lab_arguments
 
     add_lab_arguments(subparsers.add_parser("lab", help="Open a local tc/netem test lab"))
+    subparsers.add_parser(
+        "node", help="Run the always-on node, or talk to one (ssync node --help)", add_help=False
+    )
     from .bench import add_arguments as add_bench_arguments
 
     add_bench_arguments(
@@ -2519,6 +2522,10 @@ def _run_monitor(args: argparse.Namespace) -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
+    if argv and argv[0] == "node":
+        from .node_cli import main as node_main
+
+        return node_main(argv[1:])
     if argv and argv[0] == "bench":
         from .bench import main as bench_main
 
