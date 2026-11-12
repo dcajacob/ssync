@@ -140,7 +140,7 @@ def test_terminal_and_transfer_cancel_interrupt_inter_packet_delay(
                             [],
                         )
                     ),
-                    ("127.0.0.1", session.rx.getsockname()[1]),
+                    ("127.0.0.1", session.feedback_port),
                 )
             result = handle.wait(0.5)
             assert result.outcome == ("cancelled" if cancel else "verified_complete")
@@ -180,7 +180,7 @@ def test_repair_deadline_interrupts_inter_packet_delay(tmp_path: Path) -> None:
                         [(0, 1)],
                     )
                 ),
-                ("127.0.0.1", session.rx.getsockname()[1]),
+                ("127.0.0.1", session.feedback_port),
             )
             result = handle.wait(0.35)
             assert result.outcome == "incomplete" and result.repaired_chunks == 1
@@ -232,7 +232,7 @@ def test_uplink_loss_interrupts_a_paced_repair(tmp_path: Path) -> None:
                             [(0, 1)],
                         )
                     ),
-                    ("127.0.0.1", session.rx.getsockname()[1]),
+                    ("127.0.0.1", session.feedback_port),
                 )
                 assert paced.wait(1)
                 assert interrupted.wait(0.7)

@@ -92,7 +92,7 @@ def test_feedback_discovery_is_local_to_each_destination(tmp_path: Path, overlap
                         active.manifest.transfer_id, StatusKind.TRANSFER, TransferState.COMPLETE, []
                     )
                 ),
-                ("127.0.0.1", active_session.rx.getsockname()[1]),
+                ("127.0.0.1", active_session.feedback_port),
             )
             assert active.wait(1).completed
             assert sender._auto_feedback_active
@@ -335,7 +335,7 @@ def test_session_recovery_uses_peer_heartbeats_and_hysteresis(tmp_path: Path) ->
         first = session.submit(source, remote_name="first.bin")
         second = session.submit(empty, remote_name="second.bin")
         wait_for(lambda: first.automatic_open_loop and second.automatic_open_loop)
-        reply = ("127.0.0.1", session.rx.getsockname()[1])
+        reply = ("127.0.0.1", session.feedback_port)
         peer.sendto(encode_beacon(BeaconRole.SENDER, first.manifest.transfer_id, 0), reply)
         time.sleep(0.05)
         assert session.uplink.last_rx_s == 0  # An echoed sender beacon is not uplink evidence.

@@ -145,10 +145,15 @@ class SpaceSyncReceiver:
         config: ReceiverConfig,
         *,
         repair_link: Callable[[], RepairLink] | None = None,
+        shared_socket: socket.socket | None = None,
     ) -> None:
+        """With ``shared_socket``, a node endpoint owns the bound socket, reads it,
+        and passes this receiver its frames through ``handle_datagram``; replies
+        leave from that same socket, so the peer sees one port for both ways."""
         self.bind_host = bind_host
         self.bind_port = bind_port
         self.config = config
+        self._shared_socket = shared_socket
         self._repair_link_provider = repair_link
         self._repair_link: RepairLink | None = repair_link() if repair_link else None
         self._last_repair_link_poll_s = float("-inf")
@@ -182,6 +187,7 @@ class SpaceSyncReceiver:
             maxsize=4096
         )
         self._send_thread: threading.Thread | None = None
+        self._started_shared = False
         self._repair_timer_thread: threading.Thread | None = None
         self._tx_sock: socket.socket | None = None
         self._journal_dirty = False
@@ -233,8 +239,7 @@ class SpaceSyncReceiver:
                     except queue_mod.Empty:
                         break
             elif (
-                self._thread is not None
-                and self._thread.is_alive()
+                self.running
                 and self.config.periodic_repair_request_s > 0
                 and (self._repair_timer_thread is None or not self._repair_timer_thread.is_alive())
             ):
@@ -378,7 +383,7 @@ class SpaceSyncReceiver:
 
     def start(self) -> None:
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
-        if self._thread and self._thread.is_alive():
+        if self.running:
             return
         self._stop_event.clear()
         self.failure = None
@@ -392,14 +397,17 @@ class SpaceSyncReceiver:
                     f"{STATE_DIR}/receiver.lock", "r+b", internal=True
                 )
             fcntl.flock(self._root_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._rx_sock.bind((self.bind_host, self.bind_port))
+            if self._shared_socket is not None:
+                self._rx_sock = self._shared_socket
+            else:
+                self._rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self._rx_sock.bind((self.bind_host, self.bind_port))
             self.bind_port = self._rx_sock.getsockname()[1]
             self._load_journal()
         except BaseException:
-            if self._rx_sock is not None:
+            if self._rx_sock is not None and self._shared_socket is None:
                 self._rx_sock.close()
-                self._rx_sock = None
+            self._rx_sock = None
             if self._root_lock is not None:
                 self._root_lock.close()
                 self._root_lock = None
@@ -432,14 +440,18 @@ class SpaceSyncReceiver:
             self.config.pre_metadata_max_pending_transfers,
             self.config.pre_metadata_ttl_s,
         )
-        self._thread = threading.Thread(target=lambda: self._supervise(self.run), daemon=True)
+        if self._shared_socket is None:
+            self._thread = threading.Thread(target=lambda: self._supervise(self.run), daemon=True)
         self._existing_thread = threading.Thread(
             target=lambda: self._supervise(self._run_existing_file_worker),
             name="ssync-existing-file-worker",
             daemon=True,
         )
         self._existing_thread.start()
-        self._thread.start()
+        if self._thread is not None:
+            self._thread.start()
+        else:
+            self._started_shared = True
         self._maintenance_thread = threading.Thread(
             target=lambda: self._supervise(self._run_maintenance_loop),
             daemon=True,
@@ -451,8 +463,11 @@ class SpaceSyncReceiver:
             daemon=True,
         )
         self._finalize_thread.start()
-        self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._tx_sock.setblocking(False)
+        if self._shared_socket is not None:
+            self._tx_sock = self._shared_socket
+        else:
+            self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._tx_sock.setblocking(False)
         self._send_thread = threading.Thread(
             target=lambda: self._supervise(self._run_send_worker),
             name="ssync-send-worker",
@@ -466,6 +481,39 @@ class SpaceSyncReceiver:
                 daemon=True,
             )
             self._repair_timer_thread.start()
+
+    @property
+    def running(self) -> bool:
+        if self._shared_socket is not None:
+            return self._started_shared and not self._stop_event.is_set()
+        return self._thread is not None and self._thread.is_alive()
+
+    def handle_datagram(self, raw: bytes, source_addr: tuple[str, int]) -> None:
+        """Apply one datagram read by the node endpoint that owns the socket."""
+        sock = self._rx_sock
+        if sock is None or self._stop_event.is_set():
+            return
+        try:
+            frame = decode_frame(raw)
+        except ValueError:
+            return
+        if frame.frame_type is None:
+            return
+        try:
+            self._handle_frame(sock, frame.frame_type, frame.payload, source_addr)
+        except (ValueError, OSError, OverflowError):
+            self.rejected_packets += 1
+            LOGGER.debug("datagram rejected", exc_info=True)
+
+    def idle(self) -> None:
+        """Called by the endpoint when no datagram arrived for a short while."""
+        sock = self._rx_sock
+        if sock is None or self._stop_event.is_set():
+            return
+        try:
+            self._tick_periodic_repairs(sock)
+        except OSError:
+            LOGGER.warning("receiver I/O maintenance will retry", exc_info=True)
 
     def _supervise(self, worker: Callable[[], None]) -> None:
         try:
@@ -489,12 +537,12 @@ class SpaceSyncReceiver:
             self._repair_timer_thread.join(timeout=2.0)
         if self._send_thread:
             self._send_thread.join(timeout=2.0)
-        if self._tx_sock is not None:
+        if self._tx_sock is not None and self._shared_socket is None:
             try:
                 self._tx_sock.close()
             except OSError:
                 pass
-            self._tx_sock = None
+        self._tx_sock = None
         try:
             with self._lock:
                 for transfer in self._transfers.values():
@@ -510,12 +558,13 @@ class SpaceSyncReceiver:
             except OSError:
                 pass
             self._monitor_ipc_send_sock = None
-        if self._rx_sock is not None:
+        if self._rx_sock is not None and self._shared_socket is None:
             self._rx_sock.close()
-            self._rx_sock = None
+        self._rx_sock = None
         if self._root_lock is not None:
             self._root_lock.close()
             self._root_lock = None
+        self._started_shared = False
         LOGGER.info("receiver stopped bind=%s:%d", self.bind_host, self.bind_port)
 
     def run(self) -> None:

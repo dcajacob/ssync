@@ -160,7 +160,13 @@ class SenderSession:
         host: str,
         port: int,
         stop_requested: Callable[[], bool] | None = None,
+        *,
+        shared_socket: socket.socket | None = None,
+        on_close: Callable[[SenderSession], None] | None = None,
     ) -> None:
+        """With ``shared_socket``, a node endpoint owns the socket and feeds this
+        session its peer's frames through ``handle_datagram``; feedback then
+        returns to the endpoint's own port and no reply port is advertised."""
         self.sender, self.config = sender, sender.config
         if not 1 <= self.config.chunk_size <= 65475:
             raise ValueError("chunk_size must be between 1 and 65475")
@@ -191,11 +197,18 @@ class SenderSession:
         self.live: dict[bytes, TransferHandle] = {}
         self.paths: set[str] = set()
         self._path_versions: dict[str, bytes] = {}
-        self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.tx.settimeout(0.05)
-        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.rx.bind(("", 0))
-        self.rx.settimeout(0.05)
+        self._shared = shared_socket is not None
+        self._on_close = on_close
+        self._finished = False
+        self.rx: socket.socket | None = None
+        if shared_socket is not None:
+            self.tx = shared_socket
+        else:
+            self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.tx.settimeout(0.05)
+            self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.rx.bind(("", 0))
+            self.rx.settimeout(0.05)
         if self.config.max_live_files <= 0 or self.config.max_live_bytes <= 0:
             raise ValueError("sender session resource limits must be positive")
         self.scheduler = DataScheduler(self.config.repair_policy, self.config.repair_share)
@@ -206,10 +219,11 @@ class SenderSession:
         self._repair_context: TransferHandle | None = None
         self._quantum = 0
         self._closed = False
-        self._threads = [
-            threading.Thread(target=self._receive, name="ssync-feedback", daemon=True),
-            threading.Thread(target=self._write, name="ssync-data", daemon=True),
-        ]
+        self._threads = [threading.Thread(target=self._write, name="ssync-data", daemon=True)]
+        if self.rx is not None:
+            self._threads.append(
+                threading.Thread(target=self._receive, name="ssync-feedback", daemon=True)
+            )
         for thread in self._threads:
             thread.start()
 
@@ -256,7 +270,9 @@ class SenderSession:
                 raise ValueError("previously sent frontier must be within the file")
             if total > 0xFFFFFFFF:
                 raise ValueError("file has too many chunks for the wire format")
-            metadata = {int(MetadataType.REPLY_PORT): self.rx.getsockname()[1].to_bytes(2, "big")}
+            metadata: dict[int, bytes] = {}
+            if self.rx is not None:
+                metadata[int(MetadataType.REPLY_PORT)] = self.rx.getsockname()[1].to_bytes(2, "big")
             if 0 <= stat.st_mtime_ns < 2**64:
                 metadata[int(MetadataType.SOURCE_MTIME_NS)] = stat.st_mtime_ns.to_bytes(8, "big")
             manifest = TransferManifest(
@@ -436,7 +452,7 @@ class SenderSession:
         return [h.wait() for h in list(self.handles)]
 
     def close(self, *, cancel: bool = False) -> None:
-        if self.rx.fileno() < 0:
+        if self._finished:
             return
         if cancel:
             with self.cv:
@@ -450,8 +466,18 @@ class SenderSession:
         self.cancelled.set()
         for thread in self._threads:
             thread.join()
-        self.rx.close()
-        self.tx.close()
+        self._finished = True
+        if self.rx is not None:
+            self.rx.close()
+        if not self._shared:
+            self.tx.close()
+        if self._on_close is not None:
+            self._on_close(self)
+
+    @property
+    def feedback_port(self) -> int:
+        """The local port the peer's feedback should be sent to."""
+        return int((self.rx or self.tx).getsockname()[1])
 
     @property
     def feedback_expected(self) -> bool:
@@ -572,6 +598,7 @@ class SenderSession:
         self.cv.notify_all()
 
     def _receive(self) -> None:
+        assert self.rx is not None
         while not self.cancelled.is_set():
             with self.cv:
                 self._tick_uplink(time.monotonic())
@@ -581,82 +608,82 @@ class SenderSession:
                 continue
             except OSError:
                 return
-            if addr[0] != self.destination[0]:
-                continue
-            try:
-                frame = decode_frame(raw)
-                status = (
-                    try_decode_status(frame.payload)
-                    if frame.frame_type == FrameType.STATUS
-                    else None
+            self.handle_datagram(raw, addr)
+
+    def handle_datagram(self, raw: bytes, addr: tuple[str, int]) -> None:
+        """Apply one datagram from the peer: feedback, a refusal, or a beacon."""
+        if addr[0] != self.destination[0]:
+            return
+        try:
+            frame = decode_frame(raw)
+            status = (
+                try_decode_status(frame.payload) if frame.frame_type == FrameType.STATUS else None
+            )
+            tid = status.transfer_id if status else None
+            if frame.frame_type == FrameType.BEACON:
+                role, tid, _age = decode_beacon(frame.payload)
+                if role != BeaconRole.RECEIVER:
+                    return
+        except ValueError:
+            return
+        with self.cv:
+            h = self.live.get(tid) if tid is not None else None
+            if not (self.config.enable_feedback or self.config.auto_feedback_discovery) or (
+                status is not None
+                and status.kind not in {StatusKind.TRANSFER, StatusKind.REQUEST_RESULT}
+            ):
+                return
+            if h is None and tid not in self._recent_ids:
+                return
+            now = time.monotonic()
+            self.uplink.received(now)
+            if h is None or h.result is not None:
+                return
+            h.last_activity_s = h.last_feedback_s = now
+            if self.config.auto_feedback_discovery and status is not None:
+                h.feedback_active = True
+                self._auto_feedback_active = True
+                self.sender._remember_feedback(self.destination, True, h.last_activity_s)
+            if status is None:
+                return
+            if status.kind == StatusKind.REQUEST_RESULT:
+                self._refused(h, status.result)
+                return
+            # Defer cleanup to writer, which may currently be pacing/reading this file.
+            if status.state in {TransferState.COMPLETE, TransferState.HASH_MISMATCH}:
+                h.result = SendResult(
+                    h.manifest.transfer_id.hex(),
+                    h.manifest.total_chunks,
+                    completed=status.state == TransferState.COMPLETE,
+                    outcome="verified_complete"
+                    if status.state == TransferState.COMPLETE
+                    else "hash_mismatch",
                 )
-                tid = status.transfer_id if status else None
-                if frame.frame_type == FrameType.BEACON:
-                    role, tid, _age = decode_beacon(frame.payload)
-                    if role != BeaconRole.RECEIVER:
-                        continue
-            except ValueError:
-                continue
-            with self.cv:
-                h = self.live.get(tid) if tid is not None else None
-                if not (self.config.enable_feedback or self.config.auto_feedback_discovery) or (
-                    status is not None
-                    and status.kind not in {StatusKind.TRANSFER, StatusKind.REQUEST_RESULT}
+                h.cancel_event.set()
+                h.repair_cancel_event.set()
+                h.repeat_cancel_event.set()
+            elif (
+                status.state == TransferState.INCOMPLETE
+                and status.missing_ranges
+                and not h.stop_repairs
+                and self.uplink.outage_since_s is None
+            ):
+                # Clamp now, before claiming: a request never gains speculative future work.
+                frontier = max(h.cursor, h.repair_frontier)
+                ranges = [
+                    (max(0, a), min(b, frontier))
+                    for a, b in merge_ranges(status.missing_ranges)
+                    if min(b, frontier) > max(0, a)
+                ]
+                if (
+                    ranges
+                    and sum(len(x.requests) for x in self.live.values())
+                    < self.config.repair_queue_max_pending_requests
+                    and h.dedup.admit(ranges, h.last_activity_s)
                 ):
-                    continue
-                if h is None and tid not in self._recent_ids:
-                    continue
-                now = time.monotonic()
-                self.uplink.received(now)
-                if h is None or h.result is not None:
-                    continue
-                h.last_activity_s = h.last_feedback_s = now
-                if self.config.auto_feedback_discovery and status is not None:
-                    h.feedback_active = True
-                    self._auto_feedback_active = True
-                    self.sender._remember_feedback(self.destination, True, h.last_activity_s)
-                if status is None:
-                    continue
-                if status.kind == StatusKind.REQUEST_RESULT:
-                    self._refused(h, status.result)
-                    continue
-                # Defer cleanup to writer, which may currently be pacing/reading this file.
-                if status.state in {TransferState.COMPLETE, TransferState.HASH_MISMATCH}:
-                    h.result = SendResult(
-                        h.manifest.transfer_id.hex(),
-                        h.manifest.total_chunks,
-                        completed=status.state == TransferState.COMPLETE,
-                        outcome="verified_complete"
-                        if status.state == TransferState.COMPLETE
-                        else "hash_mismatch",
-                    )
-                    h.cancel_event.set()
-                    h.repair_cancel_event.set()
-                    h.repeat_cancel_event.set()
-                elif (
-                    status.state == TransferState.INCOMPLETE
-                    and status.missing_ranges
-                    and not h.stop_repairs
-                    and self.uplink.outage_since_s is None
-                ):
-                    # Clamp now, before claiming: a request never gains speculative future work.
-                    frontier = max(h.cursor, h.repair_frontier)
-                    ranges = [
-                        (max(0, a), min(b, frontier))
-                        for a, b in merge_ranges(status.missing_ranges)
-                        if min(b, frontier) > max(0, a)
-                    ]
-                    if (
-                        ranges
-                        and sum(len(x.requests) for x in self.live.values())
-                        < self.config.repair_queue_max_pending_requests
-                        and h.dedup.admit(ranges, h.last_activity_s)
-                    ):
-                        indexes = iter(iter_range_chunks(ranges, frontier))
-                        h.requests.append(
-                            _Request(ranges, indexes, next(indexes), h.last_activity_s)
-                        )
-                self.cv.notify_all()
+                    indexes = iter(iter_range_chunks(ranges, frontier))
+                    h.requests.append(_Request(ranges, indexes, next(indexes), h.last_activity_s))
+            self.cv.notify_all()
 
     def _refused(self, h: TransferHandle, result: ResultCode | None) -> None:
         """End a transfer the receiver will not take; BUSY only means not yet."""
