@@ -8,6 +8,15 @@
 # log_level = "WARNING"
 
 [send]
+streaming_repairs = true
+# On a feedback link, retain/replay files after prolonged uplink loss.
+adaptive_feedback = true
+uplink_loss_timeout_s = 5.0
+uplink_repeat_after_s = 30.0
+uplink_recovery_hold_s = 2.0
+uplink_max_repeat_passes = 3 # Replays per file per outage; 0 means no limit
+repair_policy = "priority"
+repair_share = 0.10 # Used only by the weighted policy
 dest_host = "127.0.0.1"
 dest_port = 9000
 chunk_size = 1200
@@ -23,7 +32,7 @@ inter_packet_delay_s = 0.0
 max_data_rate_bps = 0
 midstream_repair_max_rounds_per_poll = 1
 midstream_repair_max_chunks_per_poll = 512
-repair_duplicate_suppression_s = 0.2
+repair_duplicate_suppression_s = 1.0
 repair_queue_max_pending_requests = 1024
 repair_worker_max_chunks_per_burst = 256
 initial_pass_repair_max_chunks_per_burst = 16
@@ -31,13 +40,14 @@ repair_worker_poll_interval_s = 0.01
 beacon_interval_s = 1.0
 periodic_metadata_interval_s = 10.0
 periodic_metadata_every_n_chunks = 0
-revisit_incomplete_passes = 2
+revisit_incomplete_passes = 0
 revisit_max_rounds_per_pass = 8
 primary_feedback_max_rounds = 0
 primary_feedback_max_seconds = 0.0
 json_output = false
 
 [receive]
+streaming_repairs = true
 bind_host = "127.0.0.1"
 bind_port = 9000
 output_dir = "./received"
@@ -55,7 +65,9 @@ leading_hole_min_span_chunks = 2048
 leading_hole_boost_multiplier = 4
 leading_hole_max_repair_chunks_per_request = 2048
 repair_request_cooldown_s = 0.2
+# Initial fallback; measured delay and jitter adapt subsequent pipelined retries.
 repair_request_inflight_timeout_s = 1.5
+adaptive_repair_timeout = true
 transfer_inactivity_timeout_s = 10.0
 socket_rcvbuf_bytes = 8388608
 journal_flush_interval_s = 0.5
@@ -67,6 +79,15 @@ pre_metadata_max_pending_transfers = 128
 pre_metadata_ttl_s = 30.0
 
 [sync]
+streaming_repairs = true
+# On a feedback link, retain/replay files after prolonged uplink loss.
+adaptive_feedback = true
+uplink_loss_timeout_s = 5.0
+uplink_repeat_after_s = 30.0
+uplink_recovery_hold_s = 2.0
+uplink_max_repeat_passes = 3 # Replays per file per outage; 0 means no limit
+repair_policy = "priority"
+repair_share = 0.10 # Used only by the weighted policy
 destinations = []
 recursive = false
 dry_run = false
@@ -90,7 +111,7 @@ inter_packet_delay_s = 0.0
 max_data_rate_bps = 0
 midstream_repair_max_rounds_per_poll = 1
 midstream_repair_max_chunks_per_poll = 512
-repair_duplicate_suppression_s = 0.2
+repair_duplicate_suppression_s = 1.0
 repair_queue_max_pending_requests = 1024
 repair_worker_max_chunks_per_burst = 256
 initial_pass_repair_max_chunks_per_burst = 16
@@ -98,15 +119,16 @@ repair_worker_poll_interval_s = 0.01
 beacon_interval_s = 1.0
 periodic_metadata_interval_s = 10.0
 periodic_metadata_every_n_chunks = 0
-revisit_incomplete_passes = 2
+revisit_incomplete_passes = 0
 revisit_max_rounds_per_pass = 8
-primary_feedback_max_rounds = 64
-primary_feedback_max_seconds = 8.0
+primary_feedback_max_rounds = 0
+primary_feedback_max_seconds = 0.0
 state_file = ".ssync-open-loop-state.json"
 open_loop_max_rounds = 10
 json_output = false
 
 [server]
+streaming_repairs = true
 bind_host = "127.0.0.1"
 bind_port = 9000
 root_dir = "./received"
@@ -124,7 +146,9 @@ leading_hole_min_span_chunks = 2048
 leading_hole_boost_multiplier = 4
 leading_hole_max_repair_chunks_per_request = 2048
 repair_request_cooldown_s = 0.2
+# Initial fallback; measured delay and jitter adapt subsequent pipelined retries.
 repair_request_inflight_timeout_s = 1.5
+adaptive_repair_timeout = true
 transfer_inactivity_timeout_s = 10.0
 socket_rcvbuf_bytes = 8388608
 journal_flush_interval_s = 0.5

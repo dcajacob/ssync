@@ -258,6 +258,7 @@ def test_empty_feedback_transfer_does_not_claim_delivery(
     source.touch()
     sender = SpaceSyncSender(
         SenderConfig(
+            transfer_silence_timeout_s=0.1,
             enable_feedback=True,
             auto_feedback_discovery=False,
             feedback_wait_s=0.02,
@@ -269,15 +270,31 @@ def test_empty_feedback_transfer_does_not_claim_delivery(
     assert result.outcome == "incomplete"
 
 
+@pytest.mark.parametrize("streaming", [False, True])
 def test_permission_error_fails_batch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    streaming: bool,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     source = tmp_path / "file"
     source.write_bytes(b"data")
-    monkeypatch.setattr(SpaceSyncSender, "send_file", Mock(side_effect=PermissionError("denied")))
+    from ssync.space_sync.sender_session import SenderSession
+
+    owner = SenderSession if streaming else SpaceSyncSender
+    method = "submit" if streaming else "send_file"
+    monkeypatch.setattr(owner, method, Mock(side_effect=PermissionError("denied")))
     args = cli._build_rsync_parser().parse_args(
-        [str(source), "127.0.0.1:file", "--no-feedback", "--open-loop-max-rounds", "1", "--json"]
+        [
+            "--streaming-repairs" if streaming else "--no-streaming-repairs",
+            str(source),
+            "127.0.0.1:file",
+            "--no-feedback",
+            "--open-loop-max-rounds",
+            "1",
+            "--json",
+        ]
     )
     assert cli._run_sync(args) == 1
     summary = json.loads(capsys.readouterr().out)["summary"]
@@ -485,10 +502,9 @@ def test_repair_rate_wait_can_be_stopped() -> None:
     sender = SpaceSyncSender(SenderConfig(max_data_rate_bps=1))
     event = threading.Event()
     worker = threading.Thread(
-        target=lambda: sender._apply_rate_limit(
-            paced_start_s=time.monotonic(),
-            paced_data_bytes=0,
-            just_sent_bytes=100,
+        target=lambda: sender._pace_data(
+            ADDR,
+            100,
             stop_event=event,
         )
     )

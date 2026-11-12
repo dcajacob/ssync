@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import time
 from collections import deque
 from pathlib import Path
 
 import pytest
-from textual.widgets import DataTable, Static
+from textual.widgets import Button, DataTable, Static
 
 from ssync.space_sync.monitor import (
     _FILE_COLUMN_WIDTH,
@@ -16,13 +17,12 @@ from ssync.space_sync.monitor import (
     TransferSnapshot,
     _autoselect_active_transfer_index,
     _autoselect_new_transfer_index,
-    _build_hole_map,
-    _build_hole_map_2d,
     _estimate_overall_mode,
     _estimate_transfer_mode,
     _format_transfer_file_name,
     _merge_monitor_ipc_events,
     _read_transfer_snapshots,
+    _repair_window_label,
     _stabilize_overall_mode,
 )
 
@@ -59,7 +59,8 @@ def test_read_transfer_snapshots_parses_ranges(tmp_path: Path) -> None:
     assert snapshot.received_chunks == 4
     assert snapshot.range_count == 2
     assert snapshot.received_ranges == [(0, 2), (4, 6)]
-    assert snapshot.stream_cursor_chunk == 1
+    assert snapshot.stream_cursor_chunk == 3
+    assert snapshot.arrival_cursor_chunk == 1
     assert snapshot.last_beacon_tx_s == 0.0
     assert snapshot.last_beacon_rx_s == 0.0
 
@@ -97,40 +98,6 @@ def test_read_transfer_snapshots_parses_beacon_timestamps(tmp_path: Path) -> Non
     assert snapshot.transfer_id_hex == "beacon123"
     assert snapshot.last_beacon_tx_s == 12.5
     assert snapshot.last_beacon_rx_s == 13.25
-
-
-def test_build_hole_map_shows_filled_and_holes() -> None:
-    snapshot = TransferSnapshot(
-        transfer_id_hex="id",
-        file_name="f.bin",
-        file_size=1024,
-        total_chunks=16,
-        chunk_size=64,
-        received_chunks=8,
-        range_count=1,
-        received_ranges=[(0, 8)],
-        stream_cursor_chunk=8,
-    )
-    hole_map = _build_hole_map(snapshot, width=16)
-    plain = hole_map.plain
-    assert "█" in plain
-    assert "·" in plain
-
-
-def test_build_hole_map_2d_shows_cursor() -> None:
-    snapshot = TransferSnapshot(
-        transfer_id_hex="id",
-        file_name="f.bin",
-        file_size=2048,
-        total_chunks=32,
-        chunk_size=64,
-        received_chunks=16,
-        range_count=1,
-        received_ranges=[(0, 16)],
-        stream_cursor_chunk=16,
-    )
-    hole_map = _build_hole_map_2d(snapshot, width=8, height=4)
-    assert "▣" in hole_map.plain
 
 
 def test_estimate_transfer_mode_detects_feedback_backfill() -> None:
@@ -379,6 +346,46 @@ def test_merge_monitor_ipc_beacon_event_updates_snapshot() -> None:
     assert merged[0].last_beacon_rx_s == 42.0
 
 
+def test_monitor_merges_live_adaptive_window_updates() -> None:
+    snapshots = _merge_monitor_ipc_events(
+        [],
+        [
+            {
+                "type": "transfer_update",
+                "transfer_id_hex": "window",
+                "repair_window_batches": 15,
+                "repair_window_chunks": 2190,
+                "repair_window_rtt_s": 0.665,
+                "adaptive_repair_window": True,
+                "repair_retry_timeout_s": 0.75,
+                "adaptive_repair_timeout": True,
+            }
+        ],
+    )
+    assert snapshots[0].repair_window_batches == 15
+    assert snapshots[0].repair_window_chunks == 2190
+    assert snapshots[0].adaptive_repair_window
+    assert snapshots[0].repair_retry_timeout_s == 0.75
+    assert "retry auto 750ms" in _repair_window_label(snapshots[0])
+    _merge_monitor_ipc_events(
+        snapshots,
+        [
+            {
+                "type": "transfer_update",
+                "transfer_id_hex": "window",
+                "repair_window_batches": 2,
+                "repair_window_chunks": 292,
+                "repair_window_rtt_s": 0.1,
+                "repair_retry_timeout_s": 0.2,
+            }
+        ],
+    )
+    assert snapshots[0].repair_window_batches == 2
+    assert snapshots[0].repair_window_chunks == 292
+    assert snapshots[0].repair_window_rtt_s == 0.1
+    assert "retry auto 200ms" in _repair_window_label(snapshots[0])
+
+
 def test_reset_baseline_prevents_pre_reset_repairs_from_resurrecting() -> None:
     """After pressing 'r', pre-reset repairs should not reappear when an
     active transfer completes and retires into cumulative_repairs."""
@@ -500,7 +507,7 @@ def test_merge_monitor_ipc_terminal_event_removes_snapshot() -> None:
     assert merged == []
 
 
-def _write_monitor_journal(output_dir: Path, counts: list[int]) -> None:
+def _write_monitor_journal(output_dir: Path, counts: list[int], total_chunks: int = 16) -> None:
     output_dir.mkdir(exist_ok=True)
     (output_dir / ".ssync-journal.json").write_text(
         json.dumps(
@@ -510,9 +517,9 @@ def _write_monitor_journal(output_dir: Path, counts: list[int]) -> None:
                         "transfer_id_hex": f"id{i}",
                         "manifest": {
                             "file_name": f"file-{i}.bin",
-                            "file_size": 1024,
+                            "file_size": total_chunks * 64,
                             "chunk_size": 64,
-                            "total_chunks": 16,
+                            "total_chunks": total_chunks,
                         },
                         "received_ranges": [[0, count]],
                         "last_chunk_seen": count - 1,
@@ -594,6 +601,144 @@ def test_textual_monitor_reset_and_retirement(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_chunk_bitmap_paging_follow_resize_and_transfer_selection(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [10000], total_chunks=223697)
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.2)
+
+            async def click(selector: str) -> None:
+                app.query_one(selector, Button).scroll_visible(animate=False, immediate=True)
+                await pilot.pause(0.25)  # Buttons ignore clicks during their active animation.
+                assert await pilot.click(selector)
+
+            page = app.chunk_map_page
+            assert page is not None and page.start <= 9999 < page.stop
+            assert app.chunk_map_follow
+            assert "One pixel = one chunk" in str(app.query_one("#detail", Static).render())
+            # Fast IPC counters can be ahead of the exact journal ranges.
+            app.snapshots[0].arrival_cursor_chunk = page.stop + 10
+            app.update_detail()
+            assert app.chunk_map_page is not None
+            assert app.chunk_map_page.start <= 9999 < app.chunk_map_page.stop
+            app.snapshots[0].arrival_cursor_chunk = 9999
+            await click("#chunks-prev")
+            earlier = app.chunk_map_page
+            assert earlier is not None and earlier.number == page.number - 1
+            assert not app.chunk_map_follow
+            _write_monitor_journal(tmp_path, [20000], total_chunks=223697)
+            app.refresh_transfers()
+            assert app.chunk_map_page == earlier  # Live progress doesn't move a held page.
+            await click("#chunks-next")
+            assert app.chunk_map_page is not None
+            assert app.chunk_map_page.number == earlier.number + 1
+            await click("#chunks-follow")
+            assert app.chunk_map_follow
+            assert app.chunk_map_page.start <= 19999 < app.chunk_map_page.stop
+            followed_page = app.chunk_map_page
+            await click("#chunks-follow")
+            assert app.chunk_map_page == followed_page
+            anchor = app.chunk_map_anchor
+            await pilot.resize_terminal(100, 32)
+            await pilot.pause()
+            assert not app.chunk_map_follow
+            assert app.chunk_map_page.start <= anchor < app.chunk_map_page.stop
+            _write_monitor_journal(tmp_path, [20000, 15000], total_chunks=223697)
+            app.refresh_transfers()
+            assert app.snapshots[app.selected_index].transfer_id_hex == "id1"
+            assert app.chunk_map_follow
+            assert app.chunk_map_page.start <= 14999 < app.chunk_map_page.stop
+            _write_monitor_journal(tmp_path, [0], total_chunks=0)
+            app.refresh_transfers()
+            assert "No DATA chunks" in str(app.query_one("#detail", Static).render())
+            for selector in ("#chunks-prev", "#chunks-next", "#chunks-follow"):
+                assert app.query_one(selector, Button).disabled
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("late_terminal", [False, True])
+@pytest.mark.parametrize("reset", [False, True])
+def test_textual_monitor_keeps_final_backfills(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_terminal: bool,
+    reset: bool,
+) -> None:
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr("ssync.space_sync.monitor._drain_monitor_ipc_events", drain)
+
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [5])
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test():
+            if reset:
+                app.action_reset_counters()
+            _write_monitor_journal(tmp_path, [7])
+            app.refresh_transfers()
+            _write_monitor_journal(tmp_path, [])
+            if late_terminal:
+                # Finalizing transfers disappear from the journal before hashing
+                # finishes, so the terminal event can arrive a later refresh.
+                app.refresh_transfers()
+                assert app.cumulative_repairs == (2 if reset else 7)
+            terminal = {
+                "type": "transfer_terminal",
+                "transfer_id_hex": "id0",
+                "backfill_chunks": 9,
+            }
+            events.append(terminal)
+            app.refresh_transfers()
+            assert app.snapshots == []
+            assert app.cumulative_repairs == (4 if reset else 9)
+            # Repeated terminal notifications must not add the total twice,
+            # including after a counter reset.
+            events.append(terminal)
+            app.refresh_transfers()
+            assert app.cumulative_repairs == (4 if reset else 9)
+            app.action_reset_counters()
+            events.append(terminal)
+            app.refresh_transfers()
+            assert app.cumulative_repairs == 0
+
+    asyncio.run(scenario())
+
+
+def test_textual_monitor_counts_backfills_for_transfer_between_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr("ssync.space_sync.monitor._drain_monitor_ipc_events", drain)
+
+    async def scenario() -> None:
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test():
+            events.extend(
+                [
+                    {"type": "transfer_update", "transfer_id_hex": "short", "backfill_chunks": 1},
+                    {"type": "transfer_terminal", "transfer_id_hex": "short", "backfill_chunks": 3},
+                ]
+            )
+            app.refresh_transfers()
+            assert app.snapshots == []
+            assert app.cumulative_repairs == 3
+
+    asyncio.run(scenario())
+
+
 def test_textual_monitor_clear_requires_confirmation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -640,6 +785,417 @@ def test_textual_monitor_clear_failure(tmp_path: Path, monkeypatch: pytest.Monke
     asyncio.run(scenario())
 
 
+def test_clear_waits_for_ack_and_counts_reused_transfer_from_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync.output_dir import acknowledge_clear_request, consume_clear_request
+
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr("ssync.space_sync.monitor._drain_monitor_ipc_events", drain)
+
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [])
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test():
+            app.retired_backfill_by_id["id0"] = 10
+            app.action_clear_received()
+            app.action_clear_received()
+            _write_monitor_journal(tmp_path, [10])
+            events.append(
+                {
+                    "type": "transfer_terminal",
+                    "transfer_id_hex": "id0",
+                    "backfill_chunks": 10,
+                    "ts_s": time.monotonic(),
+                }
+            )
+            app.refresh_transfers()
+            assert not app.snapshots and app.cumulative_repairs == 0
+            assert not app.retired_backfill_by_id
+            assert consume_clear_request(tmp_path)
+            _write_monitor_journal(tmp_path, [])
+            cutoff = time.monotonic()
+            _write_monitor_journal(tmp_path, [1])
+            events.extend(
+                [
+                    {
+                        "type": "transfer_terminal",
+                        "transfer_id_hex": "id0",
+                        "backfill_chunks": 10,
+                        "ts_s": cutoff - 0.01,
+                    },
+                    {
+                        "type": "transfer_update",
+                        "transfer_id_hex": "id0",
+                        "backfill_chunks": 1,
+                        "ts_s": cutoff + 0.01,
+                    },
+                ]
+            )
+            acknowledge_clear_request(tmp_path, cleared_at_s=cutoff)
+            app.refresh_transfers()
+            assert app.active_count == 1
+            assert not app.backfill_baseline_by_id
+            _write_monitor_journal(tmp_path, [])
+            app.refresh_transfers()
+            assert app.cumulative_repairs == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["journal", "acknowledgment", "finish"])
+@pytest.mark.parametrize("origin", ["local", "external"])
+def test_clear_retry_preserves_post_cutoff_terminal_repairs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, origin: str
+) -> None:
+    from unittest.mock import Mock
+
+    from ssync.space_sync import receiver as receiver_module
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.output_dir import write_clear_request
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.types import ReceiverConfig
+
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr("ssync.space_sync.monitor._drain_monitor_ipc_events", drain)
+    receiver = SpaceSyncReceiver("127.0.0.1", 0, ReceiverConfig(tmp_path, enable_feedback=False))
+    monkeypatch.setattr(receiver, "_publish_monitor_event", events.append)
+    receiver._mark_journal_dirty_locked()
+    receiver._flush_journal_locked(force=True)
+    owner = receiver._storage if fault == "journal" else receiver_module
+    operation = {
+        "journal": "write_journal",
+        "acknowledgment": "acknowledge_clear_request",
+        "finish": "finish_clear_request",
+    }[fault]
+    original = getattr(owner, operation)
+    attempts = 0
+
+    def fail_once(*args: object, **kwargs: object) -> object:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("one-shot clear commit error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, operation, fail_once)
+
+    async def scenario() -> None:
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test():
+            if origin == "local":
+                app.action_clear_received()
+                app.action_clear_received()
+            else:
+                write_clear_request(tmp_path)
+            events.append(
+                {
+                    "type": "transfer_terminal",
+                    "transfer_id_hex": "old",
+                    "backfill_chunks": 99,
+                    "ts_s": time.monotonic(),
+                }
+            )
+            receiver._maybe_handle_clear_request()
+            cutoff = receiver._clear_completed_at_s
+            assert receiver._clear_pending and cutoff is not None
+            payload = b"abcdefghijkl"
+            manifest = TransferManifest.from_bytes(
+                raw=payload, file_name="after/file.bin", chunk_size=4
+            )
+            receiver._prepare_transfer(Mock(), manifest, ("127.0.0.1", 12345))
+            for index in (2, 0, 1):
+                receiver._accept_data(
+                    Mock(), manifest.transfer_id, index, payload[index * 4 : index * 4 + 4]
+                )
+            terminal = events[-1]
+            assert terminal["type"] == "transfer_terminal"
+            assert terminal["backfill_chunks"] == 2
+            assert float(terminal["ts_s"]) > cutoff  # type: ignore[arg-type]
+            app.refresh_transfers()
+            assert app.cumulative_repairs == 0
+            assert app._pending_clear_terminal_events
+            receiver._clear_retry_after_s = 0
+            receiver._maybe_handle_clear_request()
+            app.refresh_transfers()
+            assert app.completed_count == 1 and app.cumulative_repairs == 2
+            assert not app._pending_clear_terminal_events
+            app.refresh_transfers()
+            assert app.cumulative_repairs == 2
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        receiver.stop()
+
+
+def test_clear_retry_filters_buffered_totals_against_the_newest_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync.output_dir import (
+        acknowledge_clear_request,
+        finish_clear_request,
+        read_clear_request,
+        write_clear_request,
+    )
+
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr("ssync.space_sync.monitor._drain_monitor_ipc_events", drain)
+
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [])
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test():
+            app.action_clear_received()
+            app.action_clear_received()
+            first = read_clear_request(tmp_path)
+            assert first is not None
+            acknowledge_clear_request(tmp_path, generation=first)
+            events.append(
+                {
+                    "type": "transfer_terminal",
+                    "transfer_id_hex": "reused",
+                    "backfill_chunks": 10,
+                    "ts_s": time.monotonic(),
+                }
+            )
+            app.refresh_transfers()  # Finish is retrying for the first clear.
+            write_clear_request(tmp_path)
+            second = read_clear_request(tmp_path)
+            assert second is not None and second != first
+            assert not finish_clear_request(tmp_path, first)
+            acknowledge_clear_request(tmp_path, generation=second)
+            events.append(
+                {
+                    "type": "transfer_terminal",
+                    "transfer_id_hex": "reused",
+                    "backfill_chunks": 2,
+                    "ts_s": time.monotonic(),
+                }
+            )
+            app.refresh_transfers()  # The second ack must preserve buffered events.
+            assert app.cumulative_repairs == 0
+            assert finish_clear_request(tmp_path, second)
+            app.refresh_transfers()
+            assert app.cumulative_repairs == 2
+            assert app.retired_backfill_by_id == {"reused": 2}
+
+    asyncio.run(scenario())
+
+
+def test_pending_clear_terminal_buffer_is_bounded_and_ignores_progress_floods(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync.output_dir import (
+        acknowledge_clear_request,
+        finish_clear_request,
+        read_clear_request,
+    )
+
+    monkeypatch.setattr("ssync.space_sync.monitor._PENDING_CLEAR_TERMINAL_LIMIT", 2)
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr("ssync.space_sync.monitor._drain_monitor_ipc_events", drain)
+
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [])
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test():
+            app.action_clear_received()
+            app.action_clear_received()
+            generation = read_clear_request(tmp_path)
+            assert generation is not None
+            cutoff = time.monotonic()
+            for index in range(2):
+                events.append(
+                    {
+                        "type": "transfer_terminal",
+                        "transfer_id_hex": f"after-{index}",
+                        "backfill_chunks": index + 2,
+                        "ts_s": time.monotonic(),
+                    }
+                )
+                events.extend({"type": "transfer_update"} for _ in range(2048))
+                app.refresh_transfers()
+            assert len(app._pending_clear_terminal_events) == 2
+            assert app._pending_clear_terminal_events.maxlen == 2
+            acknowledge_clear_request(tmp_path, generation=generation, cleared_at_s=cutoff)
+            assert finish_clear_request(tmp_path, generation)
+            app.refresh_transfers()
+            assert app.cumulative_repairs == 5
+
+    asyncio.run(scenario())
+
+
+def test_monitor_ignores_clear_ack_from_a_future_monotonic_clock(tmp_path: Path) -> None:
+    from ssync.space_sync.output_dir import acknowledge_clear_request, clear_acknowledged_at
+
+    acknowledge_clear_request(tmp_path, cleared_at_s=time.monotonic() + 3600)
+    assert clear_acknowledged_at(tmp_path) == 0
+    assert MonitorApp(tmp_path)._last_clear_ack_s == 0
+
+
+@pytest.mark.parametrize("initial_uptime", [100.0, 900.0])
+@pytest.mark.parametrize("wall_time", [-1000.0, 1e12])
+def test_old_boot_ack_never_resets_new_boot_monitor_counters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_uptime: float,
+    wall_time: float,
+) -> None:
+    from types import SimpleNamespace
+
+    from ssync.space_sync import monitor as monitor_module
+    from ssync.space_sync import output_dir as output_module
+
+    uptime = 500.0
+    clock = SimpleNamespace(monotonic=lambda: uptime, time=lambda: wall_time)
+    monkeypatch.setattr(output_module, "time", clock)
+    monkeypatch.setattr(monitor_module, "time", clock)
+    monkeypatch.setattr(output_module, "_BOOT_ID", "old-boot")
+    output_module.acknowledge_clear_request(tmp_path, generation="old")
+    monkeypatch.setattr(output_module, "_BOOT_ID", "new-boot")
+    uptime = initial_uptime
+    app = MonitorApp(tmp_path)
+    monkeypatch.setattr(MonitorApp, "is_running", property(lambda _self: True))
+    monkeypatch.setattr(app, "update_dashboard", lambda: None)
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr(monitor_module, "_drain_monitor_ipc_events", drain)
+    for transfer_id, repairs in (("first", 7), ("second", 2)):
+        events.append(
+            {
+                "type": "transfer_terminal",
+                "transfer_id_hex": transfer_id,
+                "backfill_chunks": repairs,
+                "ts_s": uptime,
+            }
+        )
+        app.refresh_transfers()
+        uptime += 501
+    assert app.cumulative_repairs == 9
+    assert app._last_clear_ack_s == 0
+    assert output_module.clear_acknowledged_at(tmp_path) == 0
+    output_module.acknowledge_clear_request(tmp_path, generation="fresh")
+    app.refresh_transfers()
+    assert app.cumulative_repairs == 0
+    assert app._last_clear_ack_s == uptime
+
+
+@pytest.mark.parametrize("legacy_format", ["float", "generation"])
+@pytest.mark.parametrize("initial_uptime", [100.0, 900.0])
+@pytest.mark.parametrize("modified_at_s", [1000.0, 4000.0])
+def test_legacy_ack_cannot_resurface_after_uptime_or_wall_clock_catches_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_format: str,
+    initial_uptime: float,
+    modified_at_s: float,
+) -> None:
+    from types import SimpleNamespace
+
+    from ssync.space_sync import monitor as monitor_module
+    from ssync.space_sync import output_dir as output_module
+
+    uptime, wall_time = initial_uptime, 3000.0
+    clock = SimpleNamespace(monotonic=lambda: uptime, time=lambda: wall_time)
+    monkeypatch.setattr(output_module, "time", clock)
+    monkeypatch.setattr(monitor_module, "time", clock)
+    monkeypatch.setattr(output_module, "_BOOT_ID", "new-boot")
+    monkeypatch.setattr(output_module, "_BOOT_STARTED_AT_S", 2000.0)
+    state_dir = tmp_path / ".ssync-state"
+    state_dir.mkdir()
+    acknowledgment = state_dir / "clear-complete"
+    acknowledgment.write_text(
+        "500" if legacy_format == "float" else '{"generation":"old","cleared_at_s":500}'
+    )
+    os.utime(acknowledgment, (modified_at_s, modified_at_s))
+    app = MonitorApp(tmp_path)
+    monkeypatch.setattr(MonitorApp, "is_running", property(lambda _self: True))
+    monkeypatch.setattr(app, "update_dashboard", lambda: None)
+    app.cumulative_repairs = 7
+    app.refresh_transfers()
+    assert app.cumulative_repairs == 7
+    uptime, wall_time = max(600.0, initial_uptime + 1), 5000.0
+    app.refresh_transfers()
+    assert app.cumulative_repairs == 7
+    assert app._last_clear_ack_s == 0
+    output_module.acknowledge_clear_request(tmp_path, generation="fresh")
+    app.refresh_transfers()
+    assert app.cumulative_repairs == 0
+    assert app._last_clear_ack_s == uptime
+
+
+def test_clear_completion_preserves_a_newer_request_generation(tmp_path: Path) -> None:
+    from ssync.space_sync.output_dir import (
+        acknowledge_clear_request,
+        clear_acknowledgment,
+        finish_clear_request,
+        read_clear_request,
+        write_clear_request,
+    )
+
+    write_clear_request(tmp_path)
+    first = read_clear_request(tmp_path)
+    assert first is not None
+    cutoff = acknowledge_clear_request(tmp_path, generation=first)
+    write_clear_request(tmp_path)
+    second = read_clear_request(tmp_path)
+    assert second is not None and second != first
+    assert not finish_clear_request(tmp_path, first)
+    assert read_clear_request(tmp_path) == second
+    assert clear_acknowledgment(tmp_path) == (first, cutoff)
+    assert finish_clear_request(tmp_path, second)
+    assert read_clear_request(tmp_path) is None
+
+
+def test_legacy_empty_clear_request_and_float_ack_are_readable(tmp_path: Path) -> None:
+    from ssync.space_sync.output_dir import (
+        clear_acknowledged_at,
+        clear_request_path,
+        finish_clear_request,
+        read_clear_request,
+    )
+
+    request = clear_request_path(tmp_path)
+    request.parent.mkdir()
+    request.touch()
+    generation = read_clear_request(tmp_path)
+    assert generation is not None and read_clear_request(tmp_path) == generation
+    cutoff = time.monotonic()
+    (request.parent / "clear-complete").write_text(str(cutoff))
+    assert clear_acknowledged_at(tmp_path) == cutoff
+    assert finish_clear_request(tmp_path, generation)
+
+
 def test_textual_monitor_ipc_lifecycle(tmp_path: Path) -> None:
     async def scenario() -> None:
         _write_monitor_journal(tmp_path, [1])
@@ -670,3 +1226,121 @@ def test_textual_monitor_ipc_lifecycle(tmp_path: Path) -> None:
             assert path.exists()
 
     asyncio.run(scenario())
+
+
+def test_streaming_shared_credit_and_frontier_are_in_monitor_legend() -> None:
+    from ssync.space_sync.monitor import TransferSnapshot
+
+    snapshot = TransferSnapshot(
+        "id",
+        "a.bin",
+        120000,
+        100,
+        1200,
+        50,
+        2,
+        [(0, 50)],
+        49,
+        repair_window_chunks=146,
+        eligible_frontier=70,
+        shared_repair_pending=100,
+    )
+    label = _repair_window_label(snapshot)
+    assert "shared 100/146" in label
+    assert "eligible < 70" in label
+
+
+def test_follow_cursor_tracks_duplicate_arrivals_before_and_after_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import monitor as monitor_module
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.types import ReceiverConfig
+
+    output = tmp_path / "received"
+    ipc = tmp_path / "monitor.sock"
+    app = MonitorApp(output, refresh_interval_s=60, monitor_ipc_socket=ipc)
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1", 0, ReceiverConfig(output, enable_feedback=False, monitor_ipc_socket=ipc)
+    )
+    chunk = b"original"
+    total = 6000
+    payload = chunk * total
+    manifest = TransferManifest.from_bytes(
+        raw=payload, file_name="repeat.bin", chunk_size=len(chunk)
+    )
+    peer = ("127.0.0.1", 9001)
+
+    async def scenario() -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            async with app.run_test(size=(100, 42)) as pilot:
+                await pilot.pause()
+                receiver._prepare_transfer(sock, manifest, peer)
+                receiver._accept_data(sock, manifest.transfer_id, 0, chunk, peer)
+                receiver._accept_data(sock, manifest.transfer_id, total - 1, chunk, peer)
+                with receiver._lock:
+                    receiver._flush_journal_locked(force=True)
+                app.refresh_transfers()
+                assert app.chunk_map_page is not None
+                assert app.chunk_map_page.start > 0
+
+                # This duplicate moves the cursor back to page one without
+                # growing coverage. The journal still has the old cursor.
+                await asyncio.sleep(0.06)
+                receiver._accept_data(sock, manifest.transfer_id, 0, b"changed!", peer)
+                app.refresh_transfers()
+                assert app.chunk_map_page is not None
+                assert app.chunk_map_page.start == 0
+                assert app.snapshots[0].received_chunks == 2
+                assert app.snapshots[0].stream_cursor_chunk == total - 1
+                app.refresh_transfers()
+                assert app.chunk_map_page is not None
+                assert app.chunk_map_page.start == 0
+                assert app.throughput_bps[manifest.transfer_id.hex()] == 0
+
+                for index in range(1, total - 1):
+                    receiver._accept_data(sock, manifest.transfer_id, index, chunk, peer)
+                app.refresh_transfers()
+                assert not app.snapshots
+                assert app.completed_count == 1
+                backfills = app.cumulative_repairs
+                assert backfills == total - 2
+
+                ongoing = TransferManifest.from_bytes(
+                    raw=b"abcd", file_name="active.bin", chunk_size=2
+                )
+                receiver._prepare_transfer(sock, ongoing, peer)
+                receiver._accept_data(sock, ongoing.transfer_id, 0, b"ab", peer)
+                with receiver._lock:
+                    receiver._flush_journal_locked(force=True)
+                app.refresh_transfers()
+                assert app.snapshots[app.selected_index].file_name == "active.bin"
+                receiver._accept_data(sock, manifest.transfer_id, total - 1, chunk, peer)
+                app.refresh_transfers()
+                assert app.snapshots[app.selected_index].file_name == "active.bin"
+                assert app.active_count == 1
+                app.action_select_transfer(1)
+                assert app.snapshots[app.selected_index].completed_replay
+                assert app.chunk_map_page is not None
+                assert app.chunk_map_page.start > 0
+                await asyncio.sleep(0.06)
+                receiver._accept_data(sock, manifest.transfer_id, 0, chunk, peer)
+                app.refresh_transfers()
+                assert app.chunk_map_page is not None
+                assert app.chunk_map_page.start == 0
+                assert "verified repeat" in str(app.query_one("#detail", Static).render())
+                assert manifest.transfer_id.hex() not in app.throughput_bps
+                assert app.cumulative_repairs == backfills
+                assert (output / "repeat.bin").read_bytes() == payload
+                assert len(receiver.completed_transfers) == 1
+
+                monkeypatch.setattr(monitor_module, "_REPLAY_CURSOR_IDLE_S", 0)
+                app.refresh_transfers()
+                assert [snapshot.file_name for snapshot in app.snapshots] == ["active.bin"]
+                assert app.cumulative_repairs == backfills
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        receiver.stop()

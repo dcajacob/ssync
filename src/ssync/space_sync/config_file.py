@@ -23,6 +23,7 @@ _GLOBAL_KEYS: Final[frozenset[str]] = frozenset({"log_level"})
 
 _RECEIVE_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "streaming_repairs",
         "incomplete_retention_s",
         "max_file_size_bytes",
         "max_active_transfers",
@@ -58,6 +59,14 @@ _RECEIVE_KEYS: Final[frozenset[str]] = frozenset(
 
 _SEND_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "streaming_repairs",
+        "adaptive_feedback",
+        "uplink_loss_timeout_s",
+        "uplink_repeat_after_s",
+        "uplink_recovery_hold_s",
+        "uplink_max_repeat_passes",
+        "repair_policy",
+        "repair_share",
         "dest_host",
         "dest_port",
         "chunk_size",
@@ -98,6 +107,7 @@ _MONITOR_KEYS: Final[frozenset[str]] = frozenset(
 
 _SERVER_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "streaming_repairs",
         "incomplete_retention_s",
         "max_file_size_bytes",
         "max_active_transfers",
@@ -133,6 +143,14 @@ _SERVER_KEYS: Final[frozenset[str]] = frozenset(
 
 _SYNC_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "streaming_repairs",
+        "adaptive_feedback",
+        "uplink_loss_timeout_s",
+        "uplink_repeat_after_s",
+        "uplink_recovery_hold_s",
+        "uplink_max_repeat_passes",
+        "repair_policy",
+        "repair_share",
         "destinations",
         "recursive",
         "dry_run",
@@ -263,6 +281,19 @@ def _coerce_value(key: str, value: object, *, path: Path) -> object:
                 f"Invalid log_level {value!r} in {path}; choices: {sorted(_LOG_LEVEL_CHOICES)}"
             )
         return upper
+    if key == "repair_policy":
+        if not isinstance(value, str) or value not in {"priority", "weighted"}:
+            raise ValueError(f"repair_policy in {path} must be priority or weighted")
+        return value
+    if key == "repair_share":
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or not 0 < value < 1
+        ):
+            raise ValueError(f"repair_share in {path} must be between 0 and 1")
+        return float(value)
     if key == "verbose":
         if isinstance(value, bool):
             return 1 if value else 0

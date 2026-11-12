@@ -31,6 +31,35 @@ def test_parse_destination_valid() -> None:
     assert remote == "dropzone/file.bin"
 
 
+def test_receiver_pipeline_tuning_is_available_for_receive_and_daemon() -> None:
+    receiver = _build_parser().parse_args(["receive", "--repair-pipeline-batches", "1"])
+    daemon = _build_ssyncd_parser().parse_args(["--repair-pipeline-batches", "4"])
+    assert receiver.repair_pipeline_batches == 1
+    assert daemon.repair_pipeline_batches == 4
+    assert _build_parser().parse_args(["receive"]).repair_pipeline_batches == 8
+    fixed = _build_parser().parse_args(["receive", "--no-adaptive-repair-window"])
+    limited = _build_ssyncd_parser().parse_args(["--repair-pipeline-max-batches", "16"])
+    assert fixed.adaptive_repair_window is False
+    assert limited.adaptive_repair_window and limited.repair_pipeline_max_batches == 16
+    assert _build_parser().parse_args(["receive"]).adaptive_repair_timeout
+    assert (
+        not _build_parser()
+        .parse_args(["receive", "--no-adaptive-repair-timeout"])
+        .adaptive_repair_timeout
+    )
+    assert (
+        not _build_ssyncd_parser()
+        .parse_args(["--no-adaptive-repair-timeout"])
+        .adaptive_repair_timeout
+    )
+    assert _build_parser().parse_args(["lab"]).adaptive_repair_timeout
+    assert (
+        not _build_parser()
+        .parse_args(["lab", "--no-adaptive-repair-timeout"])
+        .adaptive_repair_timeout
+    )
+
+
 def test_parse_destination_user_host_valid() -> None:
     host, remote = _parse_destination("dan@127.0.0.1:dropzone/file.bin")
     assert host == "127.0.0.1"
@@ -244,18 +273,18 @@ def test_periodic_metadata_default_is_enabled() -> None:
     assert sync_args.feedback is None
     assert send_args.periodic_metadata_interval_s == pytest.approx(10.0)
     assert sync_args.periodic_metadata_interval_s == pytest.approx(10.0)
-    assert send_args.revisit_incomplete_passes == 2
-    assert send_args.revisit_max_rounds_per_pass == 8
-    assert send_args.primary_feedback_max_rounds == 0
-    assert send_args.primary_feedback_max_seconds == pytest.approx(0.0)
+    assert send_args.revisit_incomplete_passes is None
+    assert send_args.revisit_max_rounds_per_pass is None
+    assert send_args.primary_feedback_max_rounds is None
+    assert send_args.primary_feedback_max_seconds is None
     assert send_args.repair_queue_max_pending_requests == 1024
     assert send_args.repair_worker_max_chunks_per_burst == 256
     assert send_args.initial_pass_repair_max_chunks_per_burst == 16
     assert send_args.repair_worker_poll_interval_s == pytest.approx(0.01)
-    assert sync_args.revisit_incomplete_passes == 2
-    assert sync_args.revisit_max_rounds_per_pass == 8
-    assert sync_args.primary_feedback_max_rounds == 64
-    assert sync_args.primary_feedback_max_seconds == pytest.approx(8.0)
+    assert sync_args.revisit_incomplete_passes is None
+    assert sync_args.revisit_max_rounds_per_pass is None
+    assert sync_args.primary_feedback_max_rounds is None
+    assert sync_args.primary_feedback_max_seconds is None
     assert sync_args.repair_queue_max_pending_requests == 1024
     assert sync_args.repair_worker_max_chunks_per_burst == 256
     assert sync_args.initial_pass_repair_max_chunks_per_burst == 16
@@ -337,9 +366,7 @@ def test_top_level_rsync_parser_supports_options() -> None:
     assert args.paths == ["src", "127.0.0.1:dst"]
 
 
-def test_main_routes_top_level_to_sync(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_main_routes_top_level_to_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def _fake_run_sync(args: Namespace) -> int:
         assert args.paths == ["src", "127.0.0.1:dst"]
         return 0
@@ -363,9 +390,7 @@ def test_main_rejects_sync_subcommand(
     assert "deprecated" in captured.out
 
 
-def test_main_routes_ssyncd_to_server(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_main_routes_ssyncd_to_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def _fake_run_server(args: Namespace) -> int:
         assert args.bind_port == 9012
         return 0
@@ -540,6 +565,7 @@ def test_run_sync_open_loop_uses_persistent_order(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -596,6 +622,7 @@ def test_run_sync_supports_multiple_destinations(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -658,6 +685,7 @@ def test_run_sync_uses_prefetched_checksum_override_when_supported(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -736,6 +764,7 @@ def test_run_sync_feedback_revisits_incomplete_transfers(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -815,6 +844,7 @@ def test_run_sync_revisit_prioritizes_current_then_checks_others(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -891,6 +921,7 @@ def test_run_sync_auto_feedback_transition_stops_open_loop_repeats(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -945,6 +976,7 @@ def test_run_sync_auto_feedback_idle_demotion_resumes_open_loop_repeats(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -1021,6 +1053,7 @@ def test_run_sync_defers_revisits_until_feedback_becomes_active(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -1103,6 +1136,7 @@ def test_run_sync_revisit_no_progress_does_not_consume_pass_budget(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             "-r",
             str(source_dir),
             "127.0.0.1:./",
@@ -1127,6 +1161,7 @@ def test_run_sync_expands_source_wildcards(
     parser = _build_rsync_parser()
     args = parser.parse_args(
         [
+            "--no-streaming-repairs",
             str(tmp_path / "*.bin"),
             "127.0.0.1:incoming/",
             "--dry-run",
@@ -1242,7 +1277,7 @@ def test_config_local_send_chunk_size_applies_to_parser(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
     (tmp_path / ".ssync.toml").write_text(
-        '[send]\nchunk_size = 7777\n',
+        "[send]\nchunk_size = 7777\n",
         encoding="utf-8",
     )
     cfg = load_cli_config_defaults("send")
@@ -1276,9 +1311,7 @@ def test_config_later_file_overrides_earlier(
     assert args.chunk_size == 300
 
 
-def test_config_cli_overrides_toml(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_config_cli_overrides_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
@@ -1306,9 +1339,7 @@ def test_config_unknown_key_in_section_errors(
         load_cli_config_defaults("send")
 
 
-def test_config_unknown_section_errors(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_config_unknown_section_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
@@ -1320,16 +1351,12 @@ def test_config_unknown_section_errors(
         load_cli_config_defaults("send")
 
 
-def test_config_sync_lists_from_toml(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_config_sync_lists_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
     (tmp_path / ".ssync.toml").write_text(
-        '[sync]\ndestinations = ["127.0.0.2:extra/"]\n'
-        'include = ["*.bin"]\n'
-        'exclude = ["*.tmp"]\n',
+        '[sync]\ndestinations = ["127.0.0.2:extra/"]\ninclude = ["*.bin"]\nexclude = ["*.tmp"]\n',
         encoding="utf-8",
     )
     cfg = load_cli_config_defaults("sync")
@@ -1347,9 +1374,7 @@ def test_config_sync_list_cli_values_replace_toml(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
     (tmp_path / ".ssync.toml").write_text(
-        '[sync]\ndestinations = ["127.0.0.2:extra/"]\n'
-        'include = ["*.bin"]\n'
-        'exclude = ["*.tmp"]\n',
+        '[sync]\ndestinations = ["127.0.0.2:extra/"]\ninclude = ["*.bin"]\nexclude = ["*.tmp"]\n',
         encoding="utf-8",
     )
     cfg = load_cli_config_defaults("sync")
@@ -1384,3 +1409,348 @@ def test_main_config_load_error_returns_2(
     exit_code = cli_module.main(["send", "data.bin"])
     assert exit_code == 2
     assert "config error" in capsys.readouterr().err
+
+
+def test_streaming_options_are_available_on_all_endpoints() -> None:
+    parser = _build_parser()
+    for command in (["send", "file.bin"], ["receive"], ["server"], ["ssyncd"], ["lab"]):
+        args = parser.parse_args([*command, "--streaming-repairs"])
+        assert args.streaming_repairs is True
+        args = parser.parse_args([*command, "--no-streaming-repairs"])
+        assert args.streaming_repairs is False
+    sync = _build_rsync_parser().parse_args(
+        [
+            "--streaming-repairs",
+            "--repair-policy",
+            "weighted",
+            "--repair-share",
+            ".05",
+            "source",
+            "127.0.0.1:target",
+        ]
+    )
+    assert sync.repair_policy == "weighted" and sync.repair_share == 0.05
+
+
+def test_config_streaming_policy_and_explicit_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import config_file
+    from ssync.space_sync.cli import _resolve_sender_limits
+
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[sync]\nstreaming_repairs = true\nrepair_policy = "weighted"\n'
+        "repair_share = 0.05\nprimary_feedback_max_seconds = 3.0\n"
+    )
+    monkeypatch.setattr(config_file, "_config_file_paths", lambda: [config])
+    defaults = config_file.load_cli_config_defaults("sync")
+    args = _build_rsync_parser(defaults).parse_args(["source", "127.0.0.1:out"])
+    _resolve_sender_limits(args, sync=True)
+    assert args.streaming_repairs and args.repair_policy == "weighted"
+    assert args.repair_share == 0.05 and args.primary_feedback_max_seconds == 3.0
+    for value in ('"random"', "false"):
+        config.write_text(f"[sync]\nrepair_policy = {value}\n")
+        with pytest.raises(ValueError, match="repair_policy"):
+            config_file.load_cli_config_defaults("sync")
+    config.write_text("[sync]\nrepair_share = 1.0\n")
+    with pytest.raises(ValueError, match="repair_share"):
+        config_file.load_cli_config_defaults("sync")
+
+
+@pytest.mark.parametrize("revisits", [0, 1, 2])
+@pytest.mark.parametrize("drop_every", [0, 2])
+def test_open_loop_sync_reaps_terminal_handles_with_fallback_enabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    revisits: int,
+    drop_every: int,
+) -> None:
+    import json
+    import socket
+    from typing import Any
+
+    from ssync.space_sync.sender_session import SenderSession, TransferHandle
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 12_000)
+    retained = []
+    original_submit = SenderSession.submit
+
+    def submit(session: SenderSession, *args: Any, **kwargs: Any) -> TransferHandle:
+        handle = original_submit(session, *args, **kwargs)
+        retained.append(len(session.handles))
+        return handle
+
+    monkeypatch.setattr(SenderSession, "submit", submit)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+        sink.bind(("127.0.0.1", 0))
+        args = _build_rsync_parser().parse_args(
+            [
+                str(source),
+                "127.0.0.1:target/",
+                "--streaming-repairs",
+                "--no-feedback",
+                "--open-loop-max-rounds",
+                "30",
+                "--revisit-incomplete-passes",
+                str(revisits),
+                "--drop-every-nth-data",
+                str(drop_every),
+                "--state-file",
+                str(tmp_path / "state"),
+                "--dest-port",
+                str(sink.getsockname()[1]),
+                "--json",
+            ]
+        )
+        assert cli_module._run_sync(args) == (1 if drop_every else 0)
+    report = json.loads(capsys.readouterr().out)
+    assert max(retained) <= 3
+    assert len(report["results"]) == 30
+    assert report["summary"]["incomplete"] == (30 if drop_every else 0)
+    assert report["summary"]["sent"] == (0 if drop_every else 30)
+
+
+def test_streaming_sync_keeps_incomplete_handles_for_requested_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.types import ReceiverConfig
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 12_000)
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1",
+        0,
+        ReceiverConfig(
+            tmp_path / "received",
+            enable_feedback=True,
+            periodic_repair_request_s=0.02,
+            max_repair_chunks_per_request=1,
+            repair_pipeline_batches=1,
+            adaptive_repair_window=False,
+        ),
+    )
+    receiver.start()
+    try:
+        args = _build_rsync_parser().parse_args(
+            [
+                str(source),
+                "127.0.0.1:target/",
+                "--streaming-repairs",
+                "--feedback",
+                "--drop-every-nth-data",
+                "2",
+                "--max-repair-rounds",
+                "1",
+                "--feedback-wait-s",
+                "0.04",
+                "--max-feedback-idle-timeouts",
+                "2",
+                "--revisit-incomplete-passes",
+                "1",
+                "--revisit-max-rounds-per-pass",
+                "8",
+                "--state-file",
+                str(tmp_path / "state"),
+                "--dest-port",
+                str(receiver.bind_port),
+                "--json",
+            ]
+        )
+        assert cli_module._run_sync(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["summary"]["sent"] == 1 and report["summary"]["incomplete"] == 0
+        assert report["results"][0]["rounds"] > 1
+        assert (tmp_path / "received/target/source.bin").read_bytes() == source.read_bytes()
+    finally:
+        receiver.stop()
+
+
+def test_streaming_sync_reaps_superseded_incomplete_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import socket
+    from typing import Any
+
+    from ssync.space_sync.sender_session import SenderSession, TransferHandle
+
+    sources = []
+    for index in range(15):
+        source = tmp_path / str(index) / "same.bin"
+        source.parent.mkdir()
+        source.write_bytes(bytes([index]) * 1200)
+        sources.append(str(source))
+    retained = []
+    original_submit = SenderSession.submit
+
+    def submit(session: SenderSession, *args: Any, **kwargs: Any) -> TransferHandle:
+        handle = original_submit(session, *args, **kwargs)
+        retained.append(len(session.handles))
+        return handle
+
+    monkeypatch.setattr(SenderSession, "submit", submit)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+        sink.bind(("127.0.0.1", 0))
+        args = _build_rsync_parser().parse_args(
+            [
+                *sources,
+                "127.0.0.1:target/",
+                "--streaming-repairs",
+                "--feedback",
+                "--no-adaptive-feedback",
+                "--primary-feedback-max-seconds",
+                "0.03",
+                "--revisit-incomplete-passes",
+                "1",
+                "--state-file",
+                str(tmp_path / "state"),
+                "--dest-port",
+                str(sink.getsockname()[1]),
+                "--json",
+            ]
+        )
+        assert cli_module._run_sync(args) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"]["incomplete"] == 15
+    assert max(retained) <= 3
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("responding_first", [False, True])
+def test_sync_repeats_silent_destination_independently_of_responding_peer(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    streaming: bool,
+    responding_first: bool,
+) -> None:
+    import json
+    import socket
+    from collections import Counter
+
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.types import ReceiverConfig
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 12_000)
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1", 0, ReceiverConfig(tmp_path / "received", enable_feedback=True)
+    )
+    receiver.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+            silent.bind(("127.0.0.2", receiver.bind_port))
+            destinations = ["127.0.0.1:active/", "127.0.0.2:silent/"]
+            if not responding_first:
+                destinations.reverse()
+            args = _build_rsync_parser().parse_args(
+                [
+                    str(source),
+                    destinations[0],
+                    "-D",
+                    destinations[1],
+                    "--streaming-repairs" if streaming else "--no-streaming-repairs",
+                    "--open-loop-max-rounds",
+                    "3",
+                    "--max-data-rate-bps",
+                    "800000",
+                    "--feedback-wait-s",
+                    "0.05",
+                    "--manifest-repeats",
+                    "1",
+                    "--state-file",
+                    str(tmp_path / "state"),
+                    "--dest-port",
+                    str(receiver.bind_port),
+                    "--json",
+                ]
+            )
+            assert cli_module._run_sync(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert Counter(row["destination"] for row in report["results"]) == {
+            "127.0.0.1:active/source.bin": 1,
+            "127.0.0.2:silent/source.bin": 3,
+        }
+        assert report["summary"]["sent"] == 4
+        state = _load_open_loop_state(tmp_path / "state")
+        key = f"127.0.0.2:{receiver.bind_port}:silent/source.bin"
+        assert state[key] == 3
+        assert (tmp_path / "received/active/source.bin").read_bytes() == source.read_bytes()
+    finally:
+        receiver.stop()
+
+
+def test_sync_does_not_revisit_silent_peer_when_other_destination_has_feedback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import socket
+    from typing import Any
+
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.sender import SpaceSyncSender
+    from ssync.space_sync.types import ReceiverConfig, SendResult
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 12_000)
+    published = tmp_path / "received/active/source.bin"
+    published.parent.mkdir(parents=True)
+    published.write_bytes(source.read_bytes())
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1", 0, ReceiverConfig(tmp_path / "received", enable_feedback=True)
+    )
+    calls: list[tuple[str, bool]] = []
+    original_send = SpaceSyncSender.send_file
+
+    def send(sender: SpaceSyncSender, *args: Any, **kwargs: Any) -> SendResult:
+        calls.append((kwargs["destination_host"], kwargs.get("send_initial_data", True)))
+        return original_send(sender, *args, **kwargs)
+
+    monkeypatch.setattr(SpaceSyncSender, "send_file", send)
+    receiver.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+            silent.bind(("127.0.0.2", receiver.bind_port))
+            args = _build_rsync_parser().parse_args(
+                [
+                    str(source),
+                    "127.0.0.1:active/",
+                    "-D",
+                    "127.0.0.2:silent/",
+                    "--no-streaming-repairs",
+                    "--open-loop-max-rounds",
+                    "3",
+                    "--max-data-rate-bps",
+                    "800000",
+                    "--drop-every-nth-data",
+                    "2",
+                    "--feedback-wait-s",
+                    "0.05",
+                    "--manifest-repeats",
+                    "1",
+                    "--revisit-incomplete-passes",
+                    "1",
+                    "--state-file",
+                    str(tmp_path / "state"),
+                    "--dest-port",
+                    str(receiver.bind_port),
+                    "--json",
+                ]
+            )
+            assert cli_module._run_sync(args) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["summary"]["success"] is False
+        assert calls.count(("127.0.0.2", True)) == 3
+        assert ("127.0.0.2", False) not in calls
+        assert (tmp_path / "received/active/source.bin").read_bytes() == source.read_bytes()
+    finally:
+        receiver.stop()

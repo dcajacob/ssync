@@ -1,4 +1,5 @@
 from ssync.space_sync.frames import (
+    FILE_INFO_RESPONSE_FIXED_STRUCT,
     HEADER_STRUCT,
     TransferStatus,
     decode_beacon,
@@ -54,10 +55,10 @@ def test_metadata_alias_round_trip() -> None:
 
 
 def test_data_frame_round_trip() -> None:
-    raw = encode_data_chunk(transfer_id=b"\xAA" * 16, chunk_index=3, chunk_payload=b"hello")
+    raw = encode_data_chunk(transfer_id=b"\xaa" * 16, chunk_index=3, chunk_payload=b"hello")
     parsed = decode_frame(raw)
     decoded = decode_data_chunk(parsed.payload)
-    assert decoded.transfer_id == b"\xAA" * 16
+    assert decoded.transfer_id == b"\xaa" * 16
     assert decoded.chunk_index == 3
     assert decoded.payload == b"hello"
 
@@ -95,7 +96,7 @@ def test_file_info_response_payload_round_trip() -> None:
             exists=True,
             size=123,
             mtime_ns=456,
-            sha256=b"\xAA" * 32,
+            sha256=b"\xaa" * 32,
         )
     )
     response = decode_file_info_response(response_payload)
@@ -103,26 +104,34 @@ def test_file_info_response_payload_round_trip() -> None:
     assert response.exists is True
     assert response.size == 123
     assert response.mtime_ns == 456
-    assert response.sha256 == b"\xAA" * 32
+    assert response.sha256 == b"\xaa" * 32
+
+
+def test_unavailable_file_time_does_not_match_epoch_for_older_senders() -> None:
+    raw = encode_file_info_response(RemoteFileInfo("old.bin", True, size=3, mtime_ns=-1))
+    _, _, size, old_decoder_mtime, _, _ = FILE_INFO_RESPONSE_FIXED_STRUCT.unpack_from(raw)
+    assert size == 3 and old_decoder_mtime != 0
+    assert decode_file_info_response(raw).mtime_ns == 0
 
 
 def test_status_transfer_round_trip() -> None:
     status_raw = encode_status(
         TransferStatus(
-            transfer_id=b"\xBB" * 16,
+            transfer_id=b"\xbb" * 16,
             kind=StatusKind.TRANSFER,
             state=TransferState.INCOMPLETE,
             missing_ranges=[(2, 5), (8, 9)],
         )
     )
     status_decoded = decode_status(decode_frame(status_raw).payload)
-    assert status_decoded.transfer_id == b"\xBB" * 16
+    assert status_decoded.transfer_id == b"\xbb" * 16
     assert status_decoded.missing_ranges == [(2, 5), (8, 9)]
+
 
 def test_status_file_info_response_round_trip() -> None:
     status_raw = encode_status(
         TransferStatus(
-            transfer_id=b"\xCC" * 16,
+            transfer_id=b"\xcc" * 16,
             kind=StatusKind.FILE_INFO_RESPONSE,
             state=TransferState.COMPLETE,
             missing_ranges=[],
@@ -131,7 +140,7 @@ def test_status_file_info_response_round_trip() -> None:
                 exists=True,
                 size=11,
                 mtime_ns=22,
-                sha256=b"\xAB" * 32,
+                sha256=b"\xab" * 32,
             ),
             query_token=b"tok-1",
         )
@@ -144,11 +153,10 @@ def test_status_file_info_response_round_trip() -> None:
 
 
 def test_beacon_round_trip() -> None:
-    raw = encode_beacon(BeaconRole.SENDER, b"\xEE" * 16, peer_beacon_age_ms=1234)
+    raw = encode_beacon(BeaconRole.SENDER, b"\xee" * 16, peer_beacon_age_ms=1234)
     parsed = decode_frame(raw)
     assert parsed.frame_type == FrameType.BEACON
     role, transfer_id, peer_age = decode_beacon(parsed.payload)
     assert role == BeaconRole.SENDER
-    assert transfer_id == b"\xEE" * 16
+    assert transfer_id == b"\xee" * 16
     assert peer_age == 1234
-

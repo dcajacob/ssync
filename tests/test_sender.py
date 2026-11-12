@@ -21,6 +21,7 @@ from ssync.space_sync.sender import SpaceSyncSender
 from ssync.space_sync.types import (
     BeaconRole,
     FrameType,
+    MetadataType,
     RemoteFileInfo,
     SenderConfig,
     StatusKind,
@@ -43,33 +44,27 @@ class _FakeSocketBase:
         raise BlockingIOError
 
 
-def test_apply_rate_limit_treats_bps_as_bits_per_second(
+def test_pacing_treats_bps_as_bits_per_second(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sender = SpaceSyncSender(SenderConfig(max_data_rate_bps=8_000_000))
-    sleeps: list[float] = []
+    sender = SpaceSyncSender(SenderConfig(streaming_repairs=False, max_data_rate_bps=8_000_000))
+    now = [10.0]
 
-    def _fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
+    def advance(delay: float) -> None:
+        now[0] += delay
 
-    monkeypatch.setattr(sender_module.time, "monotonic", lambda: 10.25)
-    monkeypatch.setattr(sender_module.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(sender_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(sender._pacing._condition, "wait", advance)
 
-    paced_total = sender._apply_rate_limit(
-        paced_start_s=10.0,
-        paced_data_bytes=0,
-        just_sent_bytes=1_000_000,
-    )
-
-    assert paced_total == 1_000_000
-    assert sleeps == [pytest.approx(0.75)]
+    assert sender._pace_data(("127.0.0.1", 9000), 1_000_000)
+    assert now[0] == pytest.approx(11.0)
 
 
 def test_send_file_builds_manifest_without_from_bytes(tmp_path: Path) -> None:
     source_path = tmp_path / "payload.bin"
     source_payload = b"single-read-check" * 256
     source_path.write_bytes(source_payload)
-    sender = SpaceSyncSender(SenderConfig(enable_feedback=False))
+    sender = SpaceSyncSender(SenderConfig(streaming_repairs=False, enable_feedback=False))
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(
@@ -81,6 +76,278 @@ def test_send_file_builds_manifest_without_from_bytes(tmp_path: Path) -> None:
         sender.send_file(source_path, "127.0.0.1", 9_999)
     finally:
         monkeypatch.undo()
+
+
+def test_external_data_pacer_receives_the_repair_cancellation_event() -> None:
+    calls: list[tuple[int, threading.Event | None]] = []
+    sender = SpaceSyncSender(
+        SenderConfig(streaming_repairs=False, max_data_rate_bps=1),
+        data_pacer=lambda n, e: calls.append((n, e)),
+    )
+    event = threading.Event()
+    assert sender._pace_data(("127.0.0.1", 9000), 1200, stop_event=event)
+    assert calls == [(1200, event)]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_external_data_pacer_wait_observes_deadline_and_cancellation(cancel: bool) -> None:
+    original = threading.Event()
+
+    def pace(_size: int, stop_event: threading.Event | None) -> None:
+        assert stop_event is not None
+        assert stop_event.wait(2)
+
+    sender = SpaceSyncSender(data_pacer=pace)
+    timer = threading.Timer(0.05, original.set)
+    started = time.monotonic()
+    if cancel:
+        timer.start()
+    try:
+        assert not sender._pace_data(
+            ("127.0.0.1", 9000),
+            1200,
+            stop_event=original,
+            deadline=started + (2 if cancel else 0.05),
+        )
+        assert time.monotonic() - started < 0.4
+        assert original.is_set() == cancel
+    finally:
+        timer.cancel()
+        if cancel:
+            timer.join()
+
+
+def test_external_data_pacer_can_cancel_the_supplied_deadline_event() -> None:
+    def pace(_size: int, stop_event: threading.Event | None) -> None:
+        assert stop_event is not None
+        stop_event.set()
+
+    sender = SpaceSyncSender(data_pacer=pace)
+    assert not sender._pace_data(("127.0.0.1", 9000), 1200, deadline=time.monotonic() + 2)
+
+
+@pytest.mark.parametrize(
+    ("feedback", "incomplete_first"), [(False, False), (True, False), (None, False), (None, True)]
+)
+@pytest.mark.parametrize("state", [TransferState.COMPLETE, TransferState.HASH_MISMATCH, None])
+def test_legacy_metadata_delay_observes_terminal_feedback_and_cancellation(
+    tmp_path: Path, feedback: bool | None, incomplete_first: bool, state: TransferState | None
+) -> None:
+    source = tmp_path / "source"
+    source.write_bytes(b"data")
+    cancelled = threading.Event()
+    sender = SpaceSyncSender(
+        SenderConfig(
+            streaming_repairs=False,
+            enable_feedback=feedback is True,
+            auto_feedback_discovery=feedback is None,
+            manifest_repeats=3,
+            inter_packet_delay_s=0.1 if feedback is False and state is not None else 1,
+            tail_redundancy_chunks=0,
+            beacon_interval_s=0,
+        )
+    )
+    results = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ground:
+        ground.bind(("127.0.0.1", 0))
+        ground.settimeout(2)
+        thread = threading.Thread(
+            target=lambda: results.append(
+                sender.send_file(
+                    source,
+                    "127.0.0.1",
+                    ground.getsockname()[1],
+                    stop_requested=cancelled.is_set,
+                )
+            )
+        )
+        thread.start()
+        try:
+            first = decode_frame(ground.recvfrom(65535)[0])
+            assert first.frame_type == FrameType.METADATA
+            manifest = decode_manifest(first.payload)
+            reply_port = int.from_bytes(manifest.metadata[int(MetadataType.REPLY_PORT)], "big")
+            if incomplete_first:
+                ground.sendto(
+                    encode_status(
+                        TransferStatus(
+                            manifest.transfer_id,
+                            StatusKind.TRANSFER,
+                            TransferState.INCOMPLETE,
+                            [(0, 1)],
+                        )
+                    ),
+                    ("127.0.0.1", reply_port),
+                )
+                discovery_deadline = time.monotonic() + 0.5
+                while not sender._known_feedback(("127.0.0.1", ground.getsockname()[1])):
+                    assert time.monotonic() < discovery_deadline
+                    time.sleep(0.005)
+            started = time.monotonic()
+            if state is None:
+                cancelled.set()
+            else:
+                ground.sendto(
+                    encode_status(
+                        TransferStatus(manifest.transfer_id, StatusKind.TRANSFER, state, [])
+                    ),
+                    ("127.0.0.1", reply_port),
+                )
+            thread.join(0.7 if feedback is False and state is not None else 0.5)
+            assert not thread.is_alive()
+            expected = (
+                "cancelled"
+                if state is None
+                else "sent_unconfirmed"
+                if feedback is False
+                else "verified_complete"
+                if state == TransferState.COMPLETE
+                else "hash_mismatch"
+            )
+            assert results[0].outcome == expected
+            if feedback is not False or state is None:
+                assert time.monotonic() - started < 0.4
+                ground.setblocking(False)
+                with pytest.raises(BlockingIOError):
+                    ground.recvfrom(65535)
+            if feedback is None and state is not None:
+                assert sender._known_feedback(("127.0.0.1", ground.getsockname()[1]))
+        finally:
+            cancelled.set()
+            thread.join(2)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_legacy_metadata_poll_preserves_incomplete_requests_for_repairs(
+    tmp_path: Path, automatic: bool
+) -> None:
+    source = tmp_path / "source"
+    source.write_bytes(b"data")
+    cancelled = threading.Event()
+    sender = SpaceSyncSender(
+        SenderConfig(
+            streaming_repairs=False,
+            enable_feedback=not automatic,
+            auto_feedback_discovery=automatic,
+            manifest_repeats=1,
+            inter_packet_delay_s=0.15,
+            feedback_wait_s=0.03,
+            beacon_interval_s=0,
+        )
+    )
+    results = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ground:
+        ground.bind(("127.0.0.1", 0))
+        ground.settimeout(2)
+        thread = threading.Thread(
+            target=lambda: results.append(
+                sender.send_file(
+                    source,
+                    "127.0.0.1",
+                    ground.getsockname()[1],
+                    send_initial_data=False,
+                    stop_requested=cancelled.is_set,
+                )
+            )
+        )
+        thread.start()
+        try:
+            first = decode_frame(ground.recvfrom(65535)[0])
+            assert first.frame_type == FrameType.METADATA
+            manifest = decode_manifest(first.payload)
+            reply_port = int.from_bytes(manifest.metadata[int(MetadataType.REPLY_PORT)], "big")
+            ground.sendto(
+                encode_status(
+                    TransferStatus(
+                        manifest.transfer_id,
+                        StatusKind.TRANSFER,
+                        TransferState.INCOMPLETE,
+                        [(0, 1)],
+                    )
+                ),
+                ("127.0.0.1", reply_port),
+            )
+            while True:
+                frame = decode_frame(ground.recvfrom(65535)[0])
+                if frame.frame_type == FrameType.DATA:
+                    break
+            assert decode_data_chunk(frame.payload).payload == source.read_bytes()
+            ground.sendto(
+                encode_status(
+                    TransferStatus(
+                        manifest.transfer_id, StatusKind.TRANSFER, TransferState.COMPLETE, []
+                    )
+                ),
+                ("127.0.0.1", reply_port),
+            )
+            thread.join(0.5)
+            assert not thread.is_alive()
+            assert results[0].completed and results[0].repaired_chunks == 1
+        finally:
+            cancelled.set()
+            thread.join(2)
+
+
+@pytest.mark.parametrize(("cancel", "feedback"), [(False, True), (True, True), (True, False)])
+def test_legacy_terminal_and_cancel_interrupt_forward_packet_delay(
+    tmp_path: Path, cancel: bool, feedback: bool
+) -> None:
+    source = tmp_path / "source"
+    source.write_bytes(b"data")
+    cancelled = threading.Event()
+    sender = SpaceSyncSender(
+        SenderConfig(
+            streaming_repairs=False,
+            enable_feedback=feedback,
+            auto_feedback_discovery=False,
+            manifest_repeats=1,
+            inter_packet_delay_s=1,
+        )
+    )
+    results = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ground:
+        ground.bind(("127.0.0.1", 0))
+        ground.settimeout(3)
+        thread = threading.Thread(
+            target=lambda: results.append(
+                sender.send_file(
+                    source,
+                    "127.0.0.1",
+                    ground.getsockname()[1],
+                    stop_requested=cancelled.is_set,
+                )
+            )
+        )
+        thread.start()
+        try:
+            reply_port = 0
+            while True:
+                frame = decode_frame(ground.recvfrom(65535)[0])
+                if frame.frame_type == FrameType.METADATA:
+                    manifest = decode_manifest(frame.payload)
+                    reply_port = int.from_bytes(
+                        manifest.metadata[int(MetadataType.REPLY_PORT)], "big"
+                    )
+                if frame.frame_type == FrameType.DATA:
+                    transfer_id = decode_data_chunk(frame.payload).transfer_id
+                    break
+            started = time.monotonic()
+            if cancel:
+                cancelled.set()
+            else:
+                ground.sendto(
+                    encode_status(
+                        TransferStatus(transfer_id, StatusKind.TRANSFER, TransferState.COMPLETE, [])
+                    ),
+                    ("127.0.0.1", reply_port),
+                )
+            thread.join(0.5)
+            assert not thread.is_alive()
+            assert results[0].outcome == ("cancelled" if cancel else "verified_complete")
+            assert time.monotonic() - started < 0.4
+        finally:
+            cancelled.set()
+            thread.join(3)
 
 
 def test_query_remote_file_times_out_on_non_matching_responses() -> None:
@@ -111,7 +378,9 @@ def test_query_remote_file_times_out_on_non_matching_responses() -> None:
 
     worker = threading.Thread(target=_spam_wrong_path, daemon=True)
     worker.start()
-    sender = SpaceSyncSender(SenderConfig(enable_feedback=True, feedback_wait_s=0.2))
+    sender = SpaceSyncSender(
+        SenderConfig(streaming_repairs=False, enable_feedback=True, feedback_wait_s=0.2)
+    )
     start = time.monotonic()
     with pytest.raises(TimeoutError):
         sender.query_remote_file(
@@ -127,7 +396,7 @@ def test_query_remote_file_times_out_on_non_matching_responses() -> None:
 
 
 def test_drain_repair_requests_stops_on_transfer_complete_signal() -> None:
-    sender = SpaceSyncSender(SenderConfig(enable_feedback=True))
+    sender = SpaceSyncSender(SenderConfig(streaming_repairs=False, enable_feedback=True))
     manifest = TransferManifest.from_bytes(raw=b"abcdef", file_name="sample.bin", chunk_size=2)
     complete_status_frame = encode_status(
         TransferStatus(
@@ -173,7 +442,7 @@ def test_drain_repair_requests_stops_on_transfer_complete_signal() -> None:
 
 
 def test_drain_repair_requests_services_incomplete_status_ranges() -> None:
-    sender = SpaceSyncSender(SenderConfig(enable_feedback=True))
+    sender = SpaceSyncSender(SenderConfig(streaming_repairs=False, enable_feedback=True))
     manifest = TransferManifest.from_bytes(raw=b"abcdef", file_name="sample.bin", chunk_size=2)
     status_frame = encode_status(
         TransferStatus(
@@ -222,7 +491,9 @@ def test_drain_repair_requests_services_incomplete_status_ranges() -> None:
 
 
 def test_maybe_send_beacon_respects_interval(monkeypatch: pytest.MonkeyPatch) -> None:
-    sender = SpaceSyncSender(SenderConfig(enable_feedback=True, beacon_interval_s=1.0))
+    sender = SpaceSyncSender(
+        SenderConfig(streaming_repairs=False, enable_feedback=True, beacon_interval_s=1.0)
+    )
     sent_count = 0
 
     class FakeSocket(_FakeSocketBase):
@@ -259,6 +530,7 @@ def test_maybe_send_beacon_respects_interval(monkeypatch: pytest.MonkeyPatch) ->
 def test_maybe_send_periodic_metadata_respects_interval(monkeypatch: pytest.MonkeyPatch) -> None:
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             enable_feedback=False,
             periodic_metadata_interval_s=1.0,
             periodic_metadata_every_n_chunks=0,
@@ -302,6 +574,7 @@ def test_send_file_open_loop_uses_blocking_socket(tmp_path: Path) -> None:
     source_path.write_bytes(b"blocking-socket-check")
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             enable_feedback=False,
             manifest_repeats=1,
             drop_every_nth_data=1,
@@ -343,6 +616,7 @@ def test_send_file_open_loop_resends_tail_chunks(tmp_path: Path) -> None:
     source_path.write_bytes(b"abcdefghijkl")
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=4,
             enable_feedback=False,
             manifest_repeats=1,
@@ -389,6 +663,7 @@ def test_send_file_revisit_mode_repairs_without_initial_data(tmp_path: Path) -> 
     source_path.write_bytes(b"abcdefgh")
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=4,
             enable_feedback=True,
             manifest_repeats=1,
@@ -479,6 +754,7 @@ def test_send_file_zero_chunk_requires_feedback(tmp_path: Path) -> None:
     source_path.write_bytes(b"")
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             enable_feedback=True,
             manifest_repeats=1,
             feedback_wait_s=0.2,
@@ -528,6 +804,7 @@ def test_send_file_feedback_round_budget_stops_primary_attempt(tmp_path: Path) -
     source_path.write_bytes(b"abcdefgh")
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=4,
             enable_feedback=True,
             manifest_repeats=1,
@@ -602,6 +879,7 @@ def test_send_file_parallel_queue_repairs_while_prioritizing_data(tmp_path: Path
     source_path.write_bytes(b"abcdefgh")
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=4,
             enable_feedback=True,
             manifest_repeats=1,
@@ -679,6 +957,7 @@ def test_send_file_budget_does_not_interrupt_initial_data_pass(tmp_path: Path) -
     source_path.write_bytes(b"x" * 2048)
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=256,
             enable_feedback=True,
             manifest_repeats=1,
@@ -733,6 +1012,7 @@ def test_send_file_auto_feedback_does_not_promote_on_beacon(tmp_path: Path) -> N
     source_path.write_bytes(b"x" * 1024)
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=256,
             enable_feedback=False,
             auto_feedback_discovery=True,
@@ -791,6 +1071,7 @@ def test_send_file_auto_feedback_promotion_starts_parallel_repairs(tmp_path: Pat
     source_path.write_bytes(b"x" * (256 * 64))
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=256,
             enable_feedback=False,
             auto_feedback_discovery=True,
@@ -869,6 +1150,7 @@ def test_send_file_auto_feedback_demotes_after_idle_timeout(tmp_path: Path) -> N
     source_path.write_bytes(b"x" * 512)
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             chunk_size=256,
             enable_feedback=False,
             auto_feedback_discovery=True,
@@ -918,6 +1200,7 @@ def test_send_file_honors_stop_requested(tmp_path: Path) -> None:
     source_path.write_bytes(b"x" * 4096)
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             enable_feedback=False,
             chunk_size=256,
             manifest_repeats=1,
@@ -960,11 +1243,110 @@ def test_send_file_honors_stop_requested(tmp_path: Path) -> None:
     assert sendto_calls >= 3
 
 
+@pytest.mark.parametrize("feedback", [False, True])
+def test_congested_send_retries_timeouts_and_can_be_cancelled(feedback: bool) -> None:
+    sender = SpaceSyncSender(SenderConfig(streaming_repairs=False, enable_feedback=feedback))
+
+    class CongestedSocket:
+        def __init__(self, recover: bool) -> None:
+            self.calls = 0
+            self.recover = recover
+
+        def sendto(self, payload: bytes, destination: tuple[str, int]) -> int:
+            self.calls += 1
+            if not self.recover or self.calls <= 2:
+                raise TimeoutError("send queue full")
+            return len(payload)
+
+    recovering = CongestedSocket(True)
+    assert sender._sendto_with_interrupt(
+        sock=recovering,  # type: ignore[arg-type]
+        payload=b"data",
+        destination=("127.0.0.1", 9000),
+        stop_requested=lambda: False,
+    )
+    assert recovering.calls == 3
+    blocked = CongestedSocket(False)
+    assert not sender._sendto_with_interrupt(
+        sock=blocked,  # type: ignore[arg-type]
+        payload=b"data",
+        destination=("127.0.0.1", 9000),
+        stop_requested=lambda: blocked.calls >= 3,
+    )
+    assert blocked.calls == 3
+
+
+def test_repair_send_retries_queue_timeouts_and_honors_worker_stop() -> None:
+    sender = SpaceSyncSender(SenderConfig(streaming_repairs=False, enable_feedback=True))
+    manifest = TransferManifest.from_bytes(raw=b"abc", file_name="repair.bin", chunk_size=3)
+    event = threading.Event()
+
+    class CongestedSocket:
+        def __init__(self, cancel: bool) -> None:
+            self.calls = 0
+            self.cancel = cancel
+
+        def sendto(self, payload: bytes, destination: tuple[str, int]) -> int:
+            self.calls += 1
+            if self.cancel:
+                event.set()
+            if self.calls == 1:
+                raise TimeoutError("send queue full")
+            return len(payload)
+
+    for cancel in (False, True):
+        event.clear()
+        sock = CongestedSocket(cancel)
+        repaired, _, paced = sender._send_requested_repairs(
+            sock=sock,  # type: ignore[arg-type]
+            manifest=manifest,
+            total_chunks=1,
+            chunk_reader=lambda _: b"abc",
+            destination=("127.0.0.1", 9000),
+            missing_ranges=[(0, 1)],
+            paced_start_s=time.monotonic(),
+            paced_data_bytes=0,
+            stop_event=event,
+        )
+        assert repaired == (0 if cancel else 1)
+        assert paced == (0 if cancel else 3)
+
+
+def test_optional_beacons_and_metadata_do_not_crash_on_full_send_queue() -> None:
+    sender = SpaceSyncSender(
+        SenderConfig(streaming_repairs=False, enable_feedback=True, periodic_metadata_interval_s=1)
+    )
+    manifest = TransferManifest.from_bytes(raw=b"abc", file_name="test.bin", chunk_size=3)
+
+    class CongestedSocket:
+        def sendto(self, payload: bytes, destination: tuple[str, int]) -> int:
+            raise TimeoutError("send queue full")
+
+    sock = CongestedSocket()
+    assert (
+        sender._maybe_send_beacon(
+            sock=sock,  # type: ignore[arg-type]
+            destination=("127.0.0.1", 9000),
+            transfer_id=manifest.transfer_id,
+            last_beacon_s=0,
+        )
+        == 0
+    )
+    assert sender._maybe_send_periodic_metadata(
+        sock=sock,  # type: ignore[arg-type]
+        destination=("127.0.0.1", 9000),
+        manifest=manifest,
+        last_metadata_s=0,
+        chunks_since_metadata=5,
+    ) == (0, 5)
+
+
 def test_send_file_open_loop_raises_on_send_timeout_without_stop_callback(tmp_path: Path) -> None:
     source_path = tmp_path / "payload-timeout.bin"
     source_path.write_bytes(b"x" * 1024)
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             enable_feedback=False,
             chunk_size=256,
             manifest_repeats=1,
@@ -1002,6 +1384,7 @@ def test_send_file_resends_manifest_and_fin_on_post_fin_timeout(tmp_path: Path) 
     source_path.write_bytes(b"post-fin-timeout")
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             enable_feedback=True,
             manifest_repeats=1,
             feedback_wait_s=0.01,
@@ -1052,6 +1435,7 @@ def test_post_fin_status_incomplete_triggers_repairs(tmp_path: Path) -> None:
     source_path.write_bytes(b"x" * 2048)
     sender = SpaceSyncSender(
         SenderConfig(
+            streaming_repairs=False,
             enable_feedback=True,
             manifest_repeats=1,
             chunk_size=1024,

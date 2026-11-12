@@ -14,7 +14,10 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from .sender_session import SenderSession
 
 from .frames import (
     BEACON_PEER_AGE_NEVER,
@@ -26,7 +29,9 @@ from .frames import (
     try_decode_status,
 )
 from .manifest import TransferManifest
-from .ranges import iter_range_chunks, limit_ranges_to_chunk_budget, summarize_ranges
+from .pacing import DataPacing
+from .ranges import iter_range_chunks, limit_ranges_to_chunk_budget, merge_ranges, summarize_ranges
+from .repair_dedup import RepairRequestDeduplicator
 from .types import (
     BeaconRole,
     FrameType,
@@ -41,11 +46,32 @@ from .types import (
 LOGGER = logging.getLogger(__name__)
 
 
+class _PacingInterrupt(threading.Event):
+    """Expose callback cancellation and deadlines through the pacer's event."""
+
+    def __init__(self, cancelled: Callable[[], bool], deadline: float | None) -> None:
+        super().__init__()
+        self.cancelled = cancelled
+        self.deadline = deadline if deadline is not None else math.inf
+
+    def is_set(self) -> bool:
+        return super().is_set() or self.cancelled() or time.monotonic() >= self.deadline
+
+    def wait(self, timeout: float | None = None) -> bool:
+        end = self.deadline
+        if timeout is not None:
+            end = min(end, time.monotonic() + max(0.0, timeout))
+        while not self.is_set():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return self.is_set()
+            super().wait(min(0.05, remaining))
+        return True
+
+
 @dataclass(slots=True)
 class _QueuedRepairRequest:
     missing_ranges: list[tuple[int, int]]
-    signature: tuple[tuple[int, int], ...]
-    enqueued_s: float
 
 
 @dataclass(slots=True)
@@ -58,16 +84,51 @@ class _ParallelRepairRuntime:
     saw_uplink: bool = False
     repaired_chunks: int = 0
     repair_rounds: int = 0
-    suppressed_duplicates: int = 0
-    last_signature: tuple[tuple[int, int], ...] | None = None
-    last_signature_s: float = 0.0
 
 
 class SpaceSyncSender:
-    def __init__(self, config: SenderConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: SenderConfig | None = None,
+        *,
+        data_pacer: Callable[[int, threading.Event | None], None] | None = None,
+        feedback_provider: Callable[[], bool] | None = None,
+    ) -> None:
         self.config = config or SenderConfig()
+        self._data_pacer = data_pacer
+        self._feedback_provider = feedback_provider
+        self._pacing = DataPacing()
         self._auto_feedback_active = False
         self._last_auto_uplink_activity_s: float | None = None
+        self._feedback_peers: dict[tuple[str, int], float] = {}
+        self._feedback_lock = threading.Lock()
+
+    def _known_feedback(self, destination: tuple[str, int]) -> bool:
+        with self._feedback_lock:
+            last = self._feedback_peers.get(destination)
+            timeout = self.config.auto_feedback_idle_timeout_s
+            return last is not None and (timeout <= 0 or time.monotonic() - last < timeout)
+
+    def _remember_feedback(
+        self, destination: tuple[str, int], active: bool, last_activity_s: float | None
+    ) -> None:
+        with self._feedback_lock:
+            if active and last_activity_s is not None:
+                self._feedback_peers[destination] = last_activity_s
+            else:
+                self._feedback_peers.pop(destination, None)
+            self._auto_feedback_active = bool(self._feedback_peers)
+            self._last_auto_uplink_activity_s = max(self._feedback_peers.values(), default=None)
+
+    def open_session(
+        self,
+        destination_host: str,
+        destination_port: int,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> SenderSession:
+        from .sender_session import SenderSession
+
+        return SenderSession(self, destination_host, destination_port, stop_requested)
 
     def send_file(
         self,
@@ -83,10 +144,27 @@ class SpaceSyncSender:
         max_feedback_total_rounds_override: int | None = None,
         local_sha256_override: bytes | None = None,
     ) -> SendResult:
+        if self.config.streaming_repairs:
+            with self.open_session(destination_host, destination_port, stop_requested) as session:
+                handle = session.submit(
+                    file_path,
+                    remote_name=remote_name,
+                    transfer_id=transfer_id,
+                    send_initial_data=send_initial_data,
+                    max_repair_rounds_override=max_repair_rounds_override,
+                    max_feedback_seconds_override=max_feedback_seconds_override,
+                    max_feedback_total_rounds_override=max_feedback_total_rounds_override,
+                    local_sha256_override=local_sha256_override,
+                )
+                session.finish_fallbacks(
+                    self.config.revisit_incomplete_passes, self.config.revisit_max_rounds_per_pass
+                )
+                return handle.wait()
         if not 1 <= self.config.chunk_size <= 65475:
             raise ValueError("chunk_size must be between 1 and 65475")
         if self.config.manifest_repeats < 1 or self.config.feedback_wait_s <= 0:
             raise ValueError("metadata repeats and feedback wait must be positive")
+        source_name = file_path.name
         file_path = file_path.resolve()
         file_stat = file_path.stat()
         file_size = file_stat.st_size
@@ -94,13 +172,15 @@ class SpaceSyncSender:
         file_checksum = local_sha256_override
         if file_checksum is None or len(file_checksum) != 32:
             file_checksum = self.local_file_checksum(file_path)
-        metadata = {
-            int(MetadataType.SOURCE_MTIME_NS): int(file_stat.st_mtime_ns).to_bytes(8, "big"),
-        }
+        metadata: dict[int, bytes] = {}
+        if 0 <= file_stat.st_mtime_ns < 2**64:
+            metadata[int(MetadataType.SOURCE_MTIME_NS)] = int(file_stat.st_mtime_ns).to_bytes(
+                8, "big"
+            )
         tid = transfer_id if transfer_id is not None else uuid.uuid4().bytes
         manifest = TransferManifest(
             transfer_id=tid,
-            file_name=remote_name or file_path.name,
+            file_name=remote_name or source_name,
             file_size=file_size,
             chunk_size=self.config.chunk_size,
             total_chunks=total_chunks,
@@ -128,19 +208,15 @@ class SpaceSyncSender:
             if max_feedback_total_rounds_override is None
             else max(0, max_feedback_total_rounds_override)
         )
-        auto_feedback_enabled = self.config.auto_feedback_discovery
+        if self._feedback_provider is not None:
+            self.config.enable_feedback = self._feedback_provider()
+        auto_feedback_enabled = (
+            self.config.auto_feedback_discovery and self._feedback_provider is None
+        )
         auto_feedback_timeout_s = max(0.0, self.config.auto_feedback_idle_timeout_s)
         feedback_active = self.config.enable_feedback
         if auto_feedback_enabled and not self.config.enable_feedback:
-            feedback_active = self._auto_feedback_active
-            if (
-                feedback_active
-                and auto_feedback_timeout_s > 0
-                and self._last_auto_uplink_activity_s is not None
-                and (time.monotonic() - self._last_auto_uplink_activity_s)
-                >= auto_feedback_timeout_s
-            ):
-                feedback_active = False
+            feedback_active = self._known_feedback(destination)
         last_uplink_activity_s: float | None = time.monotonic() if feedback_active else None
         paced_start_s = time.monotonic()
         paced_data_bytes = 0
@@ -157,6 +233,7 @@ class SpaceSyncSender:
             and (effective_max_feedback_seconds > 0 or effective_max_feedback_total_rounds > 0)
         )
         initial_data_phase_complete = not send_initial_data
+        repair_dedup = RepairRequestDeduplicator(self.config.repair_duplicate_suppression_s)
 
         def _feedback_budget_exhausted() -> bool:
             nonlocal budget_stop_reason
@@ -234,8 +311,7 @@ class SpaceSyncSender:
                     return
                 feedback_active = active
                 if auto_feedback_enabled:
-                    self._auto_feedback_active = active
-                    self._last_auto_uplink_activity_s = time.monotonic()
+                    self._remember_feedback(destination, active, time.monotonic())
                 if feedback_active:
                     rx_sock.settimeout(self.config.feedback_wait_s)
                     rx_sock.setblocking(False)
@@ -272,7 +348,9 @@ class SpaceSyncSender:
                 elif state == TransferState.HASH_MISMATCH:
                     hash_mismatch = True
 
-            def _probe_uplink_packets(max_packets: int = 8) -> bool:
+            def _probe_uplink_packets(
+                max_packets: int = 8, *, record_terminal: bool = False
+            ) -> bool:
                 rx_sock.setblocking(False)
                 found = False
                 for _ in range(max(1, max_packets)):
@@ -295,10 +373,19 @@ class SpaceSyncSender:
                         or status.transfer_id != manifest.transfer_id
                     ):
                         continue
-                    pending_responses.append((response_raw, addr))
+                    if record_terminal and status.state in {
+                        TransferState.COMPLETE,
+                        TransferState.HASH_MISMATCH,
+                    }:
+                        _record_terminal(status.state)
+                    else:
+                        pending_responses.append((response_raw, addr))
                     found = True
-                rx_sock.setblocking(True)
-                rx_sock.settimeout(0.5)
+                if feedback_active:
+                    rx_sock.setblocking(False)
+                else:
+                    rx_sock.setblocking(True)
+                    rx_sock.settimeout(0.5)
                 return found
 
             parallel_runtime: _ParallelRepairRuntime | None = None
@@ -362,15 +449,13 @@ class SpaceSyncSender:
                             return
                         if status.state != TransferState.INCOMPLETE or not status.missing_ranges:
                             continue
-                        signature = tuple(status.missing_ranges)
-                        request = _QueuedRepairRequest(
-                            missing_ranges=status.missing_ranges,
-                            signature=signature,
-                            enqueued_s=time.monotonic(),
-                        )
+                        if not repair_dedup.admit(status.missing_ranges, time.monotonic()):
+                            continue
+                        request = _QueuedRepairRequest(missing_ranges=status.missing_ranges)
                         try:
                             parallel_runtime.queue.put_nowait(request)
                         except queue.Full:
+                            repair_dedup.release(request.missing_ranges)
                             continue
 
                 def _repair_worker() -> None:
@@ -383,15 +468,6 @@ class SpaceSyncSender:
                             )
                         except queue.Empty:
                             continue
-                        with parallel_runtime.state_lock:
-                            if (
-                                self.config.repair_duplicate_suppression_s > 0
-                                and parallel_runtime.last_signature == request.signature
-                                and request.enqueued_s - parallel_runtime.last_signature_s
-                                < self.config.repair_duplicate_suppression_s
-                            ):
-                                parallel_runtime.suppressed_duplicates += 1
-                                continue
                         if (
                             send_initial_data
                             and not initial_data_phase_complete
@@ -402,28 +478,26 @@ class SpaceSyncSender:
                             # rate-limited forward data and causing receiver
                             # buffer overflows.
                             time.sleep(self.config.repair_worker_poll_interval_s)
+                            repair_dedup.release(request.missing_ranges)
                             continue
-                        limited_ranges = limit_ranges_to_chunk_budget(
-                            request.missing_ranges,
-                            max(1, self.config.repair_worker_max_chunks_per_burst),
-                        )
                         repaired_now, _, paced_data_bytes = self._send_requested_repairs(
                             sock=tx_sock,
                             manifest=manifest,
                             total_chunks=total_chunks,
                             chunk_reader=chunk_reader,
                             destination=destination,
-                            missing_ranges=limited_ranges,
+                            missing_ranges=request.missing_ranges,
                             paced_start_s=paced_start_s,
                             paced_data_bytes=paced_data_bytes,
                             stop_event=parallel_runtime.stop_event,
+                            stop_requested=stop_requested,
+                            repair_dedup=repair_dedup,
+                            reserved=True,
                         )
                         with parallel_runtime.state_lock:
                             if repaired_now > 0:
                                 parallel_runtime.repaired_chunks += repaired_now
                                 parallel_runtime.repair_rounds += 1
-                            parallel_runtime.last_signature = request.signature
-                            parallel_runtime.last_signature_s = request.enqueued_s
 
                 parallel_threads.extend(
                     [
@@ -446,6 +520,12 @@ class SpaceSyncSender:
                 parallel_runtime.stop_event.set()
                 for thread in parallel_threads:
                     thread.join()
+                while True:
+                    try:
+                        request = parallel_runtime.queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    repair_dedup.release(request.missing_ranges)
                 with parallel_runtime.state_lock:
                     repaired_chunks += parallel_runtime.repaired_chunks
                     # Keep total observability, but do not charge worker rounds
@@ -460,24 +540,49 @@ class SpaceSyncSender:
                 parallel_threads.clear()
                 parallel_runtime = None
 
-            if auto_feedback_enabled and not feedback_active and _probe_uplink_packets():
-                _set_feedback_mode(True, "auto_uplink_packet_detected")
-                if send_initial_data and feedback_active:
+            def _refresh_profile_feedback() -> None:
+                if self._feedback_provider is None:
+                    return
+                active = self._feedback_provider()
+                self.config.enable_feedback = active
+                if active == feedback_active:
+                    return
+                if not active:
+                    _stop_parallel_repairs()
+                _set_feedback_mode(active, "profile_changed")
+                if active and send_initial_data and not initial_data_phase_complete:
                     _start_parallel_repairs()
+
+            initial_metadata_sent = False
+
+            def _metadata_interrupted() -> bool:
+                nonlocal last_uplink_activity_s
+                if self._should_stop(stop_requested):
+                    return True
+                if (
+                    initial_metadata_sent
+                    and (feedback_active or auto_feedback_enabled)
+                    and _probe_uplink_packets(record_terminal=True)
+                ):
+                    last_uplink_activity_s = time.monotonic()
+                    if auto_feedback_enabled:
+                        _set_feedback_mode(True, "auto_uplink_packet_detected")
+                return completed or hash_mismatch
 
             last_beacon_s = 0.0
             last_metadata_s = time.monotonic()
             chunks_since_metadata = 0
             for _ in range(self.config.manifest_repeats):
-                if self._should_stop(stop_requested):
-                    return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
+                if _metadata_interrupted():
+                    break
                 if not self._sendto_with_interrupt(
                     sock=tx_sock,
                     payload=encode_metadata(manifest),
                     destination=destination,
                     stop_requested=stop_requested,
                 ):
-                    return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
+                    break
+                initial_metadata_sent = True
                 last_beacon_s = self._maybe_send_beacon(
                     sock=tx_sock,
                     destination=destination,
@@ -486,9 +591,19 @@ class SpaceSyncSender:
                     peer_beacon_age_ms=_peer_beacon_age_ms(),
                 )
                 if self.config.inter_packet_delay_s > 0:
-                    time.sleep(self.config.inter_packet_delay_s)
-                if auto_feedback_enabled and not feedback_active and _probe_uplink_packets():
-                    _set_feedback_mode(True, "auto_uplink_packet_detected")
+                    if not self._wait_inter_packet(_metadata_interrupted):
+                        break
+            if self._should_stop(stop_requested):
+                return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
+            if completed or hash_mismatch:
+                if auto_feedback_enabled:
+                    self._remember_feedback(destination, feedback_active, last_uplink_activity_s)
+                return SendResult(
+                    manifest.transfer_id.hex(),
+                    total_chunks,
+                    completed=completed and not hash_mismatch,
+                    outcome="hash_mismatch" if hash_mismatch else "verified_complete",
+                )
             last_metadata_s = time.monotonic()
             chunks_since_metadata = 0
             dropped = 0
@@ -500,6 +615,7 @@ class SpaceSyncSender:
                 try:
                     next_probe_s = time.monotonic()
                     for chunk_index in range(total_chunks):
+                        _refresh_profile_feedback()
                         if parallel_runtime is not None:
                             with parallel_runtime.state_lock:
                                 if parallel_runtime.completed or parallel_runtime.hash_mismatch:
@@ -547,6 +663,8 @@ class SpaceSyncSender:
                                     paced_data_bytes=paced_data_bytes,
                                     max_rounds=self.config.midstream_repair_max_rounds_per_poll,
                                     max_chunks=self.config.midstream_repair_max_chunks_per_poll,
+                                    stop_requested=stop_requested,
+                                    repair_dedup=repair_dedup,
                                 )
                                 if saw_uplink_now:
                                     last_uplink_activity_s = time.monotonic()
@@ -614,13 +732,17 @@ class SpaceSyncSender:
                             ),
                             destination=destination,
                             stop_requested=stop_requested,
+                            data_bytes=len(chunk_payload),
+                            stop_event=parallel_runtime.stop_event
+                            if parallel_runtime is not None
+                            else None,
                         ):
+                            if parallel_runtime is not None:
+                                with parallel_runtime.state_lock:
+                                    if parallel_runtime.completed or parallel_runtime.hash_mismatch:
+                                        break
                             return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
-                        paced_data_bytes = self._apply_rate_limit(
-                            paced_start_s=paced_start_s,
-                            paced_data_bytes=paced_data_bytes,
-                            just_sent_bytes=len(chunk_payload),
-                        )
+                        paced_data_bytes += len(chunk_payload)
                         chunks_since_metadata += 1
                         (
                             last_metadata_s,
@@ -633,7 +755,17 @@ class SpaceSyncSender:
                             chunks_since_metadata=chunks_since_metadata,
                         )
                         if self.config.inter_packet_delay_s > 0:
-                            time.sleep(self.config.inter_packet_delay_s)
+                            if not self._wait_inter_packet(
+                                stop_requested,
+                                parallel_runtime.stop_event
+                                if parallel_runtime is not None
+                                else None,
+                            ):
+                                if self._should_stop(stop_requested):
+                                    return self._aborted_result(
+                                        manifest.transfer_id.hex(), total_chunks
+                                    )
+                                break
                         if chunk_index > 0 and chunk_index % 4096 == 0:
                             LOGGER.debug(
                                 "transfer_id=%s sent_chunk_progress=%d/%d",
@@ -654,6 +786,7 @@ class SpaceSyncSender:
                     completed=False,
                     outcome="hash_mismatch",
                 )
+            _refresh_profile_feedback()
             if send_initial_data and not feedback_active and total_chunks > 0:
                 (
                     tail_redundancy_sent,
@@ -711,6 +844,9 @@ class SpaceSyncSender:
                     paced_data_bytes=paced_data_bytes,
                     max_rounds=self.config.midstream_repair_max_rounds_per_poll,
                     max_chunks=self.config.midstream_repair_max_chunks_per_poll,
+                    stop_requested=stop_requested,
+                    deadline=feedback_deadline_s,
+                    repair_dedup=repair_dedup,
                 )
                 if saw_uplink_now:
                     last_uplink_activity_s = time.monotonic()
@@ -744,8 +880,7 @@ class SpaceSyncSender:
 
             if not feedback_active:
                 if auto_feedback_enabled:
-                    self._auto_feedback_active = False
-                    self._last_auto_uplink_activity_s = last_uplink_activity_s
+                    self._remember_feedback(destination, False, last_uplink_activity_s)
                 open_loop_completed = not dropped_chunk_indexes
                 LOGGER.info(
                     "send done transfer_id=%s completed=%s dropped_initial=%d",
@@ -773,9 +908,6 @@ class SpaceSyncSender:
             if not completed_by_receiver_signal:
                 completed = False
             idle_timeouts = 0
-            suppressed_duplicate_repairs = 0
-            last_post_fin_signature: tuple[tuple[int, int], ...] | None = None
-            last_post_fin_service_s = 0.0
             last_post_fin_activity_s = time.monotonic()
             if completed_by_receiver_signal:
                 return SendResult(
@@ -786,10 +918,11 @@ class SpaceSyncSender:
                     completed=True,
                 )
             rx_sock.setblocking(True)
-            rx_sock.settimeout(self.config.feedback_wait_s)
-            while effective_max_repair_rounds <= 0 or (
-                post_fin_repair_rounds < effective_max_repair_rounds
-            ):
+            confirmation_deadline_s: float | None = None
+            while True:
+                _refresh_profile_feedback()
+                if self._feedback_provider is not None and not feedback_active:
+                    break
                 if (
                     auto_feedback_enabled
                     and feedback_active
@@ -799,16 +932,34 @@ class SpaceSyncSender:
                 ):
                     _set_feedback_mode(False, "auto_uplink_idle_timeout")
                     break
-                if _feedback_budget_exhausted():
+                now = time.monotonic()
+                if feedback_deadline_s is not None and now >= feedback_deadline_s:
+                    break
+                rounds_exhausted = (
+                    effective_max_repair_rounds > 0
+                    and post_fin_repair_rounds >= effective_max_repair_rounds
+                ) or (
+                    effective_max_feedback_total_rounds > 0
+                    and feedback_budget_rounds >= effective_max_feedback_total_rounds
+                )
+                if rounds_exhausted and confirmation_deadline_s is None:
+                    confirmation_deadline_s = now + self.config.feedback_wait_s * max(
+                        1, self.config.max_feedback_idle_timeouts
+                    )
+                if confirmation_deadline_s is not None and now >= confirmation_deadline_s:
                     LOGGER.warning(
-                        "transfer_id=%s reached_feedback_budget %s",
+                        "transfer_id=%s terminal confirmation timed out",
                         transfer_id_hex,
-                        budget_stop_reason,
                     )
                     break
                 if self._should_stop(stop_requested):
                     return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
-                now = time.monotonic()
+                deadlines = [now + self.config.feedback_wait_s]
+                if feedback_deadline_s is not None:
+                    deadlines.append(feedback_deadline_s)
+                if confirmation_deadline_s is not None:
+                    deadlines.append(confirmation_deadline_s)
+                rx_sock.settimeout(max(0.0001, min(deadlines) - now))
                 if now - last_post_fin_activity_s >= self.config.feedback_wait_s:
                     idle_timeouts += 1
                     LOGGER.debug(
@@ -817,18 +968,26 @@ class SpaceSyncSender:
                         idle_timeouts,
                         self.config.max_feedback_idle_timeouts,
                     )
+                    active_deadlines = [
+                        limit
+                        for limit in (feedback_deadline_s, confirmation_deadline_s)
+                        if limit is not None
+                    ]
                     if self._sendto_with_interrupt(
                         sock=tx_sock,
                         payload=encode_metadata(manifest),
                         destination=destination,
                         stop_requested=stop_requested,
+                        deadline=min(active_deadlines) if active_deadlines else None,
                     ):
                         LOGGER.debug(
                             "transfer_id=%s resent_metadata_after_feedback_timeout",
                             transfer_id_hex,
                         )
                     else:
-                        return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
+                        if self._should_stop(stop_requested):
+                            return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
+                        break  # Deadline expiry is incomplete, not user cancellation.
                     last_post_fin_activity_s = now
                     if idle_timeouts >= self.config.max_feedback_idle_timeouts:
                         LOGGER.warning(
@@ -885,19 +1044,11 @@ class SpaceSyncSender:
                         hash_mismatch = True
                         completed = False
                         break
+                    if confirmation_deadline_s is not None:
+                        continue
                     if status.state != TransferState.INCOMPLETE:
                         continue
                     if not status.missing_ranges:
-                        continue
-                    request_signature = tuple(status.missing_ranges)
-                    now = time.monotonic()
-                    if (
-                        self.config.repair_duplicate_suppression_s > 0
-                        and last_post_fin_signature == request_signature
-                        and now - last_post_fin_service_s
-                        < self.config.repair_duplicate_suppression_s
-                    ):
-                        suppressed_duplicate_repairs += 1
                         continue
                     repaired_now, _, paced_data_bytes = self._send_requested_repairs(
                         sock=tx_sock,
@@ -908,13 +1059,15 @@ class SpaceSyncSender:
                         missing_ranges=status.missing_ranges,
                         paced_start_s=paced_start_s,
                         paced_data_bytes=paced_data_bytes,
+                        stop_requested=stop_requested,
+                        deadline=feedback_deadline_s,
+                        repair_dedup=repair_dedup,
                     )
                     repaired_chunks += repaired_now
-                    repair_rounds += 1
-                    feedback_budget_rounds += 1
-                    post_fin_repair_rounds += 1
-                    last_post_fin_signature = request_signature
-                    last_post_fin_service_s = now
+                    if repaired_now > 0:
+                        repair_rounds += 1
+                        feedback_budget_rounds += 1
+                        post_fin_repair_rounds += 1
                     continue
             if (
                 effective_max_repair_rounds > 0
@@ -930,17 +1083,16 @@ class SpaceSyncSender:
         LOGGER.info(
             (
                 "send done transfer_id=%s completed=%s repaired_chunks=%d "
-                "repair_rounds=%d suppressed_duplicates=%d"
+                "repair_rounds=%d suppressed_duplicate_requests=%d"
             ),
             transfer_id_hex,
             completed,
             repaired_chunks,
             repair_rounds,
-            suppressed_duplicate_repairs if feedback_active else 0,
+            repair_dedup.suppressed_requests,
         )
         if auto_feedback_enabled:
-            self._auto_feedback_active = feedback_active
-            self._last_auto_uplink_activity_s = last_uplink_activity_s
+            self._remember_feedback(destination, feedback_active, last_uplink_activity_s)
         return SendResult(
             transfer_id_hex=manifest.transfer_id.hex(),
             total_chunks=total_chunks,
@@ -951,6 +1103,8 @@ class SpaceSyncSender:
             if hash_mismatch
             else "verified_complete"
             if completed
+            else "sent_unconfirmed"
+            if not feedback_active
             else "incomplete",
         )
 
@@ -969,6 +1123,30 @@ class SpaceSyncSender:
             outcome="cancelled",
         )
 
+    def _wait_inter_packet(
+        self,
+        stop_requested: Callable[[], bool] | None,
+        stop_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> bool:
+        end = time.monotonic() + self.config.inter_packet_delay_s
+        while True:
+            now = time.monotonic()
+            if (
+                self._should_stop(stop_requested)
+                or (stop_event is not None and stop_event.is_set())
+                or (deadline is not None and now >= deadline)
+            ):
+                return False
+            remaining = min(end, deadline) - now if deadline is not None else end - now
+            if remaining <= 0:
+                return True
+            wait = min(0.05, remaining)
+            if stop_event is None:
+                time.sleep(wait)
+            else:
+                stop_event.wait(wait)
+
     def _sendto_with_interrupt(
         self,
         *,
@@ -976,24 +1154,54 @@ class SpaceSyncSender:
         payload: bytes,
         destination: tuple[str, int],
         stop_requested: Callable[[], bool] | None,
+        data_bytes: int = 0,
+        stop_event: threading.Event | None = None,
+        deadline: float | None = None,
     ) -> bool:
-        while True:
-            try:
-                sock.sendto(payload, destination)
-                return True
-            except BlockingIOError:
-                if self._should_stop(stop_requested):
+        if data_bytes and not self._pace_data(
+            destination, data_bytes, stop_requested, stop_event, deadline
+        ):
+            return False
+
+        def cancelled() -> bool:
+            return self._should_stop(stop_requested) or (
+                stop_event is not None and stop_event.is_set()
+            )
+
+        get_timeout = getattr(sock, "gettimeout", None)
+        original_timeout = get_timeout() if deadline is not None and callable(get_timeout) else None
+        can_bound_timeout = (
+            deadline is not None
+            and callable(get_timeout)
+            and (original_timeout is None or isinstance(original_timeout, (int, float)))
+        )
+        try:
+            while True:
+                now = time.monotonic()
+                if cancelled() or (deadline is not None and now >= deadline):
                     return False
-                time.sleep(0.001)
-            except TimeoutError:
-                if self._should_stop(stop_requested):
-                    return False
-                if self.config.enable_feedback:
-                    raise
-                if stop_requested is None:
-                    # Avoid spinning forever for direct callers that do not provide
-                    # cooperative cancellation in open-loop mode.
-                    raise
+                if can_bound_timeout and original_timeout != 0:
+                    assert deadline is not None
+                    timeout = min(0.05, deadline - now)
+                    if original_timeout is not None:
+                        timeout = min(timeout, original_timeout)
+                    sock.settimeout(timeout)
+                try:
+                    sock.sendto(payload, destination)
+                    return True
+                except BlockingIOError:
+                    if cancelled():
+                        return False
+                    time.sleep(0.001)
+                except TimeoutError:
+                    if cancelled():
+                        return False
+                    if stop_requested is None and stop_event is None and deadline is None:
+                        raise
+                    time.sleep(0.001)
+        finally:
+            if can_bound_timeout:
+                sock.settimeout(original_timeout)
 
     def _maybe_send_beacon(
         self,
@@ -1014,7 +1222,7 @@ class SpaceSyncSender:
                 encode_beacon(BeaconRole.SENDER, transfer_id, peer_beacon_age_ms),
                 destination,
             )
-        except BlockingIOError:
+        except (BlockingIOError, TimeoutError):
             return last_beacon_s
         return now
 
@@ -1039,7 +1247,7 @@ class SpaceSyncSender:
             return last_metadata_s, chunks_since_metadata
         try:
             sock.sendto(encode_metadata(manifest), destination)
-        except BlockingIOError:
+        except (BlockingIOError, TimeoutError):
             return last_metadata_s, chunks_since_metadata
         return time.monotonic(), 0
 
@@ -1133,16 +1341,14 @@ class SpaceSyncSender:
                 payload=encode_data_chunk(manifest.transfer_id, chunk_index, chunk_payload),
                 destination=destination,
                 stop_requested=stop_requested,
+                data_bytes=len(chunk_payload),
             ):
                 return resent, paced_data_bytes, True
-            paced_data_bytes = self._apply_rate_limit(
-                paced_start_s=paced_start_s,
-                paced_data_bytes=paced_data_bytes,
-                just_sent_bytes=len(chunk_payload),
-            )
+            paced_data_bytes += len(chunk_payload)
             resent += 1
             if self.config.inter_packet_delay_s > 0:
-                time.sleep(self.config.inter_packet_delay_s)
+                if not self._wait_inter_packet(stop_requested):
+                    return resent, paced_data_bytes, True
         return resent, paced_data_bytes, False
 
     def _send_requested_repairs(
@@ -1157,42 +1363,59 @@ class SpaceSyncSender:
         paced_start_s: float,
         paced_data_bytes: int,
         stop_event: threading.Event | None = None,
+        stop_requested: Callable[[], bool] | None = None,
+        deadline: float | None = None,
+        repair_dedup: RepairRequestDeduplicator | None = None,
+        reserved: bool = False,
     ) -> tuple[int, bool, int]:
-        indexes = islice(
-            iter_range_chunks(missing_ranges, total_chunks),
-            max(1, self.config.repair_worker_max_chunks_per_burst),
-        )
-        repaired = 0
-        for chunk_index in indexes:
-            if stop_event is not None and stop_event.is_set():
-                break
-            chunk_payload = chunk_reader(chunk_index)
-            if not chunk_payload:
-                continue
-            while True:
-                if stop_event is not None and stop_event.is_set():
-                    return repaired, False, paced_data_bytes
-                try:
-                    sock.sendto(
-                        encode_data_chunk(manifest.transfer_id, chunk_index, chunk_payload),
-                        destination,
-                    )
-                    break
-                except BlockingIOError:
-                    time.sleep(0.001)
-            paced_data_bytes = self._apply_rate_limit(
-                paced_start_s=paced_start_s,
-                paced_data_bytes=paced_data_bytes,
-                just_sent_bytes=len(chunk_payload),
-                stop_event=stop_event,
+        def cancelled() -> bool:
+            return self._should_stop(stop_requested) or (
+                stop_event is not None and stop_event.is_set()
             )
-            repaired += 1
-            if self.config.inter_packet_delay_s > 0:
-                if stop_event is None:
-                    time.sleep(self.config.inter_packet_delay_s)
-                else:
-                    stop_event.wait(self.config.inter_packet_delay_s)
-        return repaired, False, paced_data_bytes
+
+        budget = max(1, self.config.repair_worker_max_chunks_per_burst)
+        if (
+            repair_dedup is not None
+            and not reserved
+            and not repair_dedup.admit(missing_ranges, time.monotonic())
+        ):
+            return 0, False, paced_data_bytes
+        indexes = islice(iter_range_chunks(missing_ranges, total_chunks), budget)
+        repaired = 0
+        try:
+            for chunk_index in indexes:
+                if cancelled():
+                    break
+                chunk_payload = chunk_reader(chunk_index)
+                if not chunk_payload:
+                    continue
+                if not self._sendto_with_interrupt(
+                    sock=sock,
+                    payload=encode_data_chunk(manifest.transfer_id, chunk_index, chunk_payload),
+                    destination=destination,
+                    stop_requested=cancelled
+                    if stop_requested is not None or stop_event is not None
+                    else None,
+                    data_bytes=len(chunk_payload),
+                    stop_event=stop_event,
+                    deadline=deadline,
+                ):
+                    return repaired, False, paced_data_bytes
+                paced_data_bytes += len(chunk_payload)
+                repaired += 1
+                if self.config.inter_packet_delay_s > 0:
+                    if not self._wait_inter_packet(stop_requested, stop_event, deadline):
+                        return repaired, False, paced_data_bytes
+            return repaired, False, paced_data_bytes
+        finally:
+            if repair_dedup is not None:
+                expected = sum(
+                    max(0, min(stop, total_chunks) - max(0, start))
+                    for start, stop in merge_ranges(missing_ranges)
+                )
+                repair_dedup.complete(
+                    missing_ranges, time.monotonic(), serviced=expected > 0 and repaired == expected
+                )
 
     def _drain_repair_requests(
         self,
@@ -1208,6 +1431,9 @@ class SpaceSyncSender:
         max_rounds: int,
         max_chunks: int,
         on_terminal: Callable[[TransferState], None] | None = None,
+        stop_requested: Callable[[], bool] | None = None,
+        deadline: float | None = None,
+        repair_dedup: RepairRequestDeduplicator | None = None,
     ) -> tuple[int, int, int, bool, bool]:
         repaired_chunks = 0
         repair_rounds = 0
@@ -1262,29 +1488,44 @@ class SpaceSyncSender:
                     missing_ranges=repair_ranges,
                     paced_start_s=paced_start_s,
                     paced_data_bytes=paced_data_bytes,
+                    stop_requested=stop_requested,
+                    deadline=deadline,
+                    repair_dedup=repair_dedup,
                 )
                 repaired_chunks += repaired_now
-                repair_rounds += 1
+                if repaired_now > 0:
+                    repair_rounds += 1
                 continue
         return repaired_chunks, repair_rounds, paced_data_bytes, completed, saw_uplink
 
-    def _apply_rate_limit(
+    def _pace_data(
         self,
-        *,
-        paced_start_s: float,
-        paced_data_bytes: int,
-        just_sent_bytes: int,
+        destination: tuple[str, int],
+        payload_bytes: int,
+        stop_requested: Callable[[], bool] | None = None,
         stop_event: threading.Event | None = None,
-    ) -> int:
-        new_total = paced_data_bytes + just_sent_bytes
-        if self.config.max_data_rate_bps <= 0:
-            return new_total
-        elapsed_s = time.monotonic() - paced_start_s
-        # Convert payload bytes to bits so the configured limit matches the CLI name.
-        target_elapsed_s = (new_total * 8) / float(self.config.max_data_rate_bps)
-        if target_elapsed_s > elapsed_s:
-            if stop_event is None:
-                time.sleep(target_elapsed_s - elapsed_s)
-            else:
-                stop_event.wait(target_elapsed_s - elapsed_s)
-        return new_total
+        deadline: float | None = None,
+    ) -> bool:
+        def cancelled() -> bool:
+            return self._should_stop(stop_requested) or (
+                stop_event is not None and stop_event.is_set()
+            )
+
+        if cancelled() or (deadline is not None and time.monotonic() >= deadline):
+            return False
+        if self._data_pacer is not None:
+            interrupt = (
+                _PacingInterrupt(cancelled, deadline)
+                if deadline is not None or stop_requested is not None
+                else stop_event
+            )
+            self._data_pacer(payload_bytes, interrupt)
+            return not cancelled() and (interrupt is None or not interrupt.is_set())
+        return self._pacing.wait(
+            destination,
+            payload_bytes,
+            self.config.max_data_rate_bps,
+            self.config.chunk_size,
+            stop_requested=cancelled,
+            deadline=deadline,
+        )

@@ -204,6 +204,35 @@ def test_receiver_monitor_ipc_cleans_up_stale_socket_path(tmp_path: Path) -> Non
     assert not ipc_socket_path.exists()
 
 
+def test_receiver_terminal_event_includes_throttled_backfills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receiver_dir = tmp_path / "rx-final-backfills"
+    receiver = SpaceSyncReceiver(
+        bind_host="127.0.0.1",
+        bind_port=0,
+        config=ReceiverConfig(output_dir=receiver_dir, enable_feedback=False),
+    )
+    events: list[dict[str, object]] = []
+    monkeypatch.setattr(receiver, "_publish_monitor_event", events.append)
+    monkeypatch.setattr(receiver_module, "_MONITOR_IPC_MIN_UPDATE_INTERVAL_S", 3600)
+    payload = b"A" * 128 + b"B" * 128 + b"C" * 128
+    manifest = TransferManifest.from_bytes(raw=payload, file_name="final.bin", chunk_size=128)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        receiver._prepare_transfer(sock, manifest, ("127.0.0.1", 9001))
+        for index in (0, 2, 1):
+            receiver._accept_data(
+                sock, manifest.transfer_id, index, payload[index * 128 : (index + 1) * 128]
+            )
+    assert (receiver_dir / "final.bin").read_bytes() == payload
+    updates = [event for event in events if event["type"] == "transfer_update"]
+    assert updates[-1]["backfill_chunks"] == 0
+    terminal = events[-1]
+    assert terminal["type"] == "transfer_terminal"
+    assert terminal["state"] == "COMPLETE"
+    assert terminal["backfill_chunks"] == 1
+
+
 def test_feedback_zero_chunk_waits_for_receiver_confirmation(tmp_path: Path) -> None:
     receiver_dir = tmp_path / "rx-empty-feedback"
     receiver = SpaceSyncReceiver(
@@ -683,6 +712,7 @@ def test_feedback_mode_times_out_without_receiver(tmp_path: Path) -> None:
             chunk_size=256,
             enable_feedback=True,
             feedback_wait_s=0.1,
+            transfer_silence_timeout_s=0.2,
             max_feedback_idle_timeouts=1,
             max_repair_rounds=3,
         )

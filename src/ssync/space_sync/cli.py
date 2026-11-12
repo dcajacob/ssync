@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -99,6 +100,10 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
     parser = argparse.ArgumentParser(description="Space Sync UDP file transport prototype")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    from .lab import add_arguments as add_lab_arguments
+
+    add_lab_arguments(subparsers.add_parser("lab", help="Open a local tc/netem test lab"))
+
     recv = subparsers.add_parser("receive", help="Run a Space Sync receiver")
     _add_receiver_limits(recv, g)
     recv.add_argument("--bind-host", default=g("bind_host", "127.0.0.1"))
@@ -150,6 +155,34 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
         "--max-repair-chunks-per-request",
         type=int,
         default=g("max_repair_chunks_per_request", 256),
+        hidden=True,
+    )
+    _add_cli_argument(
+        recv,
+        "--repair-pipeline-batches",
+        type=int,
+        default=g("repair_pipeline_batches", 8),
+        hidden=True,
+    )
+    _add_cli_argument(
+        recv,
+        "--adaptive-repair-window",
+        action=argparse.BooleanOptionalAction,
+        default=g("adaptive_repair_window", True),
+        hidden=True,
+    )
+    _add_cli_argument(
+        recv,
+        "--adaptive-repair-timeout",
+        action=argparse.BooleanOptionalAction,
+        default=g("adaptive_repair_timeout", True),
+        hidden=True,
+    )
+    _add_cli_argument(
+        recv,
+        "--repair-pipeline-max-batches",
+        type=int,
+        default=g("repair_pipeline_max_batches", 64),
         hidden=True,
     )
     _add_cli_argument(
@@ -277,6 +310,7 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
     _add_server_args(ssyncd, g)
 
     send = subparsers.add_parser("send", help="Send file(s) over Space Sync")
+    _add_streaming_args(send, g, sender=True)
     send.add_argument("files", nargs="+")
     send.add_argument("--dest-host", default=g("dest_host", "127.0.0.1"))
     send.add_argument("--dest-port", type=int, default=g("dest_port", 9000))
@@ -322,7 +356,7 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
         send,
         "--max-repair-rounds",
         type=int,
-        default=g("max_repair_rounds", 32),
+        default=g("max_repair_rounds", 64),
         hidden=True,
     )
     _add_cli_argument(
@@ -376,7 +410,7 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
         send,
         "--repair-duplicate-suppression-s",
         type=float,
-        default=g("repair_duplicate_suppression_s", 0.2),
+        default=g("repair_duplicate_suppression_s", 1.0),
         hidden=True,
     )
     _add_cli_argument(
@@ -432,28 +466,28 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
         send,
         "--revisit-incomplete-passes",
         type=int,
-        default=g("revisit_incomplete_passes", 2),
+        default=g("revisit_incomplete_passes", None),
         hidden=True,
     )
     _add_cli_argument(
         send,
         "--revisit-max-rounds-per-pass",
         type=int,
-        default=g("revisit_max_rounds_per_pass", 8),
+        default=g("revisit_max_rounds_per_pass", None),
         hidden=True,
     )
     _add_cli_argument(
         send,
         "--primary-feedback-max-rounds",
         type=int,
-        default=g("primary_feedback_max_rounds", 0),
+        default=g("primary_feedback_max_rounds", None),
         hidden=True,
     )
     _add_cli_argument(
         send,
         "--primary-feedback-max-seconds",
         type=float,
-        default=g("primary_feedback_max_seconds", 0.0),
+        default=g("primary_feedback_max_seconds", None),
         hidden=True,
     )
     send.add_argument(
@@ -509,7 +543,66 @@ def _build_ssyncd_parser(config_defaults: dict[str, Any] | None = None) -> argpa
     return parser
 
 
+def _add_streaming_args(
+    parser: argparse.ArgumentParser, g: Callable[[str, Any], Any], *, sender: bool = False
+) -> None:
+    parser.add_argument(
+        "--streaming-repairs",
+        action=argparse.BooleanOptionalAction,
+        default=g("streaming_repairs", True),
+        help="Repair alongside original DATA and across files",
+    )
+    if sender:
+        parser.add_argument(
+            "--adaptive-feedback",
+            action=argparse.BooleanOptionalAction,
+            default=g("adaptive_feedback", True),
+            help="Continue open-loop on uplink loss; delay replay until a prolonged outage",
+        )
+        for name, default, help_text in (
+            ("uplink_loss_timeout_s", 5.0, "Silence before treating the uplink as lost"),
+            ("uplink_repeat_after_s", 30.0, "Silence before replaying unconfirmed files"),
+            ("uplink_recovery_hold_s", 2.0, "Stable uplink period before resuming repairs"),
+        ):
+            parser.add_argument(
+                "--" + name.replace("_", "-"), type=float, default=g(name, default), help=help_text
+            )
+        parser.add_argument(
+            "--uplink-max-repeat-passes",
+            type=int,
+            default=g("uplink_max_repeat_passes", 3),
+            help="Full replays of an unconfirmed file per uplink outage (0 means no limit)",
+        )
+        parser.add_argument(
+            "--repair-policy",
+            choices=("priority", "weighted"),
+            default=g("repair_policy", "priority"),
+        )
+        parser.add_argument(
+            "--repair-share",
+            type=float,
+            default=g("repair_share", 0.10),
+            help="Repair wire-byte share when weighted (default: 0.10)",
+        )
+
+
+def _resolve_sender_limits(args: argparse.Namespace, *, sync: bool) -> None:
+    streaming = getattr(args, "streaming_repairs", False)
+    defaults = {
+        "primary_feedback_max_rounds": 0 if streaming or not sync else 64,
+        "primary_feedback_max_seconds": 0.0 if streaming or not sync else 8.0,
+        "revisit_incomplete_passes": 0 if streaming else 2,
+        "revisit_max_rounds_per_pass": 8,
+    }
+    if args.revisit_incomplete_passes is None and args.revisit_max_rounds_per_pass is not None:
+        defaults["revisit_incomplete_passes"] = 2
+    for key, value in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+
+
 def _add_receiver_limits(parser: argparse.ArgumentParser, g: Callable[[str, Any], Any]) -> None:
+    _add_streaming_args(parser, g)
     parser.add_argument(
         "--incomplete-retention-s", type=float, default=g("incomplete_retention_s", 86400.0)
     )
@@ -583,6 +676,34 @@ def _add_server_args(parser: argparse.ArgumentParser, g: Callable[[str, Any], An
         "--max-repair-chunks-per-request",
         type=int,
         default=g("max_repair_chunks_per_request", 256),
+        hidden=True,
+    )
+    _add_cli_argument(
+        parser,
+        "--repair-pipeline-batches",
+        type=int,
+        default=g("repair_pipeline_batches", 8),
+        hidden=True,
+    )
+    _add_cli_argument(
+        parser,
+        "--adaptive-repair-window",
+        action=argparse.BooleanOptionalAction,
+        default=g("adaptive_repair_window", True),
+        hidden=True,
+    )
+    _add_cli_argument(
+        parser,
+        "--adaptive-repair-timeout",
+        action=argparse.BooleanOptionalAction,
+        default=g("adaptive_repair_timeout", True),
+        hidden=True,
+    )
+    _add_cli_argument(
+        parser,
+        "--repair-pipeline-max-batches",
+        type=int,
+        default=g("repair_pipeline_max_batches", 64),
         hidden=True,
     )
     _add_cli_argument(
@@ -704,6 +825,7 @@ def _add_sync_args(
     g: Callable[[str, Any], Any],
     config_defaults: dict[str, Any] | None,
 ) -> None:
+    _add_streaming_args(parser, g, sender=True)
     parser.add_argument(
         "paths",
         nargs="+",
@@ -812,7 +934,7 @@ def _add_sync_args(
         parser,
         "--max-repair-rounds",
         type=int,
-        default=g("max_repair_rounds", 32),
+        default=g("max_repair_rounds", 64),
         hidden=True,
     )
     _add_cli_argument(
@@ -866,7 +988,7 @@ def _add_sync_args(
         parser,
         "--repair-duplicate-suppression-s",
         type=float,
-        default=g("repair_duplicate_suppression_s", 0.2),
+        default=g("repair_duplicate_suppression_s", 1.0),
         hidden=True,
     )
     _add_cli_argument(
@@ -922,28 +1044,28 @@ def _add_sync_args(
         parser,
         "--revisit-incomplete-passes",
         type=int,
-        default=g("revisit_incomplete_passes", 2),
+        default=g("revisit_incomplete_passes", None),
         hidden=True,
     )
     _add_cli_argument(
         parser,
         "--revisit-max-rounds-per-pass",
         type=int,
-        default=g("revisit_max_rounds_per_pass", 8),
+        default=g("revisit_max_rounds_per_pass", None),
         hidden=True,
     )
     _add_cli_argument(
         parser,
         "--primary-feedback-max-rounds",
         type=int,
-        default=g("primary_feedback_max_rounds", 64),
+        default=g("primary_feedback_max_rounds", None),
         hidden=True,
     )
     _add_cli_argument(
         parser,
         "--primary-feedback-max-seconds",
         type=float,
-        default=g("primary_feedback_max_seconds", 8.0),
+        default=g("primary_feedback_max_seconds", None),
         hidden=True,
     )
     parser.add_argument(
@@ -1005,6 +1127,11 @@ def _run_receiver_common(
     max_file_size_bytes: int = 8 * 1024**3,
     max_active_transfers: int = 64,
     max_active_allocation_bytes: int = 32 * 1024**3,
+    repair_pipeline_batches: int = 8,
+    adaptive_repair_window: bool = True,
+    adaptive_repair_timeout: bool = True,
+    repair_pipeline_max_batches: int = 64,
+    streaming_repairs: bool = True,
 ) -> int:
     resolved_monitor_ipc_socket = monitor_ipc_socket or _default_monitor_ipc_socket_for_dir(
         output_dir
@@ -1014,6 +1141,7 @@ def _run_receiver_common(
         bind_port=bind_port,
         config=ReceiverConfig(
             output_dir=output_dir,
+            streaming_repairs=streaming_repairs,
             incomplete_retention_s=incomplete_retention_s,
             max_file_size_bytes=max_file_size_bytes,
             max_active_transfers=max_active_transfers,
@@ -1024,6 +1152,10 @@ def _run_receiver_common(
             periodic_repair_request_s=max(0.0, periodic_repair_request_s),
             periodic_repair_min_seen_chunks=max(1, periodic_repair_min_seen_chunks),
             max_repair_chunks_per_request=max(0, max_repair_chunks_per_request),
+            repair_pipeline_batches=max(1, min(64, repair_pipeline_batches)),
+            adaptive_repair_window=adaptive_repair_window,
+            adaptive_repair_timeout=adaptive_repair_timeout,
+            repair_pipeline_max_batches=max(1, min(64, repair_pipeline_max_batches)),
             adaptive_leading_hole_boost=adaptive_leading_hole_boost,
             leading_hole_start_threshold_chunks=max(0, leading_hole_start_threshold_chunks),
             leading_hole_min_span_chunks=max(1, leading_hole_min_span_chunks),
@@ -1086,6 +1218,11 @@ def _run_receiver(args: argparse.Namespace) -> int:
         periodic_repair_request_s=args.periodic_repair_request_s,
         periodic_repair_min_seen_chunks=args.periodic_repair_min_seen_chunks,
         max_repair_chunks_per_request=args.max_repair_chunks_per_request,
+        repair_pipeline_batches=args.repair_pipeline_batches,
+        adaptive_repair_window=args.adaptive_repair_window,
+        adaptive_repair_timeout=args.adaptive_repair_timeout,
+        streaming_repairs=args.streaming_repairs,
+        repair_pipeline_max_batches=args.repair_pipeline_max_batches,
         adaptive_leading_hole_boost=args.adaptive_leading_hole_boost,
         leading_hole_start_threshold_chunks=args.leading_hole_start_threshold_chunks,
         leading_hole_min_span_chunks=args.leading_hole_min_span_chunks,
@@ -1124,6 +1261,11 @@ def _run_server(args: argparse.Namespace) -> int:
         periodic_repair_request_s=args.periodic_repair_request_s,
         periodic_repair_min_seen_chunks=args.periodic_repair_min_seen_chunks,
         max_repair_chunks_per_request=args.max_repair_chunks_per_request,
+        repair_pipeline_batches=args.repair_pipeline_batches,
+        adaptive_repair_window=args.adaptive_repair_window,
+        adaptive_repair_timeout=args.adaptive_repair_timeout,
+        streaming_repairs=args.streaming_repairs,
+        repair_pipeline_max_batches=args.repair_pipeline_max_batches,
         adaptive_leading_hole_boost=args.adaptive_leading_hole_boost,
         leading_hole_start_threshold_chunks=args.leading_hole_start_threshold_chunks,
         leading_hole_min_span_chunks=args.leading_hole_min_span_chunks,
@@ -1160,10 +1302,19 @@ def _outcome(result: Any) -> str:
 
 
 def _run_sender(args: argparse.Namespace) -> int:
+    _resolve_sender_limits(args, sync=False)
     feedback_forced_on = args.feedback is True
     feedback_forced_off = args.feedback is False
     sender = SpaceSyncSender(
         config=SenderConfig(
+            streaming_repairs=getattr(args, "streaming_repairs", False),
+            repair_policy=getattr(args, "repair_policy", "priority"),
+            repair_share=getattr(args, "repair_share", 0.10),
+            adaptive_feedback=getattr(args, "adaptive_feedback", True),
+            uplink_loss_timeout_s=getattr(args, "uplink_loss_timeout_s", 5.0),
+            uplink_repeat_after_s=getattr(args, "uplink_repeat_after_s", 30.0),
+            uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
+            uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
             chunk_size=args.chunk_size,
             manifest_repeats=args.manifest_repeats,
             inter_packet_delay_s=args.inter_packet_delay_s,
@@ -1302,7 +1453,7 @@ def _collect_sync_items(
     excludes: list[str],
     source_prefix: str | None = None,
 ) -> list[tuple[Path, str]]:
-    source = source.resolve()
+    source = source.absolute()
     remote_root_path = PurePosixPath(remote_root)
     if source.is_file():
         if source_prefix is not None:
@@ -1349,12 +1500,12 @@ def _expand_sync_sources(source_args: list[str]) -> list[Path]:
     for value in source_args:
         matched_paths: list[Path]
         if glob.has_magic(value):
-            matches = [Path(match).resolve() for match in glob.glob(value, recursive=True)]
+            matches = [Path(match).absolute() for match in glob.glob(value, recursive=True)]
             if not matches:
                 raise ValueError(f"source pattern matched no paths: {value}")
             matched_paths = sorted(matches)
         else:
-            matched_paths = [Path(value).resolve()]
+            matched_paths = [Path(value).absolute()]
         for matched in matched_paths:
             if matched in seen:
                 continue
@@ -1379,7 +1530,8 @@ def _is_unchanged(
     if checksum:
         source_hash = SpaceSyncSender.local_file_checksum(source_file)
         return remote_info.sha256 == source_hash
-    return source_stat.st_mtime_ns == remote_info.mtime_ns
+    # Zero also represents an mtime unavailable in the unsigned wire field.
+    return remote_info.mtime_ns != 0 and source_stat.st_mtime_ns == remote_info.mtime_ns
 
 
 def _retransmission_key(
@@ -1456,6 +1608,7 @@ class _RevisitEntry:
 
 
 def _run_sync(args: argparse.Namespace) -> int:
+    _resolve_sender_limits(args, sync=True)
     if len(args.paths) < 2:
         print("sync error: expected at least one source and one destination")
         return 2
@@ -1463,6 +1616,10 @@ def _run_sync(args: argparse.Namespace) -> int:
     destination_args = [args.paths[-1], *args.destinations]
     try:
         sources = _expand_sync_sources(source_args)
+        internal_paths = {
+            args.state_file.resolve(),
+            args.state_file.with_suffix(args.state_file.suffix + ".tmp").resolve(),
+        }
         sync_plans: list[tuple[str, list[tuple[Path, str]]]] = []
         for destination in destination_args:
             destination_host, remote_root = _parse_destination(destination)
@@ -1472,7 +1629,8 @@ def _run_sync(args: argparse.Namespace) -> int:
             for source in sources:
                 source_prefix = source.name if len(sources) > 1 else None
                 destination_items.extend(
-                    _collect_sync_items(
+                    item
+                    for item in _collect_sync_items(
                         source,
                         remote_root,
                         recursive=args.recursive,
@@ -1480,6 +1638,7 @@ def _run_sync(args: argparse.Namespace) -> int:
                         excludes=args.exclude,
                         source_prefix=source_prefix,
                     )
+                    if item[0].resolve() not in internal_paths
                 )
             sync_plans.append((destination_host, destination_items))
     except ValueError as exc:
@@ -1499,6 +1658,14 @@ def _run_sync(args: argparse.Namespace) -> int:
     feedback_forced_off = args.feedback is False
     sender = SpaceSyncSender(
         config=SenderConfig(
+            streaming_repairs=getattr(args, "streaming_repairs", False),
+            repair_policy=getattr(args, "repair_policy", "priority"),
+            repair_share=getattr(args, "repair_share", 0.10),
+            adaptive_feedback=getattr(args, "adaptive_feedback", True),
+            uplink_loss_timeout_s=getattr(args, "uplink_loss_timeout_s", 5.0),
+            uplink_repeat_after_s=getattr(args, "uplink_repeat_after_s", 30.0),
+            uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
+            uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
             chunk_size=args.chunk_size,
             manifest_repeats=args.manifest_repeats,
             inter_packet_delay_s=args.inter_packet_delay_s,
@@ -1529,8 +1696,65 @@ def _run_sync(args: argparse.Namespace) -> int:
         )
     )
 
+    streaming_mode = sender.config.streaming_repairs and hasattr(sender, "open_session")
+    sessions: dict[str, Any] = {}
+    pending_handles: dict[str, tuple[Any, Any]] = {}
+    pending_entries: list[tuple[Any, Any, dict[str, object]]] = []
     failed = 0
     sent_count = 0
+
+    def harvest_streaming() -> None:
+        nonlocal sent_count, failed
+        if not streaming_mode:
+            return
+        waiting = []
+        for session, handle, pending_entry in pending_entries:
+            if not handle.done.is_set():
+                waiting.append((session, handle, pending_entry))
+                continue
+            if args.revisit_incomplete_passes > 0 and session.can_revisit(handle):
+                waiting.append((session, handle, pending_entry))
+                continue
+            terminal = handle.wait()
+            sent_count += int(terminal.transmission_complete)
+            failed += int(not terminal.transmission_complete)
+            pending_entry.update(
+                status="sent" if terminal.transmission_complete else "incomplete",
+                repaired=terminal.repaired_chunks,
+                rounds=terminal.repair_rounds,
+                completed=terminal.completed,
+                outcome=terminal.outcome,
+            )
+        pending_entries[:] = waiting
+        for session in sessions.values():
+            if args.revisit_incomplete_passes > 0:
+                session.reap(retain_incomplete=True)
+            else:
+                session.reap()
+
+    def primary_send(**kwargs: Any) -> SendResult:
+        if not streaming_mode:
+            return sender.send_file(**kwargs)
+        host = kwargs.pop("destination_host")
+        port = kwargs.pop("destination_port")
+        stop = kwargs.pop("stop_requested", None)
+        session = sessions.get(host)
+        if session is None:
+            session = sessions[host] = sender.open_session(host, port, stop)
+        handle = session.submit(**kwargs)
+        handle.wait_primary()
+        if handle.done.is_set() and not (
+            args.revisit_incomplete_passes > 0 and session.can_revisit(handle)
+        ):
+            return handle.wait()
+        pending_handles[handle.manifest.transfer_id.hex()] = session, handle
+        return SendResult(
+            handle.manifest.transfer_id.hex(),
+            handle.manifest.total_chunks,
+            completed=False,
+            outcome="streaming",
+        )
+
     skipped_count = 0
     dry_run_count = 0
     should_query_destination = bool(args.skip_unchanged)
@@ -1571,6 +1795,8 @@ def _run_sync(args: argparse.Namespace) -> int:
                 digest = sha256()
                 with source_file.open("rb") as stream:
                     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        if checksum_prefetch_stop.is_set():
+                            return
                         digest.update(chunk)
                 checksum_value = digest.digest()
                 with checksum_prefetch_cv:
@@ -1607,7 +1833,7 @@ def _run_sync(args: argparse.Namespace) -> int:
         checksum_prefetch_stop.set()
         with checksum_prefetch_cv:
             checksum_prefetch_cv.notify_all()
-        checksum_prefetch_thread.join(timeout=1.0)
+        checksum_prefetch_thread.join()
         checksum_prefetch_thread = None
 
     def _get_prefetched_checksum(source_file: Path) -> bytes | None:
@@ -1643,6 +1869,10 @@ def _run_sync(args: argparse.Namespace) -> int:
         return None
 
     def _refresh_auto_feedback_idle_state() -> None:
+        if getattr(sender.config, "streaming_repairs", False) and getattr(
+            sender.config, "adaptive_feedback", True
+        ):
+            return  # The destination session owns link health and replay hysteresis.
         if feedback_forced_off or feedback_forced_on:
             return
         if not bool(getattr(sender, "_auto_feedback_active", False)):
@@ -1659,23 +1889,36 @@ def _run_sync(args: argparse.Namespace) -> int:
         if (time.monotonic() - float(last_uplink_activity_s)) >= idle_timeout_s:
             sender._auto_feedback_active = False
 
-    def _open_loop_mode_active() -> bool:
+    def _open_loop_mode_active(destination_host: str | None = None) -> bool:
         if feedback_forced_off:
             return True
         if feedback_forced_on:
             return False
+        if destination_host is None:
+            return any(_open_loop_mode_active(host) for host, items in sync_plans if items)
+        session = sessions.get(destination_host)
+        if session is not None and sender.config.adaptive_feedback:
+            return not session.feedback_expected
+        known_feedback = getattr(sender, "_known_feedback", None)
+        if callable(known_feedback):
+            if not getattr(sender, "_feedback_peers", {}):
+                return True
+            try:
+                destination = socket.gethostbyname(destination_host), args.dest_port
+            except OSError:
+                return True
+            return not known_feedback(destination)
         _refresh_auto_feedback_idle_state()
         return not bool(getattr(sender, "_auto_feedback_active", False))
 
-    def _feedback_mode_active_for_repairs() -> bool:
-        if feedback_forced_on:
-            return True
-        if feedback_forced_off:
-            return False
-        _refresh_auto_feedback_idle_state()
-        return bool(getattr(sender, "_auto_feedback_active", False))
+    def _feedback_mode_active_for_repairs(destination_host: str | None = None) -> bool:
+        if destination_host is None:
+            return any(
+                _feedback_mode_active_for_repairs(host) for host, items in sync_plans if items
+            )
+        return not _open_loop_mode_active(destination_host)
 
-    def _sync_revisit_sender_mode() -> None:
+    def _sync_revisit_sender_mode(destination_host: str) -> None:
         if feedback_forced_on:
             revisit_sender.config.enable_feedback = True
             revisit_sender.config.auto_feedback_discovery = False
@@ -1694,6 +1937,13 @@ def _run_sync(args: argparse.Namespace) -> int:
             "_last_auto_uplink_activity_s",
             None,
         )
+        remember_feedback = getattr(revisit_sender, "_remember_feedback", None)
+        if callable(remember_feedback):
+            destination = socket.gethostbyname(destination_host), args.dest_port
+            active = _feedback_mode_active_for_repairs(destination_host)
+            remember_feedback(
+                destination, active, getattr(sender, "_last_auto_uplink_activity_s", None)
+            )
 
     if args.open_loop_max_rounds < 0:
         print("sync error: --open-loop-max-rounds must be >= 0")
@@ -1727,15 +1977,22 @@ def _run_sync(args: argparse.Namespace) -> int:
     item_results: list[dict[str, object]] | None = [] if collect_item_results else None
     total_items = sum(len(items) for _, items in sync_plans)
     revisit_enabled = (
-        (not feedback_forced_off) and not args.dry_run and args.revisit_incomplete_passes > 0
+        not streaming_mode
+        and (not feedback_forced_off)
+        and not args.dry_run
+        and args.revisit_incomplete_passes > 0
     )
     revisit_queue: collections.deque[_RevisitEntry] = collections.deque()
     revisit_active_keys: set[tuple[str, str]] = set()
+    revisit_running_keys: set[tuple[str, str]] = set()
     revisit_lock = threading.Lock()
+    revisit_cv = threading.Condition(revisit_lock)
     counters_lock = threading.Lock()
     revisit_worker_stop = threading.Event()
     revisit_worker_thread: threading.Thread | None = None
     revisit_sender = SpaceSyncSender(config=dataclasses.replace(sender.config))
+    if hasattr(sender, "_pacing"):
+        revisit_sender._pacing = sender._pacing
     current_primary_revisit_key: tuple[str, str] | None = None
 
     def _enqueue_revisit(
@@ -1774,21 +2031,22 @@ def _run_sync(args: argparse.Namespace) -> int:
         retired_incomplete_transfers = 0
         attempts_remaining = max(0, max_attempts)
         sender_for_attempts = repair_sender or sender
-        if repair_sender is not None:
-            _sync_revisit_sender_mode()
         while attempts_remaining > 0 and not should_stop:
             with revisit_lock:
                 if not revisit_queue:
                     break
                 entry = revisit_queue.popleft()
-                blocked_key = current_primary_revisit_key
+                revisit_key = (entry.destination_host, entry.remote_name)
+                if repair_sender is not None and current_primary_revisit_key == revisit_key:
+                    revisit_queue.append(entry)
+                    break  # Wait for the primary rather than spinning on this key.
+                if not _feedback_mode_active_for_repairs(entry.destination_host):
+                    revisit_queue.append(entry)
+                    attempts_remaining -= 1
+                    continue
+                revisit_running_keys.add(revisit_key)
             destination_host = entry.destination_host
             remote_name = entry.remote_name
-            revisit_key = (destination_host, remote_name)
-            if repair_sender is not None and blocked_key == revisit_key:
-                with revisit_lock:
-                    revisit_queue.append(entry)
-                continue
             attempts_remaining -= 1
             transfer_id_hex = entry.transfer_id_hex
             attempts = entry.attempts + 1
@@ -1802,76 +2060,98 @@ def _run_sync(args: argparse.Namespace) -> int:
                 retired_incomplete_transfers += 1
                 with revisit_lock:
                     revisit_active_keys.discard(revisit_key)
+                    revisit_running_keys.discard(revisit_key)
                 continue
             source_file = entry.source_file
             try:
-                result = sender_for_attempts.send_file(
-                    file_path=source_file,
-                    destination_host=destination_host,
-                    destination_port=args.dest_port,
-                    remote_name=remote_name,
-                    stop_requested=lambda: should_stop,
-                    transfer_id=transfer_id,
-                    send_initial_data=False,
-                    max_repair_rounds_override=args.revisit_max_rounds_per_pass,
-                    max_feedback_seconds_override=0.0,
-                    max_feedback_total_rounds_override=0,
+                try:
+                    if repair_sender is not None:
+                        _sync_revisit_sender_mode(destination_host)
+                    result = sender_for_attempts.send_file(
+                        file_path=source_file,
+                        destination_host=destination_host,
+                        destination_port=args.dest_port,
+                        remote_name=remote_name,
+                        stop_requested=lambda: (
+                            should_stop
+                            or (repair_sender is not None and revisit_worker_stop.is_set())
+                        ),
+                        transfer_id=transfer_id,
+                        send_initial_data=False,
+                        max_repair_rounds_override=args.revisit_max_rounds_per_pass,
+                        max_feedback_seconds_override=0.0,
+                        max_feedback_total_rounds_override=0,
+                    )
+                except (OSError, ValueError) as exc:
+                    print(f"ssync: revisit failed for {source_file}: {exc}", file=sys.stderr)
+                    result = SendResult("", 0, completed=False, outcome="failed")
+                if (
+                    repair_sender is not None
+                    and revisit_worker_stop.is_set()
+                    and not should_stop
+                    and _outcome(result) == "cancelled"
+                ):
+                    with revisit_lock:
+                        revisit_queue.appendleft(entry)
+                    break  # The main thread will drain interrupted work after joining.
+                status = "revisit-sent" if _transmission_complete(result) else "revisit-incomplete"
+                item_result = {
+                    "status": status,
+                    "source": str(source_file),
+                    "destination": f"{destination_host}:{remote_name}",
+                    "transfer_id": result.transfer_id_hex,
+                    "chunks": result.total_chunks,
+                    "repaired": result.repaired_chunks,
+                    "rounds": result.repair_rounds,
+                    "completed": result.completed,
+                    "outcome": _outcome(result),
+                    "revisit_attempt": attempts,
+                }
+                if item_results is not None:
+                    item_results.append(item_result)
+                if args.verbose and not args.json_output:
+                    print(
+                        f"[{status}] {source_file} -> {destination_host}:{remote_name} "
+                        f"completed={result.completed} attempt={attempts}"
+                    )
+                if _transmission_complete(result):
+                    with counters_lock:
+                        sent_count += 1
+                    completed_transfers += 1
+                    with revisit_lock:
+                        revisit_active_keys.discard(revisit_key)
+                    continue
+                if _outcome(result) in {"failed", "cancelled", "hash_mismatch"}:
+                    with counters_lock:
+                        failed += 1
+                    with revisit_lock:
+                        revisit_active_keys.discard(revisit_key)
+                    retired_incomplete_transfers += 1
+                    continue
+                made_feedback_progress = (
+                    int(getattr(result, "repair_rounds", 0)) > 0
+                    or int(getattr(result, "repaired_chunks", 0)) > 0
                 )
-            except (OSError, ValueError) as exc:
-                print(f"ssync: revisit failed for {source_file}: {exc}", file=sys.stderr)
-                result = SendResult("", 0, completed=False, outcome="failed")
-            status = "revisit-sent" if _transmission_complete(result) else "revisit-incomplete"
-            item_result = {
-                "status": status,
-                "source": str(source_file),
-                "destination": f"{destination_host}:{remote_name}",
-                "transfer_id": result.transfer_id_hex,
-                "chunks": result.total_chunks,
-                "repaired": result.repaired_chunks,
-                "rounds": result.repair_rounds,
-                "completed": result.completed,
-                "outcome": _outcome(result),
-                "revisit_attempt": attempts,
-            }
-            if item_results is not None:
-                item_results.append(item_result)
-            if args.verbose and not args.json_output:
-                print(
-                    f"[{status}] {source_file} -> {destination_host}:{remote_name} "
-                    f"completed={result.completed} attempt={attempts}"
-                )
-            if _transmission_complete(result):
-                with counters_lock:
-                    sent_count += 1
-                completed_transfers += 1
-                with revisit_lock:
-                    revisit_active_keys.discard(revisit_key)
-                continue
-            if _outcome(result) in {"failed", "cancelled", "hash_mismatch"}:
-                with counters_lock:
-                    failed += 1
-                with revisit_lock:
-                    revisit_active_keys.discard(revisit_key)
-                retired_incomplete_transfers += 1
-                continue
-            made_feedback_progress = (
-                int(getattr(result, "repair_rounds", 0)) > 0
-                or int(getattr(result, "repaired_chunks", 0)) > 0
-            )
-            if not made_feedback_progress:
+                if not made_feedback_progress:
+                    with revisit_lock:
+                        revisit_queue.append(entry)
+                    continue
+                if attempts >= args.revisit_incomplete_passes:
+                    with counters_lock:
+                        failed += 1
+                    retired_incomplete_transfers += 1
+                    with revisit_lock:
+                        revisit_active_keys.discard(revisit_key)
+                    continue
+                entry.attempts = attempts
                 with revisit_lock:
                     revisit_queue.append(entry)
-                continue
-            if attempts >= args.revisit_incomplete_passes:
-                with counters_lock:
-                    failed += 1
-                retired_incomplete_transfers += 1
-                with revisit_lock:
-                    revisit_active_keys.discard(revisit_key)
-                continue
-            entry.attempts = attempts
-            with revisit_lock:
-                revisit_queue.append(entry)
+            finally:
+                # Keep the path reserved through outcome classification, queue
+                # updates and output. A later primary must not see stale active work.
+                with revisit_cv:
+                    revisit_running_keys.discard(revisit_key)
+                    revisit_cv.notify_all()
         return completed_transfers, retired_incomplete_transfers
 
     def _start_revisit_worker() -> None:
@@ -1897,156 +2177,212 @@ def _run_sync(args: argparse.Namespace) -> int:
         if revisit_worker_thread is None:
             return
         revisit_worker_stop.set()
-        revisit_worker_thread.join(timeout=1.0)
+        revisit_worker_thread.join()
         revisit_worker_thread = None
+
+    def _reserve_primary_path(source_file: Path, destination_host: str, remote_name: str) -> bool:
+        nonlocal current_primary_revisit_key, failed
+        if not revisit_enabled:
+            return True
+        key = destination_host, remote_name
+        with revisit_cv:
+            while key in revisit_running_keys and not should_stop:
+                revisit_cv.wait(timeout=0.05)
+            if should_stop:
+                return False
+            # A queued predecessor must never overwrite this item's destination.
+            predecessors = [
+                entry
+                for entry in revisit_queue
+                if (entry.destination_host, entry.remote_name) == key
+                and entry.source_file != source_file
+            ]
+            for entry in predecessors:
+                revisit_queue.remove(entry)
+            if predecessors:
+                revisit_active_keys.discard(key)
+                with counters_lock:
+                    failed += len(predecessors)
+            current_primary_revisit_key = key
+            return True
 
     _start_checksum_prefetch_worker()
 
-    while True:
-        round_index += 1
-        for destination_host, items in sync_plans:
-            ordered_items = (
-                _order_items_for_open_loop(
-                    items,
-                    destination_host=destination_host,
-                    destination_port=args.dest_port,
-                    counts=open_loop_state,
+    try:
+        while True:
+            round_index += 1
+            for destination_host, items in sync_plans:
+                if round_index > 1 and not _open_loop_mode_active(destination_host):
+                    continue
+                ordered_items = (
+                    _order_items_for_open_loop(
+                        items,
+                        destination_host=destination_host,
+                        destination_port=args.dest_port,
+                        counts=open_loop_state,
+                    )
+                    if _open_loop_mode_active(destination_host)
+                    else items
                 )
-                if _open_loop_mode_active()
-                else items
-            )
-            for source_file, remote_name in ordered_items:
-                if should_stop:
-                    break
-                remote_info = None
-                if should_query_destination:
-                    try:
-                        remote_info = sender.query_remote_file(
-                            destination_host=destination_host,
-                            destination_port=args.dest_port,
-                            remote_name=remote_name,
-                            include_checksum=args.checksum,
-                        )
-                    except (TimeoutError, ValueError):
-                        remote_info = None
+                for source_file, remote_name in ordered_items:
+                    harvest_streaming()
+                    if should_stop or not _reserve_primary_path(
+                        source_file, destination_host, remote_name
+                    ):
+                        break
+                    remote_info = None
+                    if should_query_destination:
+                        session = sessions.get(destination_host)
+                        try:
+                            if session is not None and not session.retire_path(remote_name):
+                                break
+                            remote_info = sender.query_remote_file(
+                                destination_host=destination_host,
+                                destination_port=args.dest_port,
+                                remote_name=remote_name,
+                                include_checksum=args.checksum,
+                            )
+                        except (TimeoutError, ValueError):
+                            remote_info = None
 
-                if args.skip_unchanged and _is_unchanged(
-                    source_file,
-                    remote_info,
-                    checksum=args.checksum,
-                ):
-                    status = "skipped"
-                    skipped_count += 1
-                    item_result = {
-                        "status": status,
-                        "source": str(source_file),
-                        "destination": f"{destination_host}:{remote_name}",
-                        "completed": True,
-                    }
-                elif args.dry_run:
-                    status = "would-send"
-                    dry_run_count += 1
-                    item_result = {
-                        "status": status,
-                        "source": str(source_file),
-                        "destination": f"{destination_host}:{remote_name}",
-                        "completed": True,
-                    }
-                else:
-                    _start_revisit_worker()
-                    with revisit_lock:
-                        current_primary_revisit_key = (destination_host, remote_name)
-                    try:
-                        prefetched_checksum = _get_prefetched_checksum(source_file)
-                        if prefetched_checksum is not None:
-                            result = sender.send_file(
-                                file_path=source_file,
-                                destination_host=destination_host,
-                                destination_port=args.dest_port,
-                                remote_name=remote_name,
-                                stop_requested=lambda: should_stop,
-                                max_feedback_seconds_override=args.primary_feedback_max_seconds,
-                                max_feedback_total_rounds_override=args.primary_feedback_max_rounds,
-                                local_sha256_override=prefetched_checksum,
-                            )
-                        else:
-                            result = sender.send_file(
-                                file_path=source_file,
-                                destination_host=destination_host,
-                                destination_port=args.dest_port,
-                                remote_name=remote_name,
-                                stop_requested=lambda: should_stop,
-                                max_feedback_seconds_override=args.primary_feedback_max_seconds,
-                                max_feedback_total_rounds_override=args.primary_feedback_max_rounds,
-                            )
-                    except (OSError, ValueError) as exc:
-                        print(
-                            f'ssync: send_files failed to open "{source_file}": {exc}',
-                            file=sys.stderr,
-                        )
-                        result = SendResult("", 0, completed=False, outcome="failed")
-                    finally:
+                    if args.skip_unchanged and _is_unchanged(
+                        source_file,
+                        remote_info,
+                        checksum=args.checksum,
+                    ):
                         with revisit_lock:
                             current_primary_revisit_key = None
-                        _stop_revisit_worker()
-                    status = "sent" if _transmission_complete(result) else "incomplete"
-                    if not _transmission_complete(result):
-                        if revisit_enabled and _outcome(result) not in {"failed", "cancelled"}:
-                            _enqueue_revisit(
-                                source_file=source_file,
-                                destination_host=destination_host,
-                                remote_name=remote_name,
-                                transfer_id_hex=result.transfer_id_hex,
-                                prioritize=True,
-                            )
-                        else:
-                            failed += 1
+                        status = "skipped"
+                        skipped_count += 1
+                        item_result = {
+                            "status": status,
+                            "source": str(source_file),
+                            "destination": f"{destination_host}:{remote_name}",
+                            "completed": True,
+                        }
+                    elif args.dry_run:
+                        status = "would-send"
+                        dry_run_count += 1
+                        item_result = {
+                            "status": status,
+                            "source": str(source_file),
+                            "destination": f"{destination_host}:{remote_name}",
+                            "completed": True,
+                        }
                     else:
-                        sent_count += 1
-                    item_result = {
-                        "status": status,
-                        "source": str(source_file),
-                        "destination": f"{destination_host}:{remote_name}",
-                        "transfer_id": result.transfer_id_hex,
-                        "chunks": result.total_chunks,
-                        "repaired": result.repaired_chunks,
-                        "rounds": result.repair_rounds,
-                        "completed": result.completed,
-                        "outcome": _outcome(result),
-                    }
-                    if _open_loop_mode_active():
-                        key = _retransmission_key(
-                            destination_host=destination_host,
-                            destination_port=args.dest_port,
-                            remote_name=remote_name,
+                        if not streaming_mode:
+                            _start_revisit_worker()
+                        try:
+                            prefetched_checksum = _get_prefetched_checksum(source_file)
+                            if prefetched_checksum is not None:
+                                result = primary_send(
+                                    file_path=source_file,
+                                    destination_host=destination_host,
+                                    destination_port=args.dest_port,
+                                    remote_name=remote_name,
+                                    stop_requested=lambda: should_stop,
+                                    max_feedback_seconds_override=args.primary_feedback_max_seconds,
+                                    max_feedback_total_rounds_override=args.primary_feedback_max_rounds,
+                                    local_sha256_override=prefetched_checksum,
+                                )
+                            else:
+                                result = primary_send(
+                                    file_path=source_file,
+                                    destination_host=destination_host,
+                                    destination_port=args.dest_port,
+                                    remote_name=remote_name,
+                                    stop_requested=lambda: should_stop,
+                                    max_feedback_seconds_override=args.primary_feedback_max_seconds,
+                                    max_feedback_total_rounds_override=args.primary_feedback_max_rounds,
+                                )
+                        except (OSError, ValueError) as exc:
+                            print(
+                                f'ssync: send_files failed to open "{source_file}": {exc}',
+                                file=sys.stderr,
+                            )
+                            result = SendResult("", 0, completed=False, outcome="failed")
+                        finally:
+                            with revisit_lock:
+                                current_primary_revisit_key = None
+                        status = "sent" if _transmission_complete(result) else "incomplete"
+                        if _outcome(result) == "streaming":
+                            pass
+                        elif not _transmission_complete(result):
+                            if revisit_enabled and _outcome(result) not in {"failed", "cancelled"}:
+                                _enqueue_revisit(
+                                    source_file=source_file,
+                                    destination_host=destination_host,
+                                    remote_name=remote_name,
+                                    transfer_id_hex=result.transfer_id_hex,
+                                    prioritize=True,
+                                )
+                            else:
+                                failed += 1
+                        else:
+                            sent_count += 1
+                        item_result = {
+                            "status": status,
+                            "source": str(source_file),
+                            "destination": f"{destination_host}:{remote_name}",
+                            "transfer_id": result.transfer_id_hex,
+                            "chunks": result.total_chunks,
+                            "repaired": result.repaired_chunks,
+                            "rounds": result.repair_rounds,
+                            "completed": result.completed,
+                            "outcome": _outcome(result),
+                        }
+                        if _outcome(result) == "streaming":
+                            pending_entries.append(
+                                (*pending_handles.pop(result.transfer_id_hex), item_result)
+                            )
+                        if _open_loop_mode_active(destination_host):
+                            key = _retransmission_key(
+                                destination_host=destination_host,
+                                destination_port=args.dest_port,
+                                remote_name=remote_name,
+                            )
+                            open_loop_state[key] = open_loop_state.get(key, 0) + 1
+                            _save_open_loop_state(args.state_file, open_loop_state)
+
+                    if item_results is not None:
+                        item_results.append(item_result)
+                    if args.verbose and not args.json_output:
+                        print(
+                            f"[{status}] {source_file} -> {destination_host}:{remote_name} "
+                            f"completed={item_result.get('completed', False)}"
                         )
-                        open_loop_state[key] = open_loop_state.get(key, 0) + 1
-                        _save_open_loop_state(args.state_file, open_loop_state)
 
-                if item_results is not None:
-                    item_results.append(item_result)
-                if args.verbose and not args.json_output:
-                    print(
-                        f"[{status}] {source_file} -> {destination_host}:{remote_name} "
-                        f"completed={item_result.get('completed', False)}"
-                    )
-                if revisit_enabled and not should_stop:
-                    with revisit_lock:
-                        revisit_count = len(revisit_queue)
-                    _run_revisit_attempts(revisit_count)
-
-        if args.dry_run:
-            break
-        if should_stop:
-            break
-        if not _open_loop_mode_active():
-            break
-        if args.open_loop_max_rounds > 0 and round_index >= args.open_loop_max_rounds:
-            break
-
-    _stop_revisit_worker()
-    _stop_checksum_prefetch_worker()
+            harvest_streaming()
+            if args.dry_run:
+                break
+            if should_stop:
+                break
+            if not _open_loop_mode_active():
+                break
+            if args.open_loop_max_rounds > 0 and round_index >= args.open_loop_max_rounds:
+                break
+    finally:
+        _stop_revisit_worker()
+        _stop_checksum_prefetch_worker()
+    for session in sessions.values():
+        if not should_stop:
+            session.finish_fallbacks(
+                args.revisit_incomplete_passes, args.revisit_max_rounds_per_pass
+            )
+        session.close(cancel=should_stop)
+    for _session, handle, pending_entry in pending_entries:
+        result = handle.wait()
+        sent_count += int(result.transmission_complete)
+        failed += int(not result.transmission_complete)
+        pending_entry.update(
+            status="sent" if result.transmission_complete else "incomplete",
+            repaired=result.repaired_chunks,
+            rounds=result.repair_rounds,
+            completed=result.completed,
+            outcome=result.outcome,
+        )
     if revisit_enabled and not should_stop:
+        idle_passes = 0
         while True:
             with revisit_lock:
                 queue_size = len(revisit_queue)
@@ -2054,11 +2390,17 @@ def _run_sync(args: argparse.Namespace) -> int:
                 break
             completed_now, retired_now = _run_revisit_attempts(queue_size)
             if completed_now == 0 and retired_now == 0:
-                break
+                idle_passes += 1
+                if idle_passes > args.revisit_incomplete_passes:
+                    break
+                time.sleep(_REVISIT_WORKER_POLL_INTERVAL_S)
+            else:
+                idle_passes = 0
     with revisit_lock:
-        remaining_revisits = len(revisit_queue)
+        remaining_revisits = len(revisit_active_keys)
         revisit_queue.clear()
         revisit_active_keys.clear()
+        assert not revisit_running_keys
     if remaining_revisits:
         failed += remaining_revisits
 
@@ -2138,6 +2480,10 @@ def _run_monitor(args: argparse.Namespace) -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
+    if argv and argv[0] == "lab":
+        from .lab import main as lab_main
+
+        return lab_main(argv[1:])
     if argv == ["--version"]:
         from importlib.metadata import version
 

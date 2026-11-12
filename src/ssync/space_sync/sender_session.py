@@ -1,0 +1,1072 @@
+"""One paced DATA writer and continuous feedback pump per destination.
+
+A primary-pass event is deliberately separate from a terminal result. Files and
+whole-request deduplication claims remain live across scheduling quanta.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import random
+import socket
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO
+
+from .frames import (
+    BEACON_PEER_AGE_NEVER,
+    decode_beacon,
+    decode_frame,
+    encode_beacon,
+    encode_data_chunk,
+    encode_metadata,
+    try_decode_status,
+)
+from .manifest import TransferManifest
+from .ranges import iter_range_chunks, merge_ranges
+from .repair_dedup import RepairRequestDeduplicator
+from .storage import payload_parts
+from .types import BeaconRole, FrameType, MetadataType, Range, SendResult, StatusKind, TransferState
+from .uplink import UplinkHealth
+
+if TYPE_CHECKING:
+    from .sender import SpaceSyncSender
+
+LOGGER = logging.getLogger(__name__)
+WIRE_OVERHEAD = 74
+
+
+class DataScheduler:
+    """Bounded priority or deterministic byte-weighted service; unused share expires."""
+
+    def __init__(self, policy: str, share: float) -> None:
+        if policy not in {"priority", "weighted"} or not 0 < share < 1:
+            raise ValueError("repair policy must be priority/weighted and share between 0 and 1")
+        self.policy, self.share = policy, share
+        self.repairs = 0
+        self.credit = 0.0
+
+    def choose(self, primary_bytes: int, repair_bytes: int) -> bool:
+        """Return True for repair. Arguments include framing and link overhead."""
+        if not primary_bytes or not repair_bytes:
+            self.credit = 0
+            self.repairs = 0
+            return bool(repair_bytes)
+        if self.policy == "priority":
+            if self.repairs < 16:
+                self.repairs += 1
+                return True
+            self.repairs = 0
+            return False
+        if self.credit >= repair_bytes * (1 - self.share):
+            self.credit -= repair_bytes * (1 - self.share)
+            return True
+        self.credit += primary_bytes * self.share
+        return False
+
+
+@dataclass(slots=True)
+class _Request:
+    ranges: list[Range]
+    indexes: Iterator[int]
+    next_chunk: int
+    queued_s: float
+    started: bool = False
+    during_primary: bool = False
+
+
+@dataclass(slots=True)
+class TransferHandle:
+    manifest: TransferManifest
+    source: Path
+    stream: BinaryIO
+    identity: tuple[int, int, int, int, int]
+    dedup: RepairRequestDeduplicator
+    primary_done: threading.Event = field(default_factory=threading.Event)
+    done: threading.Event = field(default_factory=threading.Event)
+    result: SendResult | None = None
+    cursor: int = 0
+    repair_frontier: int = 0
+    requests: deque[_Request] = field(default_factory=deque)
+    started_s: float = 0
+    last_activity_s: float = 0
+    last_metadata_s: float = float("-inf")
+    metadata_sent: bool = False
+    primary_finished_s: float = 0
+    last_metadata_cursor: int = 0
+    last_feedback_s: float = 0
+    last_beacon_s: float = float("-inf")
+    repair_rounds: int = 0
+    repaired_chunks: int = 0
+    primary_chunks: int = 0
+    tail_rounds: int = 0
+    max_tail_rounds: int = 64
+    max_rounds: int = 0
+    max_seconds: float = 0
+    confirmation_until_s: float = 0
+    feedback_active: bool = False
+    automatic_open_loop: bool = False
+    repeat_cursor: int = 0
+    repeated_chunks: int = 0
+    repeat_passes: int = 0
+    outage_repeat_passes: int = 0
+    next_repeat_s: float = 0
+    dropped_chunks: set[int] = field(default_factory=set)
+    repair_cancel_event: threading.Event = field(default_factory=threading.Event)
+    repeat_cancel_event: threading.Event = field(default_factory=threading.Event)
+    stop_repairs: bool = False
+    cancelled: bool = False
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+    def wait(self, timeout: float | None = None) -> SendResult:
+        if not self.done.wait(timeout):
+            raise TimeoutError("transfer has not reached a terminal outcome")
+        assert self.result is not None
+        return self.result
+
+    def wait_primary(self, timeout: float | None = None) -> bool:
+        end = time.monotonic() + timeout if timeout is not None else None
+        while not self.primary_done.is_set() and not self.done.is_set():
+            if end is not None and time.monotonic() >= end:
+                return False
+            self.primary_done.wait(0.01)
+        return self.primary_done.is_set()
+
+
+def _identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+class SenderSession:
+    def __init__(
+        self,
+        sender: SpaceSyncSender,
+        host: str,
+        port: int,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
+        self.sender, self.config = sender, sender.config
+        if not 1 <= self.config.chunk_size <= 65475:
+            raise ValueError("chunk_size must be between 1 and 65475")
+        if self.config.feedback_wait_s <= 0 or self.config.manifest_repeats < 1:
+            raise ValueError("metadata repeats and feedback wait must be positive")
+        if self.config.uplink_max_repeat_passes < 0:
+            raise ValueError("uplink_max_repeat_passes must be >= 0")
+        self.destination = socket.gethostbyname(host), port
+        self.stop_requested = stop_requested
+        if sender._feedback_provider is not None:
+            self.config.enable_feedback = sender._feedback_provider()
+            self.config.auto_feedback_discovery = False
+        self.uplink = UplinkHealth(
+            self.config.uplink_loss_timeout_s,
+            self.config.uplink_repeat_after_s,
+            self.config.uplink_recovery_hold_s,
+        )
+        self._recent_ids: dict[bytes, None] = {}
+        self._auto_feedback_active = False
+        self._repeat_rotation = 0
+        self._repeat_context: TransferHandle | None = None
+        self._repeat_quantum = 0
+        self._repeated_total = 0
+        self._repeat_passes_total = 0
+        self.cancelled = threading.Event()
+        self.cv = threading.Condition(threading.RLock())
+        self.handles: list[TransferHandle] = []
+        self.live: dict[bytes, TransferHandle] = {}
+        self.paths: set[str] = set()
+        self._path_versions: dict[str, bytes] = {}
+        self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.tx.settimeout(0.05)
+        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.rx.bind(("", 0))
+        self.rx.settimeout(0.05)
+        if self.config.max_live_files <= 0 or self.config.max_live_bytes <= 0:
+            raise ValueError("sender session resource limits must be positive")
+        self.scheduler = DataScheduler(self.config.repair_policy, self.config.repair_share)
+        self._primary_total = 0
+        self._repair_total = 0
+        self._beacon_ready_s = 0.0
+        self._rotation = 0
+        self._repair_context: TransferHandle | None = None
+        self._quantum = 0
+        self._closed = False
+        self._threads = [
+            threading.Thread(target=self._receive, name="ssync-feedback", daemon=True),
+            threading.Thread(target=self._write, name="ssync-data", daemon=True),
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def __enter__(self) -> SenderSession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close(cancel=exc[0] is not None)
+
+    def _stopping(self) -> bool:
+        return self.cancelled.is_set() or bool(self.stop_requested and self.stop_requested())
+
+    def submit(
+        self,
+        file_path: Path,
+        *,
+        remote_name: str | None = None,
+        transfer_id: bytes | None = None,
+        send_initial_data: bool = True,
+        max_repair_rounds_override: int | None = None,
+        max_feedback_seconds_override: float | None = None,
+        max_feedback_total_rounds_override: int | None = None,
+        local_sha256_override: bytes | None = None,
+        expected_path_version: bytes | None = None,
+        budget_started_s_override: float | None = None,
+        previously_sent_chunks: int = 0,
+        expected_source_identity: tuple[int, int, int, int, int] | None = None,
+    ) -> TransferHandle:
+        source = file_path.resolve()
+        stat = source.stat()
+        if expected_source_identity is not None and _identity(stat) != expected_source_identity:
+            raise OSError("source changed since payload preparation")
+        if stat.st_size > self.config.max_live_bytes:
+            raise ValueError("file exceeds sender session allocation limit")
+        checksum = local_sha256_override
+        if checksum is None or len(checksum) != 32:
+            checksum = self.sender.local_file_checksum(source)
+        stream = source.open("rb")
+        try:
+            if _identity(stat) != _identity(os.fstat(stream.fileno())):
+                raise OSError("source changed while preparing transfer")
+            total = math.ceil(stat.st_size / self.config.chunk_size)
+            if not 0 <= previously_sent_chunks <= total:
+                raise ValueError("previously sent frontier must be within the file")
+            if total > 0xFFFFFFFF:
+                raise ValueError("file has too many chunks for the wire format")
+            metadata = {int(MetadataType.REPLY_PORT): self.rx.getsockname()[1].to_bytes(2, "big")}
+            if 0 <= stat.st_mtime_ns < 2**64:
+                metadata[int(MetadataType.SOURCE_MTIME_NS)] = stat.st_mtime_ns.to_bytes(8, "big")
+            manifest = TransferManifest(
+                transfer_id or uuid.uuid4().bytes,
+                "/".join(payload_parts(remote_name or file_path.name)),
+                stat.st_size,
+                self.config.chunk_size,
+                total,
+                checksum,
+                metadata,
+            )
+            handle = TransferHandle(
+                manifest,
+                source,
+                stream,
+                _identity(stat),
+                RepairRequestDeduplicator(self.config.repair_duplicate_suppression_s),
+                cursor=0 if send_initial_data else total,
+                repair_frontier=previously_sent_chunks,
+                started_s=budget_started_s_override if budget_started_s_override is not None else 0,
+                max_tail_rounds=self.config.max_repair_rounds
+                if max_repair_rounds_override is None
+                else max_repair_rounds_override,
+                max_rounds=self.config.primary_feedback_max_rounds
+                if max_feedback_total_rounds_override is None
+                else max_feedback_total_rounds_override,
+                max_seconds=self.config.primary_feedback_max_seconds
+                if max_feedback_seconds_override is None
+                else max_feedback_seconds_override,
+                feedback_active=self.config.enable_feedback or self._auto_feedback_active,
+            )
+            with self.cv:
+                while (
+                    len(self.live) >= self.config.max_live_files
+                    or sum(h.manifest.file_size for h in self.live.values()) + stat.st_size
+                    > self.config.max_live_bytes
+                    or manifest.file_name in self.paths
+                ):
+                    if self._stopping() or self._closed:
+                        raise InterruptedError("sender session stopped during admission")
+                    self.cv.wait(0.05)
+                if self._stopping() or self._closed:
+                    raise InterruptedError("sender session is closed")
+                if (
+                    expected_path_version is not None
+                    and self._path_versions.get(manifest.file_name) != expected_path_version
+                ):
+                    raise ValueError("destination has a newer source owner")
+                if manifest.transfer_id in self.live:
+                    raise ValueError("transfer ID already active")
+                if not self.live:
+                    self.uplink.begin(time.monotonic())
+                self.paths.add(manifest.file_name)
+                self._path_versions[manifest.file_name] = manifest.transfer_id
+                self.handles.append(handle)
+                self.live[manifest.transfer_id] = handle
+                self.cv.notify_all()
+            return handle
+        except BaseException:
+            stream.close()
+            raise
+
+    def can_submit(self, file_size: int, remote_name: str) -> bool:
+        with self.cv:
+            return (
+                not self._closed
+                and not self._stopping()
+                and len(self.live) < self.config.max_live_files
+                and sum(h.manifest.file_size for h in self.live.values()) + file_size
+                <= self.config.max_live_bytes
+                and "/".join(payload_parts(remote_name)) not in self.paths
+            )
+
+    def retire_path(self, remote_name: str) -> bool:
+        """Wait for the prior writer before querying a path for a newer item."""
+        remote_name = "/".join(payload_parts(remote_name))
+        with self.cv:
+            while remote_name in self.paths and not self._stopping() and not self._closed:
+                self.cv.wait(0.05)
+            if self._stopping() or self._closed:
+                return False
+            self._path_versions.pop(remote_name, None)
+            return True
+
+    def finish_fallbacks(self, passes: int, rounds: int) -> None:
+        """Explicit bounded recovery only, after every live context has drained."""
+        self.drain()
+        if rounds <= 0:
+            return
+        originals = list(self.handles)
+        for original in originals:
+            for _ in range(max(0, passes)):
+                previous = original.wait()
+                if not self.can_revisit(original) or self._stopping():
+                    break
+                try:
+                    unchanged = _identity(original.source.stat()) == original.identity
+                except OSError:
+                    unchanged = False
+                if not unchanged:
+                    previous.outcome = "source_changed"
+                    break
+                seconds = (
+                    original.started_s + original.max_seconds - time.monotonic()
+                    if original.max_seconds > 0
+                    else 0
+                )
+                remaining_rounds = original.max_rounds - previous.repair_rounds
+                if (original.max_seconds > 0 and seconds <= 0) or (
+                    original.max_rounds > 0 and remaining_rounds <= 0
+                ):
+                    break
+                try:
+                    handle = self.submit(
+                        original.source,
+                        remote_name=original.manifest.file_name,
+                        transfer_id=original.manifest.transfer_id,
+                        send_initial_data=False,
+                        local_sha256_override=original.manifest.sha256,
+                        max_repair_rounds_override=rounds,
+                        max_feedback_seconds_override=original.max_seconds,
+                        budget_started_s_override=original.started_s,
+                        max_feedback_total_rounds_override=max(0, remaining_rounds),
+                        expected_path_version=original.manifest.transfer_id,
+                    )
+                except (OSError, ValueError, InterruptedError):
+                    break
+                result = handle.wait()
+                result.repaired_chunks += previous.repaired_chunks
+                result.repair_rounds += previous.repair_rounds
+                original.result = result
+
+    def _apply_feedback_state(self, active: bool, automatic: bool) -> None:
+        for h in self.live.values():
+            if h.result is not None:
+                continue
+            if h.feedback_active == active and h.automatic_open_loop == automatic:
+                continue
+            if not active:
+                h.repair_cancel_event.set()
+                for request in h.requests:
+                    h.dedup.release(request.ranges)
+                h.requests.clear()
+                h.last_feedback_s = 0
+                h.confirmation_until_s = 0
+            else:
+                h.repair_cancel_event = threading.Event()
+            if automatic and not h.automatic_open_loop:
+                h.repeat_cancel_event = threading.Event()
+                h.outage_repeat_passes, h.next_repeat_s = 0, 0
+            if not automatic:
+                h.repeat_cancel_event.set()
+            h.feedback_active, h.automatic_open_loop = active, automatic
+
+    def set_feedback_enabled(self, enabled: bool) -> None:
+        """Explicit profile selection, distinct from a temporary uplink outage."""
+        with self.cv:
+            if self.config.enable_feedback == enabled and not self.config.auto_feedback_discovery:
+                return
+            self.config.enable_feedback = enabled
+            self.config.auto_feedback_discovery = False
+            self.sender._remember_feedback(self.destination, False, None)
+            self._auto_feedback_active = False
+            self.uplink.reset(time.monotonic())
+            self._apply_feedback_state(enabled, False)
+            self.cv.notify_all()
+
+    def cancel_transfer(self, handle: TransferHandle) -> None:
+        with self.cv:
+            handle.cancelled = True
+            handle.cancel_event.set()
+            handle.repair_cancel_event.set()
+            handle.repeat_cancel_event.set()
+            self.cv.notify_all()
+
+    def drain(self) -> list[SendResult]:
+        return [h.wait() for h in list(self.handles)]
+
+    def close(self, *, cancel: bool = False) -> None:
+        if self.rx.fileno() < 0:
+            return
+        if cancel:
+            with self.cv:
+                for handle in self.live.values():
+                    handle.cancel_event.set()
+                    handle.repair_cancel_event.set()
+                    handle.repeat_cancel_event.set()
+            self.cancelled.set()
+        self.drain()
+        self._closed = True
+        self.cancelled.set()
+        for thread in self._threads:
+            thread.join()
+        self.rx.close()
+        self.tx.close()
+
+    @property
+    def feedback_expected(self) -> bool:
+        with self.cv:
+            return self.config.enable_feedback or self._auto_feedback_active
+
+    def can_revisit(self, handle: TransferHandle) -> bool:
+        """Whether an incomplete result retains its destination and feedback policy."""
+        with self.cv:
+            return (
+                handle.done.is_set()
+                and handle.result is not None
+                and handle.result.outcome == "incomplete"
+                and self._path_versions.get(handle.manifest.file_name)
+                == handle.manifest.transfer_id
+                and (self.config.enable_feedback or self._auto_feedback_active)
+            )
+
+    def reap(self, *, retain_incomplete: bool = False) -> None:
+        with self.cv:
+            retired = [
+                h
+                for h in self.handles
+                if h.done.is_set() and not (retain_incomplete and self.can_revisit(h))
+            ]
+            self._primary_total += sum(h.primary_chunks for h in retired)
+            self._repair_total += sum(h.repaired_chunks for h in retired)
+            self._repeated_total += sum(h.repeated_chunks for h in retired)
+            self._repeat_passes_total += sum(h.repeat_passes for h in retired)
+            retired_ids = {id(h) for h in retired}
+            self.handles[:] = [h for h in self.handles if id(h) not in retired_ids]
+            retained_names = {h.manifest.file_name for h in self.handles}
+            self._path_versions = {
+                name: tid for name, tid in self._path_versions.items() if name in retained_names
+            }
+
+    def snapshot(self) -> dict[str, object]:
+        with self.cv:
+            primary = next(
+                (h.manifest.file_name for h in self.live.values() if not h.primary_done.is_set()),
+                None,
+            )
+            return {
+                "primary": primary,
+                "live_files": len(self.live),
+                "live_bytes": sum(h.manifest.file_size for h in self.live.values()),
+                "admission_available": len(self.live) < self.config.max_live_files
+                and sum(h.manifest.file_size for h in self.live.values())
+                < self.config.max_live_bytes,
+                "repairing_files": sum(h.primary_done.is_set() for h in self.live.values()),
+                "feedback": self.config.enable_feedback,
+                "uplink_mode": (
+                    "open_loop"
+                    if not self.config.enable_feedback and not self._auto_feedback_active
+                    else "uplink_lost"
+                    if self.live and self.uplink.outage_since_s is not None
+                    else "feedback"
+                    if self.live
+                    else "idle"
+                ),
+                "uplink_silence_s": max(
+                    0.0,
+                    time.monotonic() - max(self.uplink.last_rx_s, self.uplink.monitoring_since_s),
+                ),
+                "repeat_due_in_s": max(
+                    0.0,
+                    self.uplink.repeat_after_s - (time.monotonic() - self.uplink.outage_since_s),
+                )
+                if self.uplink.outage_since_s is not None
+                else None,
+                "repeated_chunks": self._repeated_total
+                + sum(h.repeated_chunks for h in self.handles),
+                "repeat_passes": self._repeat_passes_total
+                + sum(h.repeat_passes for h in self.handles),
+                "repair_policy": self.config.repair_policy,
+                "repair_share": self.config.repair_share,
+                "queued_requests": sum(len(h.requests) for h in self.live.values()),
+                "oldest_request_s": max(
+                    (time.monotonic() - r.queued_s for h in self.live.values() for r in h.requests),
+                    default=0,
+                ),
+                "primary_chunks": self._primary_total + sum(h.primary_chunks for h in self.handles),
+                "repair_chunks": self._repair_total + sum(h.repaired_chunks for h in self.handles),
+            }
+
+    def _finish(self, h: TransferHandle, outcome: str) -> None:
+        # Writer owns readers and terminal publication; called under cv.
+        if h.done.is_set():
+            return
+        for request in h.requests:
+            h.dedup.release(request.ranges)
+        h.requests.clear()
+        h.stream.close()
+        h.result = SendResult(
+            h.manifest.transfer_id.hex(),
+            h.manifest.total_chunks,
+            h.repaired_chunks,
+            h.repair_rounds,
+            outcome == "verified_complete",
+            outcome,
+            repeated_chunks=h.repeated_chunks,
+        )
+        h.done.set()
+        self.live.pop(h.manifest.transfer_id, None)
+        self._recent_ids[h.manifest.transfer_id] = None
+        while len(self._recent_ids) > 1024:
+            self._recent_ids.pop(next(iter(self._recent_ids)))
+        self.paths.discard(h.manifest.file_name)
+        LOGGER.info(
+            "send done transfer_id=%s outcome=%s primary=%d repaired=%d rounds=%d",
+            h.manifest.transfer_id.hex(),
+            outcome,
+            h.primary_chunks,
+            h.repaired_chunks,
+            h.repair_rounds,
+        )
+        self.cv.notify_all()
+
+    def _receive(self) -> None:
+        while not self.cancelled.is_set():
+            with self.cv:
+                self._tick_uplink(time.monotonic())
+            try:
+                raw, addr = self.rx.recvfrom(65535)
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            if addr[0] != self.destination[0]:
+                continue
+            try:
+                frame = decode_frame(raw)
+                status = (
+                    try_decode_status(frame.payload)
+                    if frame.frame_type == FrameType.STATUS
+                    else None
+                )
+                tid = status.transfer_id if status else None
+                if frame.frame_type == FrameType.BEACON:
+                    role, tid, _age = decode_beacon(frame.payload)
+                    if role != BeaconRole.RECEIVER:
+                        continue
+            except ValueError:
+                continue
+            with self.cv:
+                h = self.live.get(tid) if tid is not None else None
+                if not (self.config.enable_feedback or self.config.auto_feedback_discovery) or (
+                    status is not None and status.kind != StatusKind.TRANSFER
+                ):
+                    continue
+                if h is None and tid not in self._recent_ids:
+                    continue
+                now = time.monotonic()
+                self.uplink.received(now)
+                if h is None or h.result is not None:
+                    continue
+                h.last_activity_s = h.last_feedback_s = now
+                if self.config.auto_feedback_discovery and status is not None:
+                    h.feedback_active = True
+                    self._auto_feedback_active = True
+                    self.sender._remember_feedback(self.destination, True, h.last_activity_s)
+                if status is None:
+                    continue
+                # Defer cleanup to writer, which may currently be pacing/reading this file.
+                if status.state in {TransferState.COMPLETE, TransferState.HASH_MISMATCH}:
+                    h.result = SendResult(
+                        h.manifest.transfer_id.hex(),
+                        h.manifest.total_chunks,
+                        completed=status.state == TransferState.COMPLETE,
+                        outcome="verified_complete"
+                        if status.state == TransferState.COMPLETE
+                        else "hash_mismatch",
+                    )
+                    h.cancel_event.set()
+                    h.repair_cancel_event.set()
+                    h.repeat_cancel_event.set()
+                elif (
+                    status.state == TransferState.INCOMPLETE
+                    and status.missing_ranges
+                    and not h.stop_repairs
+                    and self.uplink.outage_since_s is None
+                ):
+                    # Clamp now, before claiming: a request never gains speculative future work.
+                    frontier = max(h.cursor, h.repair_frontier)
+                    ranges = [
+                        (max(0, a), min(b, frontier))
+                        for a, b in merge_ranges(status.missing_ranges)
+                        if min(b, frontier) > max(0, a)
+                    ]
+                    if (
+                        ranges
+                        and sum(len(x.requests) for x in self.live.values())
+                        < self.config.repair_queue_max_pending_requests
+                        and h.dedup.admit(ranges, h.last_activity_s)
+                    ):
+                        indexes = iter(iter_range_chunks(ranges, frontier))
+                        h.requests.append(
+                            _Request(ranges, indexes, next(indexes), h.last_activity_s)
+                        )
+                self.cv.notify_all()
+
+    def _control_deadline(self, h: TransferHandle, now: float) -> float:
+        deadline = now + self.config.feedback_wait_s
+        if h.primary_done.is_set() and (h.feedback_active or h.automatic_open_loop):
+            if h.max_seconds > 0:
+                deadline = min(deadline, h.started_s + h.max_seconds)
+            if h.confirmation_until_s:
+                deadline = min(deadline, h.confirmation_until_s)
+            if not h.automatic_open_loop:
+                deadline = min(deadline, h.last_activity_s + self.config.transfer_silence_timeout_s)
+        return deadline
+
+    def _metadata(self, h: TransferHandle, now: float) -> None:
+        h.manifest.metadata[int(MetadataType.PRIMARY_FRONTIER)] = max(
+            h.cursor, h.repair_frontier
+        ).to_bytes(4, "big")
+        raw = encode_metadata(h.manifest)
+        repeats = self.config.manifest_repeats if h.last_metadata_s == float("-inf") else 1
+        deadline = self._control_deadline(h, now)
+        self.cv.release()
+        try:
+            for repeat in range(repeats):
+                if not self.sender._sendto_with_interrupt(
+                    sock=self.tx,
+                    payload=raw,
+                    destination=self.destination,
+                    stop_requested=self._stopping,
+                    stop_event=h.cancel_event,
+                    deadline=deadline,
+                ):
+                    break
+                h.metadata_sent = True
+                now = time.monotonic()
+                if (
+                    repeat == 0
+                    and self.config.beacon_interval_s > 0
+                    and now >= self._beacon_ready_s
+                    and now - h.last_beacon_s >= 2
+                ):
+                    self.sender._sendto_with_interrupt(
+                        sock=self.tx,
+                        payload=encode_beacon(
+                            BeaconRole.SENDER, h.manifest.transfer_id, BEACON_PEER_AGE_NEVER
+                        ),
+                        destination=self.destination,
+                        stop_requested=self._stopping,
+                        stop_event=h.cancel_event,
+                        deadline=deadline,
+                    )
+                    h.last_beacon_s = time.monotonic()
+                    self._beacon_ready_s = h.last_beacon_s + 0.25
+        finally:
+            self.cv.acquire()
+        h.last_metadata_s = time.monotonic()
+        h.last_metadata_cursor = h.cursor
+
+    def _open_loop_tail(self, h: TransferHandle) -> None:
+        # Preserve the existing bounded open-loop redundancy pass. Primary EOF
+        # remains a separate event; all DATA still uses this one paced writer.
+        count = max(0, min(self.config.tail_redundancy_chunks, h.manifest.total_chunks))
+        self.cv.release()
+        try:
+            for index in range(h.manifest.total_chunks - count, h.manifest.total_chunks):
+                if self._stopping() or h.cancelled:
+                    break
+                if not self._source_valid(h):
+                    with self.cv:
+                        self._finish(h, "source_changed")
+                    break
+                payload = os.pread(
+                    h.stream.fileno(), h.manifest.chunk_size, index * h.manifest.chunk_size
+                )
+                if not self.sender._sendto_with_interrupt(
+                    sock=self.tx,
+                    payload=encode_data_chunk(h.manifest.transfer_id, index, payload),
+                    destination=self.destination,
+                    stop_requested=self._stopping,
+                    data_bytes=len(payload),
+                    stop_event=h.cancel_event,
+                ):
+                    break
+                h.dropped_chunks.discard(index)
+        finally:
+            self.cv.acquire()
+
+    def _beacon(self, h: TransferHandle, now: float) -> None:
+        interval = max(self.config.beacon_interval_s, 20 if h.primary_done.is_set() else 2)
+        if (
+            self.config.beacon_interval_s <= 0
+            or now < self._beacon_ready_s
+            or now - h.last_beacon_s < interval
+        ):
+            return
+        age = (
+            min(BEACON_PEER_AGE_NEVER - 1, int((now - h.last_feedback_s) * 1000))
+            if h.last_feedback_s > 0
+            else BEACON_PEER_AGE_NEVER
+        )
+        raw = encode_beacon(BeaconRole.SENDER, h.manifest.transfer_id, age)
+        deadline = self._control_deadline(h, now)
+        self.cv.release()
+        try:
+            self.sender._sendto_with_interrupt(
+                sock=self.tx,
+                payload=raw,
+                destination=self.destination,
+                stop_requested=self._stopping,
+                stop_event=h.cancel_event,
+                deadline=deadline,
+            )
+        finally:
+            self.cv.acquire()
+        h.last_beacon_s = time.monotonic()
+        self._beacon_ready_s = h.last_beacon_s + 0.25
+
+    @staticmethod
+    def _source_valid(h: TransferHandle) -> bool:
+        try:
+            return (
+                _identity(h.source.stat()) == h.identity
+                and _identity(os.fstat(h.stream.fileno())) == h.identity
+            )
+        except OSError:
+            return False
+
+    def _limits(self, h: TransferHandle, now: float) -> bool:
+        if not h.feedback_active and not h.automatic_open_loop:
+            return False
+        hard = h.started_s > 0 and h.max_seconds > 0 and now - h.started_s >= h.max_seconds
+        total = h.max_rounds > 0 and h.repair_rounds >= h.max_rounds
+        tail = h.max_tail_rounds > 0 and h.tail_rounds >= h.max_tail_rounds
+        # Logical round caps allow a request already started to finish.
+        active = bool(h.requests and h.requests[0].started)
+        return hard or ((total or tail) and not active)
+
+    def _replay_ready(self, h: TransferHandle, now: float) -> bool:
+        # A started pass finishes; new passes of one file are spaced and bounded.
+        limit = self.config.uplink_max_repeat_passes
+        return h.repeat_cursor > 0 or (
+            now >= h.next_repeat_s and (limit <= 0 or h.outage_repeat_passes < limit)
+        )
+
+    def _replay_exhausted(self, h: TransferHandle, now: float) -> bool:
+        # A prolonged outage would otherwise retain and replay a file forever.
+        limit = self.config.uplink_max_repeat_passes
+        return (
+            limit > 0
+            and h.automatic_open_loop
+            and self.uplink.repeat_due(now)
+            and h.repeat_cursor == 0
+            and now >= h.next_repeat_s
+            and (h.manifest.total_chunks == 0 or h.outage_repeat_passes >= limit)
+        )
+
+    def _write(self) -> None:
+        try:
+            self._write_loop()
+        except BaseException:
+            LOGGER.exception("sender session failed")
+            with self.cv:
+                self._closed = True
+                for h in list(self.live.values()):
+                    self._finish(h, "source_changed" if not self._stopping() else "cancelled")
+
+    def _tick_uplink(self, now: float) -> None:
+        feedback_expected = self.config.enable_feedback or self._auto_feedback_active
+        if self.live and feedback_expected and self.config.adaptive_feedback:
+            available = self.uplink.tick(now)
+            self._apply_feedback_state(available, not available)
+
+    def _write_loop(self) -> None:
+        while not self.cancelled.is_set():
+            now = time.monotonic()
+            if self.sender._feedback_provider is not None:
+                self.set_feedback_enabled(self.sender._feedback_provider())
+            with self.cv:
+                self._tick_uplink(now)
+                for h in list(self.live.values()):
+                    if self._stopping() or h.cancelled:
+                        self._finish(h, "cancelled")
+                        continue
+                    if h.result is not None:
+                        self._finish(h, h.result.outcome)
+                        continue
+                    if h.last_metadata_s == float("-inf") and not self._source_valid(h):
+                        self._finish(h, "source_changed")
+                        continue
+                    if h.last_activity_s == 0:
+                        h.last_activity_s = now
+                    if self._limits(h, now):
+                        h.stop_repairs = True
+                        if h.primary_done.is_set() and h.confirmation_until_s == 0:
+                            h.confirmation_until_s = (
+                                now
+                                + self.config.feedback_wait_s
+                                * self.config.max_feedback_idle_timeouts
+                            )
+                            if h.max_seconds > 0:
+                                h.confirmation_until_s = min(
+                                    h.confirmation_until_s, h.started_s + h.max_seconds
+                                )
+                    if h.primary_done.is_set():
+                        open_loop = not h.feedback_active and not h.automatic_open_loop
+                        if self._replay_exhausted(h, now) or (
+                            open_loop
+                            and (
+                                not self.config.auto_feedback_discovery
+                                or now - h.primary_finished_s >= self.config.feedback_wait_s
+                            )
+                        ):
+                            transmitted = h.metadata_sent and not h.dropped_chunks
+                            self._finish(h, "sent_unconfirmed" if transmitted else "incomplete")
+                            continue
+                        if (h.confirmation_until_s and now >= h.confirmation_until_s) or (
+                            not h.automatic_open_loop
+                            and now - h.last_activity_s >= self.config.transfer_silence_timeout_s
+                        ):
+                            self._finish(h, "incomplete")
+                            continue
+                    period = (
+                        self.config.feedback_wait_s
+                        if h.primary_done.is_set()
+                        else self.config.periodic_metadata_interval_s
+                    )
+                    if (
+                        h.last_metadata_s == float("-inf")
+                        or (period > 0 and now - h.last_metadata_s >= period)
+                        or (
+                            self.config.periodic_metadata_every_n_chunks > 0
+                            and h.cursor - h.last_metadata_cursor
+                            >= self.config.periodic_metadata_every_n_chunks
+                        )
+                    ):
+                        self._metadata(h, now)
+                    self._beacon(h, time.monotonic())
+                primary = next((h for h in self.live.values() if not h.primary_done.is_set()), None)
+                repeating = False
+                if primary is None and self.uplink.repeat_due(now):
+                    replay = [
+                        h
+                        for h in self.live.values()
+                        if h.automatic_open_loop
+                        and not h.stop_repairs
+                        and h.manifest.total_chunks > 0
+                        and self._replay_ready(h, now)
+                    ]
+                    primary = (
+                        self._repeat_context
+                        if self._repeat_context in replay and self._repeat_quantum < 16
+                        else None
+                    )
+                    if primary is None and replay:
+                        self._repeat_rotation %= len(replay)
+                        primary = replay[self._repeat_rotation]
+                        self._repeat_rotation += 1
+                        self._repeat_context, self._repeat_quantum = primary, 0
+                    repeating = primary is not None
+                if (
+                    primary is not None
+                    and not repeating
+                    and primary.cursor >= primary.manifest.total_chunks
+                ):
+                    if not self._source_valid(primary):
+                        self._finish(primary, "source_changed")
+                        continue
+                    if primary.started_s == 0:
+                        primary.started_s = now
+                    primary.primary_finished_s = time.monotonic()
+                    primary.primary_done.set()
+                    primary.last_metadata_s = float("-inf")
+                    self._metadata(primary, now)
+                    if not primary.feedback_active and not primary.automatic_open_loop:
+                        self._open_loop_tail(primary)
+                    self.cv.notify_all()
+                    continue
+                ready = [
+                    h
+                    for h in self.live.values()
+                    if h.requests and h.feedback_active and not h.stop_repairs
+                ]
+                repair = (
+                    self._repair_context
+                    if self._repair_context in ready and self._quantum < 16
+                    else None
+                )
+                if repair is None and ready:
+                    self._rotation %= len(ready)
+                    repair = ready[self._rotation]
+                    self._rotation += 1
+                    self._repair_context, self._quantum = repair, 0
+                pbytes = (
+                    self._chunk_bytes(
+                        primary, primary.repeat_cursor if repeating else primary.cursor
+                    )
+                    if primary
+                    else 0
+                )
+                rbytes = self._chunk_bytes(repair, repair.requests[0].next_chunk) if repair else 0
+                use_repair = self.scheduler.choose(pbytes, rbytes)
+                selected = repair if use_repair else primary
+                if selected is None:
+                    self.cv.wait(0.01)
+                    continue
+                h = selected
+                if h.started_s == 0:
+                    h.started_s = time.monotonic()
+                request = h.requests[0] if use_repair else None
+                index = (
+                    request.next_chunk if request else h.repeat_cursor if repeating else h.cursor
+                )
+                if request and not request.started:
+                    request.started = True
+                    request.during_primary = not h.primary_done.is_set()
+                stop_event = (
+                    h.repair_cancel_event
+                    if use_repair
+                    else h.repeat_cancel_event
+                    if repeating
+                    else h.cancel_event
+                )
+            # Never hold the feedback lock during pacing, source I/O, or socket backpressure.
+            if not self._source_valid(h):
+                with self.cv:
+                    self._finish(h, "source_changed")
+                continue
+            try:
+                payload = os.pread(
+                    h.stream.fileno(), h.manifest.chunk_size, index * h.manifest.chunk_size
+                )
+            except OSError:
+                with self.cv:
+                    self._finish(h, "source_changed")
+                continue
+            expected = min(
+                h.manifest.chunk_size, h.manifest.file_size - index * h.manifest.chunk_size
+            )
+            if len(payload) != expected:
+                with self.cv:
+                    self._finish(h, "source_changed")
+                continue
+            dropped = (
+                not use_repair
+                and not repeating
+                and (
+                    (
+                        self.config.drop_every_nth_data > 0
+                        and (index + 1) % self.config.drop_every_nth_data == 0
+                    )
+                    or random.random() < self.config.drop_rate
+                )
+            )
+            sent = dropped or self.sender._sendto_with_interrupt(
+                sock=self.tx,
+                payload=encode_data_chunk(h.manifest.transfer_id, index, payload),
+                destination=self.destination,
+                stop_requested=self._stopping,
+                data_bytes=len(payload),
+                stop_event=stop_event,
+                deadline=h.started_s + h.max_seconds
+                if (use_repair or repeating) and h.max_seconds > 0
+                else None,
+            )
+            with self.cv:
+                if not sent:
+                    if self._stopping() or h.cancelled:
+                        self._finish(h, "cancelled")
+                    continue
+                h.last_activity_s = time.monotonic()
+                if dropped:
+                    h.dropped_chunks.add(index)
+                else:
+                    h.dropped_chunks.discard(index)
+                if request:
+                    if not h.requests or h.requests[0] is not request:
+                        h.repaired_chunks += 1
+                        continue
+                    if request.next_chunk == index:
+                        if not getattr(request, "started", False):
+                            raise AssertionError("unclaimed repair")
+                        # Count once at first successful DATA, independent of quantum slicing.
+                        if request.next_chunk == request.ranges[0][0]:
+                            h.repair_rounds += 1
+                            h.tail_rounds += int(not request.during_primary)
+                        h.repaired_chunks += 1
+                        self._quantum += 1
+                        following = next(request.indexes, None)
+                        if following is None:
+                            h.dedup.complete(request.ranges, time.monotonic(), serviced=True)
+                            h.requests.popleft()
+                        else:
+                            request.next_chunk = following
+                elif repeating:
+                    if h.repeat_cursor == 0:
+                        h.next_repeat_s = h.last_activity_s + self.config.uplink_repeat_after_s
+                    h.repeated_chunks += 1
+                    h.repeat_cursor += 1
+                    self._repeat_quantum += 1
+                    if h.repeat_cursor >= h.manifest.total_chunks:
+                        h.repeat_cursor = 0
+                        h.repeat_passes += 1
+                        h.outage_repeat_passes += 1
+                else:
+                    h.cursor += 1
+                    h.primary_chunks += int(not dropped)
+                self.cv.notify_all()
+            if self.config.inter_packet_delay_s > 0:
+                end = time.monotonic() + self.config.inter_packet_delay_s
+                if (use_repair or repeating) and h.max_seconds > 0:
+                    end = min(end, h.started_s + h.max_seconds)
+                with self.cv:
+                    while not self._stopping() and not stop_event.is_set():
+                        remaining = end - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.cv.wait(min(0.05, remaining))
+        with self.cv:
+            for h in list(self.live.values()):
+                self._finish(h, "cancelled")
+
+    @staticmethod
+    def _chunk_bytes(h: TransferHandle | None, index: int) -> int:
+        if h is None:
+            return 0
+        return (
+            min(h.manifest.chunk_size, h.manifest.file_size - index * h.manifest.chunk_size)
+            + WIRE_OVERHEAD
+        )

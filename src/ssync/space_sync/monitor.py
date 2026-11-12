@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import socket
 import time
@@ -10,13 +9,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rich.text import Text
+from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
-from textual.widgets import DataTable, Footer, Static
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Button, DataTable, Footer, Static
 
-from .output_dir import write_clear_request
-from .storage import STATE_DIR
+from .chunk_bitmap import ChunkPage, chunk_page, render_chunk_bitmap
+from .output_dir import (
+    clear_acknowledged_at,
+    clear_acknowledgment_signature,
+    clear_request_path,
+    write_clear_request,
+)
+from .storage import STATE_DIR, payload_parts
 
 _RATE_WINDOW_S = 3.0
 _DETAIL_MAP_WIDTH = 96
@@ -28,12 +34,21 @@ _BEACON_LINK_STATE_FEEDBACK_THRESHOLD_MS = 5000
 _MODE_MIN_SWITCH_DWELL_S = 2.0
 _BEACON_FLASH_WINDOW_S = 0.6
 _IPC_MAX_EVENTS_PER_REFRESH = 512
+_REPLAY_CURSOR_IDLE_S = 1.0
+_RETIRED_BACKFILL_CACHE_SIZE = 1024
+_PENDING_CLEAR_TERMINAL_LIMIT = 4096
 _FILE_COLUMN_WIDTH = 40
 _FILE_SCROLL_GAP = 6
 _FILE_SCROLL_STEP_S = 0.2
 _CLEAR_CONFIRM_KEY = "x"
 _CLEAR_CONFIRM_WINDOW_S = 3.0
 _STATUS_MESSAGE_TTL_S = 3.0
+_CHUNK_MAP_CSS = """
+    #chunk-map-controls { height: 1; margin-top: 1; }
+    #chunk-map-controls Button { height: 1; min-height: 1; min-width: 9;
+                                width: auto; padding: 0; margin-right: 1; }
+    #chunk-map-controls #chunks-follow { width: 16; min-width: 16; }
+"""
 
 
 @dataclass(slots=True)
@@ -51,6 +66,17 @@ class TransferSnapshot:
     last_beacon_rx_s: float = 0.0
     last_sender_peer_age_ms: int = 0xFFFFFFFF
     backfill_chunks: int = 0
+    repair_window_batches: int = 0
+    repair_window_chunks: int = 0
+    repair_window_rtt_s: float = 0
+    adaptive_repair_window: bool = False
+    repair_retry_timeout_s: float = 0
+    adaptive_repair_timeout: bool = False
+    eligible_frontier: int = -1
+    shared_repair_pending: int = 0
+    arrival_cursor_chunk: int = -1
+    last_arrival_s: float = 0.0
+    completed_replay: bool = False
 
     @property
     def progress_ratio(self) -> float:
@@ -194,8 +220,8 @@ def _read_transfer_snapshots(output_dir: Path) -> list[TransferSnapshot]:
                     min(
                         _safe_int(
                             transfer.get(
-                                "last_chunk_seen",
-                                transfer.get("highest_chunk_seen", highest_seen_end - 1),
+                                "highest_chunk_seen",
+                                transfer.get("last_chunk_seen", highest_seen_end - 1),
                             )
                         ),
                         max(0, _safe_int(manifest.get("total_chunks", 0)) - 1),
@@ -207,6 +233,16 @@ def _read_transfer_snapshots(output_dir: Path) -> list[TransferSnapshot]:
                     transfer.get("last_sender_peer_age_ms", 0xFFFFFFFF)
                 ),
                 backfill_chunks=_safe_int(transfer.get("backfill_chunks", 0)),
+                repair_window_batches=_safe_int(transfer.get("repair_window_batches", 0)),
+                repair_window_chunks=_safe_int(transfer.get("repair_window_chunks", 0)),
+                repair_window_rtt_s=_safe_float(transfer.get("repair_window_rtt_s", 0)),
+                adaptive_repair_window=bool(transfer.get("adaptive_repair_window", False)),
+                repair_retry_timeout_s=_safe_float(transfer.get("repair_retry_timeout_s", 0)),
+                adaptive_repair_timeout=bool(transfer.get("adaptive_repair_timeout", False)),
+                eligible_frontier=_safe_int(transfer.get("eligible_frontier", -1)),
+                shared_repair_pending=_safe_int(transfer.get("shared_repair_pending", 0)),
+                arrival_cursor_chunk=_safe_int(transfer.get("last_chunk_seen", -1)),
+                last_arrival_s=_safe_float(transfer.get("last_arrival_s", 0.0)),
             )
         )
     snapshots.sort(key=lambda item: (item.file_name, item.transfer_id_hex))
@@ -281,9 +317,22 @@ def _merge_monitor_ipc_events(
                 last_beacon_rx_s=_safe_float(event.get("last_beacon_rx_s", 0.0)),
                 last_sender_peer_age_ms=_safe_int(event.get("last_sender_peer_age_ms", 0xFFFFFFFF)),
                 backfill_chunks=_safe_int(event.get("backfill_chunks", 0)),
+                repair_window_batches=_safe_int(event.get("repair_window_batches", 0)),
+                repair_window_chunks=_safe_int(event.get("repair_window_chunks", 0)),
+                repair_window_rtt_s=_safe_float(event.get("repair_window_rtt_s", 0)),
+                adaptive_repair_window=bool(event.get("adaptive_repair_window", False)),
+                repair_retry_timeout_s=_safe_float(event.get("repair_retry_timeout_s", 0)),
+                adaptive_repair_timeout=bool(event.get("adaptive_repair_timeout", False)),
+                eligible_frontier=_safe_int(event.get("eligible_frontier", -1)),
+                shared_repair_pending=_safe_int(event.get("shared_repair_pending", 0)),
+                arrival_cursor_chunk=_safe_int(event.get("arrival_cursor_chunk", -1)),
+                last_arrival_s=_safe_float(event.get("last_arrival_s", 0.0)),
             )
             by_id[transfer_id_hex] = current
             continue
+        arrival_s = _safe_float(event.get("last_arrival_s", 0.0))
+        if "last_arrival_s" in event and arrival_s < current.last_arrival_s:
+            continue  # The journal already includes a newer packet.
         current.file_name = str(event.get("file_name", current.file_name))
         current.file_size = _safe_int(event.get("file_size", current.file_size))
         current.total_chunks = _safe_int(event.get("total_chunks", current.total_chunks))
@@ -293,6 +342,9 @@ def _merge_monitor_ipc_events(
         current.stream_cursor_chunk = _safe_int(
             event.get("stream_cursor_chunk", current.stream_cursor_chunk)
         )
+        if "arrival_cursor_chunk" in event:
+            current.arrival_cursor_chunk = _safe_int(event["arrival_cursor_chunk"])
+            current.last_arrival_s = arrival_s
         current.last_beacon_tx_s = _safe_float(
             event.get("last_beacon_tx_s", current.last_beacon_tx_s)
         )
@@ -303,6 +355,30 @@ def _merge_monitor_ipc_events(
             event.get("last_sender_peer_age_ms", current.last_sender_peer_age_ms)
         )
         current.backfill_chunks = _safe_int(event.get("backfill_chunks", current.backfill_chunks))
+        current.eligible_frontier = _safe_int(
+            event.get("eligible_frontier", current.eligible_frontier)
+        )
+        current.shared_repair_pending = _safe_int(
+            event.get("shared_repair_pending", current.shared_repair_pending)
+        )
+        current.repair_window_batches = _safe_int(
+            event.get("repair_window_batches", current.repair_window_batches)
+        )
+        current.repair_window_chunks = _safe_int(
+            event.get("repair_window_chunks", current.repair_window_chunks)
+        )
+        current.repair_window_rtt_s = _safe_float(
+            event.get("repair_window_rtt_s", current.repair_window_rtt_s)
+        )
+        current.adaptive_repair_window = bool(
+            event.get("adaptive_repair_window", current.adaptive_repair_window)
+        )
+        current.repair_retry_timeout_s = _safe_float(
+            event.get("repair_retry_timeout_s", current.repair_retry_timeout_s)
+        )
+        current.adaptive_repair_timeout = bool(
+            event.get("adaptive_repair_timeout", current.adaptive_repair_timeout)
+        )
     merged = list(by_id.values())
     merged.sort(key=lambda item: (item.file_name, item.transfer_id_hex))
     return merged
@@ -319,7 +395,9 @@ def _count_completed_files(output_dir: Path) -> tuple[int, int]:
         except OSError:
             continue
         for entry in entries:
-            if entry.name.startswith("."):
+            try:
+                payload_parts(entry.name)
+            except ValueError:
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
@@ -333,6 +411,23 @@ def _count_completed_files(output_dir: Path) -> tuple[int, int]:
             total_size += stat_result.st_size
             count += 1
     return count, total_size
+
+
+def _repair_window_label(snapshot: TransferSnapshot) -> str:
+    mode = "Auto" if snapshot.adaptive_repair_window else "Fixed"
+    retry_mode = "auto" if snapshot.adaptive_repair_timeout else "fixed"
+    shared = (
+        f" · shared {snapshot.shared_repair_pending:,}/{snapshot.repair_window_chunks:,}"
+        f" · eligible < {snapshot.eligible_frontier:,}"
+        if snapshot.eligible_frontier >= 0
+        else ""
+    )
+    return (
+        f"Repair window: {mode} · {snapshot.repair_window_batches} batches / "
+        f"{snapshot.repair_window_chunks:,} chunks · "
+        f"RTT budget {snapshot.repair_window_rtt_s * 1000:.0f}ms · "
+        f"retry {retry_mode} {snapshot.repair_retry_timeout_s * 1000:.0f}ms{shared}"
+    )
 
 
 def _format_bytes(size_bytes: int) -> str:
@@ -363,94 +458,6 @@ def _progress_bar(width: int, ratio: float) -> Text:
     text.append("█" * filled, style="green")
     text.append("░" * (width - filled), style="grey50")
     text.append("]")
-    return text
-
-
-def _build_hole_map(snapshot: TransferSnapshot, width: int = 64) -> Text:
-    width = max(16, width)
-    if snapshot.total_chunks <= 0:
-        return Text("no data", style="grey58")
-    bucket_size = max(1, math.ceil(snapshot.total_chunks / width))
-    ranges = sorted(snapshot.received_ranges)
-    text = Text()
-    range_index = 0
-    for bucket_idx in range(width):
-        bucket_start = bucket_idx * bucket_size
-        bucket_end = min(snapshot.total_chunks, bucket_start + bucket_size)
-        if bucket_end <= bucket_start:
-            text.append(" ")
-            continue
-        filled = 0
-        while range_index < len(ranges) and ranges[range_index][1] <= bucket_start:
-            range_index += 1
-        idx = range_index
-        while idx < len(ranges):
-            start, end = ranges[idx]
-            if start >= bucket_end:
-                break
-            overlap_start = max(start, bucket_start)
-            overlap_end = min(end, bucket_end)
-            if overlap_end > overlap_start:
-                filled += overlap_end - overlap_start
-            idx += 1
-        ratio = filled / float(bucket_end - bucket_start)
-        if ratio >= 0.999:
-            text.append("█", style="green")
-        elif ratio <= 0.001:
-            text.append("·", style="red")
-        else:
-            text.append("▒", style="yellow")
-    return text
-
-
-def _build_hole_map_2d(snapshot: TransferSnapshot, width: int, height: int) -> Text:
-    width = max(16, width)
-    height = max(4, height)
-    total_cells = width * height
-    if snapshot.total_chunks <= 0:
-        return Text("no data", style="grey58")
-    bucket_size = max(1, math.ceil(snapshot.total_chunks / total_cells))
-    cursor_chunk = min(snapshot.stream_cursor_chunk, max(0, snapshot.total_chunks - 1))
-    cursor_cell = min(total_cells - 1, cursor_chunk // bucket_size)
-    ranges = sorted(snapshot.received_ranges)
-    text = Text()
-    range_index = 0
-    for cell_idx in range(total_cells):
-        bucket_start = cell_idx * bucket_size
-        bucket_end = min(snapshot.total_chunks, bucket_start + bucket_size)
-        if bucket_end <= bucket_start:
-            glyph = " "
-            style = "grey58"
-        else:
-            filled = 0
-            while range_index < len(ranges) and ranges[range_index][1] <= bucket_start:
-                range_index += 1
-            idx = range_index
-            while idx < len(ranges):
-                start, end = ranges[idx]
-                if start >= bucket_end:
-                    break
-                overlap_start = max(start, bucket_start)
-                overlap_end = min(end, bucket_end)
-                if overlap_end > overlap_start:
-                    filled += overlap_end - overlap_start
-                idx += 1
-            ratio = filled / float(bucket_end - bucket_start)
-            if ratio >= 0.999:
-                glyph = "█"
-                style = "green"
-            elif ratio <= 0.001:
-                glyph = "·"
-                style = "red"
-            else:
-                glyph = "▒"
-                style = "yellow"
-        if cell_idx == cursor_cell:
-            text.append("▣", style="bold cyan")
-        else:
-            text.append(glyph, style=style)
-        if (cell_idx + 1) % width == 0 and (cell_idx + 1) < total_cells:
-            text.append("\n")
     return text
 
 
@@ -559,7 +566,9 @@ class MonitorApp(App[int]):
 
     TITLE = "Space Sync Receiver Monitor"
     ENABLE_COMMAND_PALETTE = False
-    CSS = """
+    CSS = (
+        _CHUNK_MAP_CSS
+        + """
     Screen { layout: vertical; }
     #dashboard { height: 1fr; }
     #summary { height: auto; border: round $primary; padding: 0 1; }
@@ -567,6 +576,7 @@ class MonitorApp(App[int]):
     #detail { height: auto; min-height: 7; border: round $accent; padding: 0 1; }
     #status { height: auto; padding: 0 1; }
     """
+    )
     BINDINGS = [
         Binding("q", "quit", "Quit", priority=True),
         Binding("r", "reset_counters", "Reset counters", priority=True),
@@ -593,9 +603,21 @@ class MonitorApp(App[int]):
         self.last_completed_scan_s = 0.0
         self.selected_index = 0
         self.snapshots: list[TransferSnapshot] = []
+        self._completed_replays: dict[str, TransferSnapshot] = {}
+        self.chunk_map_page: ChunkPage | None = None
+        self.chunk_map_anchor = 0
+        self.chunk_map_follow = True
+        self.chunk_map_transfer_id: str | None = None
         self.previous_active_ids: set[str] = set()
         self.last_backfill_by_id: dict[str, int] = {}
         self.backfill_baseline_by_id: dict[str, int] = {}
+        self.retired_backfill_by_id: dict[str, int] = {}
+        self._pending_clear_terminal_events: deque[dict[str, object]] = deque(
+            maxlen=_PENDING_CLEAR_TERMINAL_LIMIT
+        )
+        self._clear_requested_s = 0.0
+        self._initial_clear_ack_signature = clear_acknowledgment_signature(output_dir)
+        self._last_clear_ack_s = clear_acknowledged_at(output_dir)
         self.cumulative_repairs: int = 0
         self.displayed_mode: tuple[str, str] = ("IDLE", "grey58")
         self.displayed_mode_since_s = time.monotonic()
@@ -608,6 +630,7 @@ class MonitorApp(App[int]):
         with VerticalScroll(id="dashboard"):
             yield Static(id="summary", markup=False)
             yield DataTable(id="transfers", cursor_type="row", zebra_stripes=True)
+            yield self.chunk_map_controls()
             yield Static(id="detail", markup=False)
         yield Static(id="status", markup=False)
         yield Footer()
@@ -616,17 +639,17 @@ class MonitorApp(App[int]):
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.ipc_sock = _open_monitor_ipc_socket(self.monitor_ipc_socket)
         table = self.query_one(DataTable)
-        table.border_title = "Active Transfers (Up/Down or j/k to select)"
+        table.border_title = "Transfers (Up/Down or j/k to select)"
         for label, width in [
             ("File", 40),
             ("ID", 10),
             ("Progress", 22),
             ("Chunks", 24),
-            ("Rate", 14),
+            ("New data", 14),
             ("Ranges", 8),
         ]:
             table.add_column(label, key=label, width=width)
-        self.query_one("#detail", Static).border_title = "Selected Transfer Hole Map (2D)"
+        self.query_one("#detail", Static).border_title = "Chunk bitmap · one pixel per chunk"
         table.focus()
         self.refresh_transfers()
         self.set_interval(self.refresh_interval_s, self.refresh_transfers)
@@ -645,14 +668,74 @@ class MonitorApp(App[int]):
                     pass
 
     def refresh_transfers(self) -> None:
+        if not self.is_running:
+            return
         now = time.monotonic()
         selected_id = (
             self.snapshots[self.selected_index].transfer_id_hex if self.snapshots else None
         )
+        events = _drain_monitor_ipc_events(self.ipc_sock)
+        acknowledged_at = clear_acknowledged_at(self.output_dir)
+        if (
+            not self._last_clear_ack_s
+            and acknowledged_at
+            and clear_acknowledgment_signature(self.output_dir) == self._initial_clear_ack_signature
+        ):
+            # A legacy acknowledgment has no boot identity. If it was already
+            # present at startup, a later clock change cannot make it a new clear.
+            acknowledged_at = 0.0
+        if acknowledged_at > self._last_clear_ack_s:
+            self._reset_transfer_metrics(preserve_pending_clear_events=True)
+            self._last_clear_ack_s = acknowledged_at
+        if clear_request_path(self.output_dir).exists() or (
+            self._clear_requested_s and acknowledged_at < self._clear_requested_s
+        ):
+            # Active progress is recoverable from the committed journal, but a
+            # transfer can finish after physical clear while its ack retries.
+            # Keep its terminal total until the final generation's cutoff is known.
+            self._pending_clear_terminal_events.extend(
+                event for event in events if event.get("type") == "transfer_terminal"
+            )
+            if self.status_message is not None and now >= self.status_message_until_s:
+                self.status_message = None
+            self.update_dashboard()
+            return
+        self._clear_requested_s = 0.0
+        events = [*self._pending_clear_terminal_events, *events]
+        self._pending_clear_terminal_events.clear()
+        previous_by_id = {snapshot.transfer_id_hex: snapshot for snapshot in self.snapshots}
         self.snapshots = _read_transfer_snapshots(self.output_dir)
+        if self._last_clear_ack_s:
+            events = [
+                event
+                for event in events
+                if _safe_float(event.get("ts_s", 0.0)) > self._last_clear_ack_s
+            ]
+        # The last DATA update is throttled, and finalizing transfers leave the
+        # active journal before hashing finishes. Preserve terminal totals even
+        # if this transfer has already retired (or completed between refreshes).
+        for event in events:
+            if event.get("type") == "transfer_terminal" and event.get("state") == "COMPLETE":
+                self.last_completed_scan_s = 0
+            transfer_id = str(event.get("transfer_id_hex", ""))
+            if (
+                event.get("type") != "transfer_terminal"
+                or not transfer_id
+                or "backfill_chunks" not in event
+            ):
+                continue
+            raw = max(0, _safe_int(event["backfill_chunks"]))
+            if transfer_id in self.retired_backfill_by_id:
+                previous = self.retired_backfill_by_id[transfer_id]
+                self.cumulative_repairs += max(0, raw - previous)
+                self.retired_backfill_by_id[transfer_id] = max(raw, previous)
+            else:
+                self.last_backfill_by_id[transfer_id] = max(
+                    raw, self.last_backfill_by_id.get(transfer_id, 0)
+                )
         self.snapshots = _merge_monitor_ipc_events(
             self.snapshots,
-            _drain_monitor_ipc_events(self.ipc_sock),
+            events,
         )
         activity_bytes: dict[str, int] = {}
         scan_interval_s = (
@@ -666,8 +749,18 @@ class MonitorApp(App[int]):
         else:
             self.selected_index = 0
         active_ids = {snapshot.transfer_id_hex for snapshot in self.snapshots}
-        new_active_ids = active_ids - self.previous_active_ids
         for snapshot in self.snapshots:
+            old = previous_by_id.get(snapshot.transfer_id_hex)
+            if old is not None and old.last_arrival_s > snapshot.last_arrival_s:
+                snapshot.arrival_cursor_chunk = old.arrival_cursor_chunk
+                snapshot.last_arrival_s = old.last_arrival_s
+            if snapshot.transfer_id_hex in self.retired_backfill_by_id:
+                # A journal read can temporarily fail; don't count an active
+                # transfer's previously retired backfills a second time.
+                self.backfill_baseline_by_id[snapshot.transfer_id_hex] = max(
+                    self.backfill_baseline_by_id.get(snapshot.transfer_id_hex, 0),
+                    self.retired_backfill_by_id.pop(snapshot.transfer_id_hex),
+                )
             sample = (
                 now,
                 snapshot.received_chunks * snapshot.chunk_size,
@@ -690,21 +783,30 @@ class MonitorApp(App[int]):
                 self.throughput_bps[snapshot.transfer_id_hex] = 0.0
                 if delta_s > 0 and delta_bytes > 0:
                     self.throughput_bps[snapshot.transfer_id_hex] = (delta_bytes * 8) / delta_s
-        stale_ids = [item for item in self.transfer_history if item not in active_ids]
+        stale_ids = (self.transfer_history.keys() | self.last_backfill_by_id.keys()) - active_ids
         for stale_id in stale_ids:
             self.transfer_history.pop(stale_id, None)
             self.throughput_bps.pop(stale_id, None)
             raw = self.last_backfill_by_id.pop(stale_id, 0)
             baseline = self.backfill_baseline_by_id.pop(stale_id, 0)
             self.cumulative_repairs += max(0, raw - baseline)
+            self.retired_backfill_by_id[stale_id] = raw
+            if len(self.retired_backfill_by_id) > _RETIRED_BACKFILL_CACHE_SIZE:
+                self.retired_backfill_by_id.pop(next(iter(self.retired_backfill_by_id)))
         for snapshot in self.snapshots:
             self.last_backfill_by_id[snapshot.transfer_id_hex] = snapshot.backfill_chunks
-        self.selected_index = _autoselect_new_transfer_index(
-            self.snapshots,
-            selected_index=self.selected_index,
-            new_transfer_ids=new_active_ids,
-            activity_bytes=activity_bytes,
-            throughput_bps=self.throughput_bps,
+        new_active_ids = active_ids - self.previous_active_ids
+        if new_active_ids:
+            index = _autoselect_new_transfer_index(
+                self.snapshots,
+                selected_index=self.selected_index,
+                new_transfer_ids=new_active_ids,
+                activity_bytes=activity_bytes,
+                throughput_bps=self.throughput_bps,
+            )
+            selected_id = self.snapshots[index].transfer_id_hex
+        fallback_id = (
+            self.snapshots[self.selected_index].transfer_id_hex if self.snapshots else None
         )
         self.previous_active_ids = active_ids
         candidate_mode = _estimate_overall_mode(self.snapshots)
@@ -720,14 +822,47 @@ class MonitorApp(App[int]):
             last_feedback_seen_s=self.last_feedback_seen_s,
         )
 
-        if not new_active_ids and selected_id is not None:
-            for index, snapshot in enumerate(self.snapshots):
-                if snapshot.transfer_id_hex == selected_id:
-                    self.selected_index = index
-                    break
+        self._update_completed_replays(events, now)
+        indices = {snapshot.transfer_id_hex: index for index, snapshot in enumerate(self.snapshots)}
+        self.selected_index = indices.get(selected_id or "", indices.get(fallback_id or "", 0))
         if self.status_message is not None and now >= self.status_message_until_s:
             self.status_message = None
         self.update_dashboard()
+
+    def _update_completed_replays(self, events: list[dict[str, object]], now: float) -> None:
+        for event in events:
+            if event.get("type") != "completed_arrival":
+                continue
+            transfer_id = str(event.get("transfer_id_hex", ""))
+            total = _safe_int(event.get("total_chunks", 0))
+            cursor = _safe_int(event.get("arrival_cursor_chunk", -1))
+            arrival_s = _safe_float(event.get("ts_s", 0.0))
+            if transfer_id and 0 <= cursor < total and arrival_s > 0:
+                self._completed_replays[transfer_id] = TransferSnapshot(
+                    transfer_id_hex=transfer_id,
+                    file_name=str(event.get("file_name", "")),
+                    file_size=_safe_int(event.get("file_size", 0)),
+                    total_chunks=total,
+                    chunk_size=_safe_int(event.get("chunk_size", 0)),
+                    received_chunks=total,
+                    range_count=1,
+                    received_ranges=[(0, total)],
+                    stream_cursor_chunk=total - 1,
+                    arrival_cursor_chunk=cursor,
+                    last_arrival_s=arrival_s,
+                    completed_replay=True,
+                )
+        self._completed_replays = {
+            tid: snapshot
+            for tid, snapshot in self._completed_replays.items()
+            if now - snapshot.last_arrival_s <= _REPLAY_CURSOR_IDLE_S
+        }
+        if self._completed_replays:
+            active = {snapshot.transfer_id_hex for snapshot in self.snapshots}
+            self.snapshots.extend(
+                snapshot for tid, snapshot in self._completed_replays.items() if tid not in active
+            )
+            self.snapshots.sort(key=lambda snapshot: (snapshot.file_name, snapshot.transfer_id_hex))
 
     def action_select_transfer(self, delta: int) -> None:
         self.selected_index = max(0, min(self.selected_index + delta, len(self.snapshots) - 1))
@@ -745,7 +880,7 @@ class MonitorApp(App[int]):
     def action_reset_counters(self) -> None:
         self.cumulative_repairs = 0
         self.backfill_baseline_by_id = {
-            s.transfer_id_hex: s.backfill_chunks for s in self.snapshots
+            s.transfer_id_hex: s.backfill_chunks for s in self.snapshots if not s.completed_replay
         }
         self.last_backfill_by_id = dict(self.backfill_baseline_by_id)
         self.clear_armed_until_s = 0.0
@@ -761,17 +896,8 @@ class MonitorApp(App[int]):
             except (OSError, ValueError) as exc:
                 self.status_message = (f"Clear failed: {exc}", "bold red")
             else:
-                self.transfer_history.clear()
-                self.throughput_bps.clear()
-                self.snapshots = []
-                self.previous_active_ids.clear()
-                self.last_backfill_by_id.clear()
-                self.backfill_baseline_by_id.clear()
-                self.cumulative_repairs = 0
-                self.completed_count = 0
-                self.completed_size = 0
-                self.last_completed_scan_s = 0.0
-                self.selected_index = 0
+                self._clear_requested_s = now
+                self._reset_transfer_metrics()
                 self.status_message = (
                     "Clear requested; the running receiver will process it",
                     "bold green",
@@ -788,10 +914,31 @@ class MonitorApp(App[int]):
             self.status_message_until_s = self.clear_armed_until_s
         self.update_dashboard()
 
+    def _reset_transfer_metrics(self, *, preserve_pending_clear_events: bool = False) -> None:
+        self.transfer_history.clear()
+        self.throughput_bps.clear()
+        self.snapshots = []
+        self._completed_replays.clear()
+        self.previous_active_ids.clear()
+        self.last_backfill_by_id.clear()
+        self.backfill_baseline_by_id.clear()
+        self.retired_backfill_by_id.clear()
+        if not preserve_pending_clear_events:
+            self._pending_clear_terminal_events.clear()
+        self.cumulative_repairs = 0
+        self.completed_count = 0
+        self.completed_size = 0
+        self.last_completed_scan_s = 0.0
+        self.selected_index = 0
+
+    @property
+    def active_count(self) -> int:
+        return sum(not snapshot.completed_replay for snapshot in self.snapshots)
+
     def update_dashboard(self) -> None:
         summary = Text()
         summary.append("active=", style="bold")
-        summary.append(str(len(self.snapshots)), style="cyan")
+        summary.append(str(self.active_count), style="cyan")
         summary.append("  completed_files=", style="bold")
         summary.append(str(self.completed_count), style="cyan")
         summary.append("  completed_bytes=", style="bold")
@@ -802,7 +949,7 @@ class MonitorApp(App[int]):
         )
         total_backfill = self.cumulative_repairs + active_backfill
         if total_backfill > 0 or self.cumulative_repairs > 0:
-            summary.append("  repairs=", style="bold")
+            summary.append("  backfills(session)=", style="bold")
             summary.append(str(total_backfill), style="red")
             if self.cumulative_repairs > 0 and active_backfill > 0:
                 summary.append(
@@ -833,6 +980,10 @@ class MonitorApp(App[int]):
         header.append(summary)
         header.append("\n")
         header.append(beacon_summary)
+        if self.snapshots:
+            selected = self.snapshots[self.selected_index]
+            if selected.repair_window_chunks:
+                header.append("\n" + _repair_window_label(selected), style="grey70")
         self.query_one("#summary", Static).update(header)
         message, style = self.status_message or ("", "")
         self.query_one("#status", Static).update(Text(message, style=style))
@@ -846,14 +997,16 @@ class MonitorApp(App[int]):
                 table.clear()
                 for transfer_id in ids:
                     table.add_row(*([""] * 6), key=transfer_id)
-        table.border_subtitle = f"{len(ids)} active"
+        table.border_subtitle = f"{self.active_count} active"
         for index, snapshot in enumerate(self.snapshots):
             cells = [
                 _format_transfer_file_name(
                     snapshot.file_name, highlighted=index == self.selected_index, now_s=now_s
                 ),
                 Text(snapshot.transfer_id_hex[:8]),
-                _progress_bar(20, snapshot.progress_ratio),
+                Text("Verified repeat", style="green")
+                if snapshot.completed_replay
+                else _progress_bar(20, snapshot.progress_ratio),
                 Text(
                     f"{snapshot.received_chunks}/{snapshot.total_chunks} "
                     f"({snapshot.progress_ratio * 100:5.1f}%)"
@@ -871,12 +1024,80 @@ class MonitorApp(App[int]):
         if self.query("#detail"):
             self.call_after_refresh(self.update_detail)
 
+    def chunk_map_controls(self) -> Horizontal:
+        return Horizontal(
+            Button("◀ Earlier", id="chunks-prev", compact=True),
+            Button("Later ▶", id="chunks-next", compact=True),
+            Button(
+                "Following",
+                id="chunks-follow",
+                variant="primary",
+                compact=True,
+                tooltip="Follow the arrival cursor, including chunks already received",
+            ),
+            id="chunk-map-controls",
+        )
+
+    @on(Button.Pressed, "#chunks-prev")
+    @on(Button.Pressed, "#chunks-next")
+    @on(Button.Pressed, "#chunks-follow")
+    def chunk_map_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "chunks-follow":
+            if self.chunk_map_follow and self.chunk_map_page is not None:
+                self.chunk_map_anchor = self.chunk_map_page.start
+            self.chunk_map_follow = not self.chunk_map_follow
+        elif self.chunk_map_page is not None and self.snapshots:
+            delta = -1 if event.button.id == "chunks-prev" else 1
+            self.chunk_map_anchor = max(
+                0,
+                min(
+                    self.snapshots[self.selected_index].total_chunks - 1,
+                    self.chunk_map_page.start + delta * self.chunk_map_page.capacity,
+                ),
+            )
+            self.chunk_map_follow = False
+        self.update_detail()
+
+    def update_chunk_map_controls(self) -> None:
+        page = self.chunk_map_page
+        self.query_one("#chunks-prev", Button).disabled = page is None or page.number <= 1
+        self.query_one("#chunks-next", Button).disabled = page is None or page.number >= page.count
+        follow = self.query_one("#chunks-follow", Button)
+        follow.disabled = page is None or page.count == 0
+        follow.label = "Following" if self.chunk_map_follow else "Follow cursor"
+        follow.variant = "primary" if self.chunk_map_follow else "default"
+
     def update_detail(self) -> None:
         detail = self.query_one("#detail", Static)
         if not self.snapshots:
+            self.chunk_map_page = None
+            self.chunk_map_transfer_id = None
+            self.update_chunk_map_controls()
             detail.update(Text("No active transfer selected.", style="grey62"))
             return
         selected = self.snapshots[self.selected_index]
+        if selected.transfer_id_hex != self.chunk_map_transfer_id:
+            self.chunk_map_transfer_id = selected.transfer_id_hex
+            self.chunk_map_anchor = 0
+            self.chunk_map_follow = True
+        width = max(1, detail.content_size.width or _DETAIL_MAP_WIDTH)
+        height = max(4, min(_DETAIL_MAP_HEIGHT, self.size.height - 23))
+        cursor = (
+            selected.arrival_cursor_chunk
+            if selected.arrival_cursor_chunk >= 0
+            else selected.stream_cursor_chunk
+        )
+        if self.chunk_map_follow:
+            # IPC progress can precede the journal's exact positions. Don't
+            # follow that newer counter onto a page with no recorded data yet.
+            frontier = max((stop for _, stop in selected.received_ranges), default=0)
+            anchor = min(cursor, max(0, frontier - 1))
+        else:
+            anchor = self.chunk_map_anchor
+        page = chunk_page(selected.total_chunks, width, height, anchor)
+        self.chunk_map_page = page
+        self.update_chunk_map_controls()
         text = Text(selected.file_name or "<unknown>", style="bold")
         text.append(f"  id={selected.transfer_id_hex[:8]}  ", style="grey70")
         text.append(
@@ -884,22 +1105,46 @@ class MonitorApp(App[int]):
             f"{selected.progress_ratio * 100:5.1f}%",
             style="cyan",
         )
+        if selected.completed_replay:
+            text.append(" · verified repeat", style="green")
         repairs = max(
             0,
             selected.backfill_chunks
             - self.backfill_baseline_by_id.get(selected.transfer_id_hex, 0),
         )
         if repairs:
-            text.append(f"  repairs={repairs}", style="red")
-        text.append("\n")
-        text.append(
-            _build_hole_map_2d(
-                selected,
-                width=max(16, min(_DETAIL_MAP_WIDTH, detail.content_size.width)),
-                height=max(4, min(_DETAIL_MAP_HEIGHT, self.size.height - 20)),
+            text.append(f"  backfills={repairs}", style="cyan")
+        if page.count:
+            text.append(
+                f"\nChunk indexes {page.start:,}–{page.stop - 1:,} · "
+                f"page {page.number}/{page.count} · "
+                f"{'following cursor' if self.chunk_map_follow else 'page held'}\n",
+                style="grey70",
             )
+        else:
+            text.append("\n")
+        if selected.received_chunks and not selected.received_ranges:
+            text.append("Loading chunk positions from receiver…", style="grey62")
+        else:
+            text.append(
+                render_chunk_bitmap(
+                    total_chunks=selected.total_chunks,
+                    received_ranges=selected.received_ranges,
+                    last_arrival=cursor,
+                    anchor=page.start,
+                    width=width,
+                    height=height,
+                )
+            )
+        text.append(
+            "\nOne pixel = one chunk. Read left to right, then down (indexes start at 0).\n",
+            style="grey62",
         )
-        text.append("\nLegend: ▣ cursor  █ full  ▒ partial  · missing", style="grey62")
+        text.append("▀ received  ", style="green")
+        text.append("▀ missing  ", style="red")
+        text.append("▀", style="grey23")
+        text.append(" not reached yet  ", style="grey62")
+        text.append("▀ last arrival", style="cyan")
         detail.update(text)
 
 

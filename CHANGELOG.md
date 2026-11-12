@@ -2,6 +2,97 @@
 
 ## Unreleased — announcement-readiness candidate
 
+- Bound outage replay: a file starts at most one replay pass per
+  `--uplink-repeat-after-s` and `--uplink-max-repeat-passes` (default 3) passes per
+  outage, then ends as `sent_unconfirmed`. A send to a receiver that stops
+  answering no longer runs, and retransmits, forever. 0 keeps unlimited replay.
+- Let a changed file replace an incomplete transfer of its older version on the
+  receiver: at once when its source time is newer, otherwise after the older
+  transfer has been idle for `transfer_inactivity_timeout_s`. Previously the new
+  version was ignored for up to `incomplete_retention_s` (24 hours).
+
+- Reuse transfer IDs and receiver paths across open-loop cycle passes so chunks
+  accumulate. Prepare upcoming payloads and verify received files in the background
+  to remove waits between sends.
+
+- Make the lab's Open-loop harsh profile disable feedback at both endpoints;
+  add LEO harsh for the same impairments with feedback and live mode switching.
+- Keep original DATA flowing on uplink loss and replay unconfirmed retained files
+  after a prolonged outage, with peer-wide detection and recovery hysteresis.
+
+- Make Stop cycle cancel all active trials and background repairs. Add Stop transfer
+  (F8) for manual work, release receiver repair credit, reject late packets, and
+  retain completed files and the running lab. Track cancellations separately from failures.
+
+- Stream repairs alongside original DATA and across file boundaries through one
+  persistent, paced sender session. Add bounded priority and deterministic 5%/10%
+  byte-weighted comparison policies, retaining the legacy switch.
+- Age optional primary progress metadata before requesting holes; share repair
+  credit, RTT estimates, feedback serialization and emission budgets across files.
+- Overlap lab trials after primary EOF, preserve independent terminal verification,
+  and expose primary/repair activity, queue age and shared credit in the dashboard.
+
+- Remove exponential backoff from ground repair requests; de-duplicate whole
+  queued/active requests on the sender and retain completed requests for 1 s.
+  Keep genuine loss retryable and do not charge duplicate requests to repair budgets.
+
+- Adapt repair retries to measured response delay and variation, retime pending
+  holes with return-queue protection, and show the current timeout in the TUI.
+- Scale the repair window from bandwidth and feedback delay, with live lab link
+  hints, receiver measurements, a bounded window, and a TUI window readout.
+- Keep feedback packets and emission bursts small as the window grows; retain
+  fixed-window comparison switches and allow for slow feedback serialization.
+- Keep destination reservations through batch repair result accounting; retire
+  queued work from a different source before replacing the same destination.
+- Commit hash-mismatch results before deleting staging, and retain retryable
+  state across terminal journal failures and receiver restarts.
+- Bound congested metadata retries by feedback/confirmation deadlines; interrupt
+  forward pacing when a receiver terminal status arrives without losing its outcome.
+- Run checksum queries in the bounded verification worker, preserve correlation,
+  and reject stale file snapshots after clear or replacement.
+- Transfer files with pre-epoch mtimes without unsigned-field encoding failures;
+  omit unrepresentable optional mtimes and avoid unsafe timestamp-only skips.
+- Preserve top-level symlink names, exclude the configured sync state and temporary
+  files from payload plans, and count valid hidden payloads in monitor totals.
+- Pipeline bounded, non-overlapping repair requests, retire batches by exact
+  received chunk indexes, and repeat only remaining holes at the adaptive retry interval. Keep
+  pipelined STATUS payloads within 1,200 bytes and retain a serial comparison mode.
+- Allow 64 repair rounds by default to account for packetized feedback while
+  preserving explicit repair-round and time limits.
+- Await active batch repairs before reporting success, retain queued work during
+  worker shutdown, and share per-destination DATA pacing across forward/repair sends.
+- Wait for terminal confirmation after the last allowed repair round, with a
+  bounded confirmation phase and cancellable paced repair deadlines.
+- Retry transient finalization preparation failures; hash staging and uncached
+  existing files outside the receive lock while preserving clear/publication ordering.
+- Preserve the configured live monitor socket when clearing received payloads,
+  including sockets nested inside the output directory.
+- Add `ssync lab`: rootless two-network tc/netem testing with a unified Textual
+  dashboard, transfer monitoring, sender/receiver logs, editable link forms, and
+  outage controls. Optional tmux/tab layouts and headless trials are supported.
+- Acknowledge live bandwidth, one-way delay, and packet-loss changes; retain
+  effective settings, control history, file-hash verification, and run artifacts.
+- Coordinate lab startup and cleanup; the default dashboard needs no tmux.
+- Expose independent jitter and corruption controls and all active netem options;
+  distinguish pending data from holes and label cumulative backfills accurately.
+- Default `ssync lab` to the clean profile; LEO impairments require explicit selection.
+- Switch both link directions between profiles from the dashboard during a transfer;
+  synchronize forms, retain outages, and clear previous netem impairments on Clean.
+- Follow live downlink bandwidth with automatic sender pacing instead of a fixed
+  4 Mb/s default cap; account for headers, expose explicit caps, and record rate changes.
+- Select random payloads from 1 KiB to 256 MiB or a nested-folder trial in the
+  dashboard; cache generated data and verify each trial's file paths and hashes.
+- Repeat all payload sizes and the nested-folder test until stopped, with cycle
+  progress, per-trial verification, live link controls, and graceful cycle stopping.
+- Retry cancellable DATA/repair sends under delayed-link queue pressure; skip
+  congested optional control sends and scale default trial budgets to slow links.
+- Compact lab buttons, inputs, and selectors to single rows and reduce Apply
+  button widths while retaining mouse and keyboard controls.
+- Preserve final backfill counts when transfers finish between monitor updates,
+  including delayed completion events and counter resets.
+- Replace grouped hole-map cells with one colored pixel per DATA chunk;
+  page through large files or follow the latest arrival without changing scale.
+
 - Isolate receiver control/recovery state in `.ssync-state/`; reject reserved
   payload names and use directory-relative no-follow filesystem operations.
 - Verify existing-file hashes, preserve pending finalization through process

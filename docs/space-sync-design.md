@@ -11,6 +11,12 @@ file delivery with two operating styles:
 
 The prototype is intentionally simple and extensible, not production complete.
 
+The throughput goal is to keep the DATA link full whenever useful transfer or
+repair work is available. A lossy return link should not introduce exponentially
+growing pauses in ground repair requests. The receiver repeats bounded requests
+at its adaptive cadence; the sender de-duplicates identical queued, active, and
+recently serviced requests while continuing to service different requests.
+
 ## Core Architecture
 
 The transport uses compact binary frames over UDP with a fixed common header and
@@ -99,7 +105,8 @@ frame-specific payloads.
 
 ## Near-Term Next Steps
 
-1. Improve post-metadata convergence under severe impairment (backoff/retry policy tuning).
+1. Measure pipeline utilization and improve post-metadata convergence under severe
+   impairment through feedback cadence and repair scheduling.
 2. Add explicit contact/session identifiers and policy-based scheduling.
 3. Add optional FEC blocks and hybrid retransmit+FEC strategies.
 4. Add authenticated control frames and key management hooks.

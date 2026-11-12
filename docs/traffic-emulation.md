@@ -1,5 +1,10 @@
 # Traffic Emulation for Space Sync
 
+For an interactive single-laptop lab with automatic network setup and a Textual
+dashboard with graphical link controls, start with [`ssync lab`](local-lab.md). It uses real tc/netem
+without sudo on hosts that permit rootless namespaces. The older scripts below
+remain available for explicitly managed, privileged lab setups.
+
 This guide provides a repeatable Linux lab for emulating satellite-like links with:
 
 - asymmetric downlink/uplink rates

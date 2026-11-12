@@ -48,6 +48,7 @@ class MetadataType(IntEnum):
     USER_NOTE = 2
     SOURCE_MTIME_NS = 3
     REPLY_PORT = 4
+    PRIMARY_FRONTIER = 5
     FILE_INFO_QUERY_PATH = 100
     FILE_INFO_QUERY_INCLUDE_CHECKSUM = 101
     FILE_INFO_QUERY_TOKEN = 102
@@ -66,19 +67,19 @@ class SenderConfig:
     auto_feedback_idle_timeout_s: float = 60.0
     auto_feedback_probe_interval_chunks: int = 64
     feedback_wait_s: float = 2.0
-    max_repair_rounds: int = 32
+    max_repair_rounds: int = 64
     max_feedback_idle_timeouts: int = 2
     drop_every_nth_data: int = 0
     drop_rate: float = 0.0
     max_data_rate_bps: int = 0
     midstream_repair_max_rounds_per_poll: int = 1
     midstream_repair_max_chunks_per_poll: int = 512
-    repair_duplicate_suppression_s: float = 0.2
+    repair_duplicate_suppression_s: float = 1.0
     beacon_interval_s: float = 1.0
     periodic_metadata_interval_s: float = 10.0
     periodic_metadata_every_n_chunks: int = 0
     tail_redundancy_chunks: int = 4
-    revisit_incomplete_passes: int = 2
+    revisit_incomplete_passes: int = 0
     revisit_max_rounds_per_pass: int = 8
     primary_feedback_max_rounds: int = 0
     primary_feedback_max_seconds: float = 0.0
@@ -86,6 +87,17 @@ class SenderConfig:
     repair_worker_max_chunks_per_burst: int = 256
     initial_pass_repair_max_chunks_per_burst: int = 16
     repair_worker_poll_interval_s: float = 0.01
+    streaming_repairs: bool = True
+    repair_policy: str = "priority"
+    repair_share: float = 0.10
+    transfer_silence_timeout_s: float = 60.0
+    adaptive_feedback: bool = True
+    uplink_loss_timeout_s: float = 5.0
+    uplink_repeat_after_s: float = 30.0
+    uplink_recovery_hold_s: float = 2.0
+    uplink_max_repeat_passes: int = 3
+    max_live_files: int = 64
+    max_live_bytes: int = 32 * 1024**3
 
     @property
     def metadata_repeats(self) -> int:
@@ -101,6 +113,9 @@ class ReceiverConfig:
     periodic_repair_request_s: float = 0.5
     periodic_repair_min_seen_chunks: int = 32
     max_repair_chunks_per_request: int = 256
+    repair_pipeline_batches: int = 8
+    adaptive_repair_window: bool = True
+    repair_pipeline_max_batches: int = 64
     adaptive_leading_hole_boost: bool = True
     leading_hole_start_threshold_chunks: int = 512
     leading_hole_min_span_chunks: int = 2048
@@ -122,8 +137,14 @@ class ReceiverConfig:
     max_active_transfers: int = 64
     max_active_allocation_bytes: int = 32 * 1024**3
     monitor_ipc_socket: Path | None = None
+    adaptive_repair_timeout: bool = True
+    streaming_repairs: bool = True
 
     def __post_init__(self) -> None:
+        if not 1 <= self.repair_pipeline_batches <= 64:
+            raise ValueError("repair_pipeline_batches must be between 1 and 64")
+        if not 1 <= self.repair_pipeline_max_batches <= 64:
+            raise ValueError("repair_pipeline_max_batches must be between 1 and 64")
         if (
             min(
                 self.max_file_size_bytes,
@@ -144,6 +165,7 @@ class SendResult:
     repair_rounds: int = 0
     completed: bool = True
     outcome: str = ""
+    repeated_chunks: int = 0
 
     def __post_init__(self) -> None:
         if not self.outcome:

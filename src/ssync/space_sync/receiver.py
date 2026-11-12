@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import mmap
 import os
 import queue as queue_mod
@@ -13,9 +14,8 @@ import socket
 import stat
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
@@ -30,9 +30,20 @@ from .frames import (
     encode_status,
 )
 from .manifest import TransferManifest
-from .output_dir import clear_output_dir, consume_clear_request
+from .output_dir import (
+    acknowledge_clear_request,
+    clear_acknowledgment,
+    clear_output_dir,
+    clear_record_is_current_boot,
+    current_boot_id,
+    finish_clear_request,
+    read_clear_request,
+)
 from .ranges import ChunkTracker, limit_ranges_to_chunk_budget, summarize_ranges
+from .repair_pipeline import MAX_BATCH_CHUNKS, MAX_REPAIR_STATUS_BYTES, RepairPipeline
+from .repair_window import RepairLink
 from .storage import STATE_DIR, ReceiverStorage, payload_parts
+from .streaming_frontier import PrimaryFrontier
 from .types import (
     DEFAULT_SOCKET_TIMEOUT,
     TRANSFER_ID_SIZE,
@@ -50,6 +61,8 @@ LOGGER = logging.getLogger(__name__)
 _COMPLETED_HASH_CACHE_MAX_ENTRIES = 4096
 _REPAIR_PROGRESS_EARLY_RELEASE_RATIO = 0.75
 _MONITOR_IPC_MIN_UPDATE_INTERVAL_S = 0.05
+_TERMINAL_TRANSFER_LIMIT = 1024
+_CANCELLATION_TOMBSTONE_LIMIT = 4096
 
 
 @dataclass(slots=True)
@@ -65,11 +78,13 @@ class _TransferStateData:
     hash_mismatch: bool = False
     highest_chunk_seen: int = -1
     last_chunk_seen: int = -1
+    last_arrival_s: float = 0.0
     last_periodic_repair_request_s: float = 0.0
     last_repair_done_s: float = 0.0
     repair_request_in_flight: bool = False
     received_count_at_last_request: int = 0
     requested_chunks_at_last_request: int = 0
+    repair_pipeline: RepairPipeline = field(default_factory=RepairPipeline)
     last_activity_s: float = 0.0
     last_activity_wall_s: float = 0.0
     last_data_s: float = 0.0
@@ -82,6 +97,23 @@ class _TransferStateData:
     last_sender_peer_age_ms: int = BEACON_PEER_AGE_NEVER
     backfill_chunks: int = 0
     last_monitor_publish_s: float = 0.0
+    primary_frontier: PrimaryFrontier | None = None
+    repair_suspended: bool = False
+    last_matching_control_s: float = 0
+    existing_check_pending: bool = False
+    finalization_retry_after_s: float = 0.0
+    cancelled: bool = False
+    cancellation_retry_after_s: float = 0.0
+
+
+@dataclass(slots=True)
+class _TerminalTransfer:
+    info: ReceivedTransferInfo
+    source_host: str
+    file_size: int
+    chunk_size: int
+    total_chunks: int
+    last_monitor_publish_s: float = float("-inf")
 
 
 @dataclass(slots=True)
@@ -91,16 +123,28 @@ class _PendingPreMetadata:
     last_update_s: float = 0.0
 
 
+@dataclass(slots=True)
+class _ChecksumQuery:
+    sock: socket.socket
+    manifest: TransferManifest
+    source_addr: tuple[str, int]
+
+
 class SpaceSyncReceiver:
     def __init__(
         self,
         bind_host: str,
         bind_port: int,
         config: ReceiverConfig,
+        *,
+        repair_link: Callable[[], RepairLink] | None = None,
     ) -> None:
         self.bind_host = bind_host
         self.bind_port = bind_port
         self.config = config
+        self._repair_link_provider = repair_link
+        self._repair_link: RepairLink | None = repair_link() if repair_link else None
+        self._last_repair_link_poll_s = float("-inf")
         self._storage = ReceiverStorage(config.output_dir)
         self._root_lock: BinaryIO | None = None
         self._rx_sock: socket.socket | None = None
@@ -109,11 +153,21 @@ class SpaceSyncReceiver:
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
         self._transfers: dict[bytes, _TransferStateData] = {}
+        self._repair_peers: dict[str, RepairPipeline] = {}
+        self._peer_emission: dict[str, tuple[int, int]] = {}
+        self._repair_rotation = 0
+        self._return_muted = False
+        self._feedback_beacon_interval_s = config.beacon_interval_s
+        self._peer_beacon_ready: dict[str, float] = {}
         self._transfer_ids_by_signature: dict[tuple[int, int, bytes, str], bytes] = {}
-        self._completed: deque[ReceivedTransferInfo] = deque(maxlen=1024)
+        self._completed: dict[bytes, _TerminalTransfer] = {}
         self._thread: threading.Thread | None = None
         self._maintenance_thread: threading.Thread | None = None
         self._finalize_thread: threading.Thread | None = None
+        self._existing_thread: threading.Thread | None = None
+        self._existing_queue: queue_mod.Queue[
+            tuple[socket.socket, _TransferStateData] | _ChecksumQuery
+        ] = queue_mod.Queue(maxsize=128)
         self._finalize_queue: queue_mod.Queue[
             tuple[socket.socket, _TransferStateData, list[tuple[int, int]]]
         ] = queue_mod.Queue()
@@ -126,14 +180,166 @@ class SpaceSyncReceiver:
         self._journal_dirty = False
         self._last_journal_flush_s = 0.0
         self._completed_hash_cache: dict[Path, tuple[tuple[int, ...], bytes]] = {}
+        self._cancelled_prefixes: dict[str, None] = {}
+        self._cancelled_ids: dict[bytes, None] = {}
         self._pending_pre_metadata: dict[bytes, _PendingPreMetadata] = {}
         self._pending_pre_metadata_total_bytes = 0
         self._monitor_ipc_send_sock: socket.socket | None = None
+        self._clear_pending = False
+        self._clear_generation: str | None = None
+        self._clear_physically_completed = False
+        self._clear_completed_at_s: float | None = None
+        self._clear_boot_id: str | None = None
+        self._clear_retry_after_s = 0.0
 
     @property
     def completed_transfers(self) -> list[ReceivedTransferInfo]:
         with self._lock:
-            return list(self._completed)
+            return [entry.info for entry in self._completed.values()]
+
+    def _remember_terminal_locked(
+        self, manifest: TransferManifest, source_host: str, info: ReceivedTransferInfo
+    ) -> None:
+        self._completed[manifest.transfer_id] = _TerminalTransfer(
+            info, source_host, manifest.file_size, manifest.chunk_size, manifest.total_chunks
+        )
+        if len(self._completed) > _TERMINAL_TRANSFER_LIMIT:
+            self._completed.pop(next(iter(self._completed)))
+
+    def set_feedback_enabled(self, enabled: bool) -> None:
+        """Apply a local protocol-mode change without reopening the receiver."""
+        with self._lock:
+            if self.config.enable_feedback == enabled and self._return_muted == (not enabled):
+                return
+            self.config.enable_feedback = enabled
+            self._return_muted = not enabled
+            self.config.beacon_interval_s = self._feedback_beacon_interval_s if enabled else 0
+            if not enabled:
+                for transfer in self._transfers.values():
+                    transfer.repair_pipeline.batches.clear()
+                    transfer.repair_request_in_flight = False
+                while True:
+                    try:
+                        self._send_queue.get_nowait()
+                    except queue_mod.Empty:
+                        break
+            elif (
+                self._thread is not None
+                and self._thread.is_alive()
+                and self.config.periodic_repair_request_s > 0
+                and (self._repair_timer_thread is None or not self._repair_timer_thread.is_alive())
+            ):
+                self._repair_timer_thread = threading.Thread(
+                    target=lambda: self._supervise(self._run_repair_timer),
+                    name="ssync-repair-timer",
+                    daemon=True,
+                )
+                self._repair_timer_thread.start()
+
+    def cancel_transfers(self, file_prefix: str) -> int:
+        """Cancel local lab work under a directory, retaining published files.
+
+        Tombstones also reject delayed metadata/DATA so cancellation cannot
+        recreate a transfer or consume the peer's repair credit again.
+        """
+        prefix = "/".join(payload_parts(file_prefix)) + "/"
+        with self._lock:
+            self._cancelled_prefixes[prefix] = None
+            while len(self._cancelled_prefixes) > _CANCELLATION_TOMBSTONE_LIMIT:
+                self._cancelled_prefixes.pop(next(iter(self._cancelled_prefixes)))
+            cancelled = 0
+            for tid, transfer in list(self._transfers.items()):
+                if not "/".join(payload_parts(transfer.manifest.file_name)).startswith(prefix):
+                    continue
+                cancelled += int(not transfer.cancelled)
+                transfer.cancelled = True
+                self._remember_cancelled_id(tid)
+                transfer.finalized = True
+                transfer.repair_suspended = True
+                transfer.repair_pipeline.batches.clear()
+            self._mark_journal_dirty_locked()
+            self._retry_cancelled_transfers_locked()
+            try:
+                self._flush_journal_locked(force=True)
+            except OSError:
+                LOGGER.warning("cancellation journal update will retry", exc_info=True)
+            return cancelled
+
+    def _retry_cancelled_transfers_locked(self) -> None:
+        now = time.monotonic()
+        pending = [
+            (tid, transfer)
+            for tid, transfer in self._transfers.items()
+            if transfer.cancelled and now >= transfer.cancellation_retry_after_s
+        ]
+        if not pending:
+            return
+        try:
+            # Commit cancellation before unlinking its only staging copy. A
+            # failed cleanup commit can then restart from the pending record.
+            self._flush_journal_locked(force=True)
+        except OSError:
+            for _, transfer in pending:
+                transfer.cancellation_retry_after_s = now + 0.5
+            LOGGER.warning("cancellation commit will retry before cleanup", exc_info=True)
+            return
+        for tid, transfer in pending:
+            try:
+                self._close_transfer_mmap(transfer, flush=False)
+                self._storage.unlink(str(transfer.part_path.relative_to(self.config.output_dir)))
+            except OSError:
+                transfer.cancellation_retry_after_s = now + 0.5
+                LOGGER.warning("cancelled transfer cleanup will retry", exc_info=True)
+                continue
+            self._remove_transfer_locked(tid)
+            self._mark_journal_dirty_locked()
+            self._publish_transfer_terminal_event(
+                transfer_id_hex=tid.hex(),
+                state="CANCELLED",
+                missing_ranges=[],
+                backfill_chunks=transfer.backfill_chunks,
+            )
+
+    def _supersedes_locked(self, holder: _TransferStateData, manifest: TransferManifest) -> bool:
+        """Decide whether different content may take a path from a partial transfer."""
+        if (
+            holder.cancelled
+            or holder.finalized
+            or holder.done
+            or holder.tracker.received_count() >= holder.manifest.total_chunks
+        ):
+            return False
+        key = int(MetadataType.SOURCE_MTIME_NS)
+        held, offered = holder.manifest.metadata.get(key), manifest.metadata.get(key)
+        if held and offered and int.from_bytes(offered, "big") > int.from_bytes(held, "big"):
+            return True
+        # Without a newer source time, a live transfer keeps its path.
+        idle_s = time.monotonic() - holder.last_activity_s
+        return idle_s >= self.config.transfer_inactivity_timeout_s
+
+    def _supersede_transfer_locked(self, tid: bytes, transfer: _TransferStateData) -> None:
+        # The tombstone keeps late packets from reviving the replaced version.
+        LOGGER.info(
+            "transfer_id=%s superseded file=%s received=%d/%d",
+            tid.hex(),
+            transfer.manifest.file_name,
+            transfer.tracker.received_count(),
+            transfer.manifest.total_chunks,
+        )
+        transfer.cancelled = True
+        self._remember_cancelled_id(tid)
+        transfer.finalized = True
+        transfer.repair_suspended = True
+        transfer.repair_pipeline.batches.clear()
+        self._mark_journal_dirty_locked()
+        self._retry_cancelled_transfers_locked()
+
+    def _remember_cancelled_id(self, tid: bytes) -> None:
+        self._cancelled_ids[tid] = None
+        while len(self._cancelled_ids) > _CANCELLATION_TOMBSTONE_LIMIT:
+            self._cancelled_ids.pop(next(iter(self._cancelled_ids)))
+        self._pop_pre_metadata_buffer_locked(tid)
+        self._mark_journal_dirty_locked()
 
     def start(self) -> None:
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
@@ -192,6 +398,12 @@ class SpaceSyncReceiver:
             self.config.pre_metadata_ttl_s,
         )
         self._thread = threading.Thread(target=lambda: self._supervise(self.run), daemon=True)
+        self._existing_thread = threading.Thread(
+            target=lambda: self._supervise(self._run_existing_file_worker),
+            name="ssync-existing-file-worker",
+            daemon=True,
+        )
+        self._existing_thread.start()
         self._thread.start()
         self._maintenance_thread = threading.Thread(
             target=lambda: self._supervise(self._run_maintenance_loop),
@@ -234,6 +446,8 @@ class SpaceSyncReceiver:
             self._thread.join()
         if self._maintenance_thread:
             self._maintenance_thread.join()
+        if self._existing_thread:
+            self._existing_thread.join()
         if self._finalize_thread:
             self._finalize_thread.join()
         if self._repair_timer_thread:
@@ -249,7 +463,7 @@ class SpaceSyncReceiver:
         try:
             with self._lock:
                 for transfer in self._transfers.values():
-                    self._close_transfer_mmap(transfer)
+                    self._close_transfer_mmap(transfer, flush=not transfer.cancelled)
                 self._flush_journal_locked(force=True)
         finally:
             if self._root_lock is not None:
@@ -294,7 +508,10 @@ class SpaceSyncReceiver:
                 try:
                     raw, source_addr = sock.recvfrom(65535)
                 except TimeoutError:
-                    self._tick_periodic_repairs(sock)
+                    try:
+                        self._tick_periodic_repairs(sock)
+                    except OSError:
+                        LOGGER.warning("receiver I/O maintenance will retry", exc_info=True)
                     continue
                 try:
                     frame = decode_frame(raw)
@@ -309,16 +526,33 @@ class SpaceSyncReceiver:
                     LOGGER.debug("rejected packet or per-transfer I/O failure", exc_info=True)
 
     def _run_maintenance_loop(self) -> None:
+        io_retry_after_s = 0.0
         while not self._stop_event.is_set():
             time.sleep(0.05)
             self._maybe_handle_clear_request()
             with self._lock:
+                self._retry_cancelled_transfers_locked()
                 active_transfers = list(self._transfers.values())
                 self._evict_expired_pre_metadata_locked()
                 self._expire_incomplete_locked()
-                self._flush_journal_locked(force=False)
+                if time.monotonic() >= io_retry_after_s:
+                    try:
+                        self._flush_journal_locked(force=False)
+                        for transfer in active_transfers:
+                            self._flush_transfer_mmap(transfer, force=False)
+                    except OSError:
+                        io_retry_after_s = time.monotonic() + 0.5
+                        LOGGER.warning("receiver journal/flush will retry", exc_info=True)
+            # A full transfer must retry publication even when continuous DATA
+            # traffic prevents recvfrom() from timing out.
+            if self._rx_sock is not None:
                 for transfer in active_transfers:
-                    self._flush_transfer_mmap(transfer, force=False)
+                    if (
+                        not transfer.finalized
+                        and not transfer.tracker.missing_ranges()
+                        and time.monotonic() >= transfer.finalization_retry_after_s
+                    ):
+                        self._queue_finalization(self._rx_sock, transfer, [])
 
     def _expire_incomplete_locked(self) -> None:
         for transfer_id, transfer in list(self._transfers.items()):
@@ -375,6 +609,7 @@ class SpaceSyncReceiver:
                 if transfer is None or transfer.finalized:
                     return
                 transfer.source_addr = source_addr
+                transfer.repair_suspended = False
                 transfer.last_activity_s = time.monotonic()
                 transfer.last_activity_wall_s = time.time()
                 transfer.last_beacon_rx_s = transfer.last_activity_s
@@ -391,6 +626,8 @@ class SpaceSyncReceiver:
         self, sock: socket.socket, manifest: TransferManifest, source_addr: tuple[str, int]
     ) -> None:
         with self._lock:
+            if manifest.transfer_id in self._cancelled_ids:
+                return
             existing = self._transfers.get(manifest.transfer_id)
             if existing is not None and self._manifest_signature(
                 existing.manifest
@@ -409,7 +646,48 @@ class SpaceSyncReceiver:
             return
         if not self._admit_manifest(manifest):
             return
-        if self._is_matching_completed_file(final_path, manifest):
+        if self._cancelled_prefixes and any(
+            ("/".join(payload_parts(manifest.file_name))).startswith(prefix)
+            for prefix in self._cancelled_prefixes
+        ):
+            self._remember_cancelled_id(manifest.transfer_id)
+            return
+        # Terminal IDs are tombstones: delayed EOF metadata or DATA for an
+        # older file must not recreate it after a newer same-path publication.
+        completed = self._completed.get(manifest.transfer_id)
+        if completed is not None:
+            terminal = completed.info
+            if self.config.enable_feedback and terminal.file_name == manifest.file_name:
+                self._sendto_best_effort(
+                    sock,
+                    encode_status(
+                        TransferStatus(
+                            transfer_id=manifest.transfer_id,
+                            kind=StatusKind.TRANSFER,
+                            state=TransferState.COMPLETE
+                            if terminal.completed
+                            else TransferState.HASH_MISMATCH,
+                            missing_ranges=[],
+                        )
+                    ),
+                    self._reply_addr_for(manifest, source_addr),
+                    reason="terminal_metadata_retry",
+                )
+            return
+        if self._is_matching_completed_file(
+            final_path, manifest, allow_hash=self._existing_thread is None
+        ):
+            # This acknowledgement is terminal even when no DATA was needed.
+            with self._lock:
+                self._remember_terminal_locked(
+                    manifest,
+                    source_addr[0],
+                    ReceivedTransferInfo(
+                        transfer_id_hex=manifest.transfer_id.hex(),
+                        file_name=manifest.file_name,
+                        completed=True,
+                    ),
+                )
             if self.config.enable_feedback:
                 self._sendto_best_effort(
                     sock,
@@ -442,9 +720,11 @@ class SpaceSyncReceiver:
                     # Collision policy: ignore conflicting manifest for same transfer ID.
                     return
                 existing.source_addr = source_addr
+                self._update_primary_frontier(existing, manifest)
                 existing.reply_addr = self._reply_addr_for(manifest, source_addr)
                 self._maybe_advertise_receiver_state(sock, existing)
                 self._publish_transfer_update_locked(existing, force=True)
+                self._queue_existing_file_check(sock, existing)
                 return
             resumed = self._find_transfer_by_manifest_locked(manifest)
             if resumed is not None:
@@ -454,6 +734,8 @@ class SpaceSyncReceiver:
                 if previous_transfer_id != manifest.transfer_id:
                     self._remove_transfer_locked(previous_transfer_id)
                     transfer.manifest = manifest
+                    transfer.repair_pipeline = RepairPipeline()
+                    transfer.primary_frontier = None
                     self._transfers[manifest.transfer_id] = transfer
                     self._transfer_ids_by_signature[self._manifest_signature(transfer.manifest)] = (
                         manifest.transfer_id
@@ -468,15 +750,26 @@ class SpaceSyncReceiver:
                         manifest.total_chunks,
                     )
                 transfer.source_addr = source_addr
+                self._update_primary_frontier(transfer, manifest)
                 transfer.reply_addr = self._reply_addr_for(manifest, source_addr)
                 self._maybe_advertise_receiver_state(sock, transfer)
                 self._publish_transfer_update_locked(transfer, force=True)
+                self._queue_existing_file_check(sock, transfer)
                 buffered = self._pop_pre_metadata_buffer_locked(manifest.transfer_id)
                 for index, data in buffered:
                     self._accept_data(sock, manifest.transfer_id, index, data, source_addr)
                 return
-            if any(t.final_path == final_path for t in self._transfers.values()):
-                return
+            holder = next(
+                ((tid, t) for tid, t in self._transfers.items() if t.final_path == final_path),
+                None,
+            )
+            if holder is not None:
+                if not self._supersedes_locked(holder[1], manifest):
+                    return
+                self._supersede_transfer_locked(*holder)
+                if any(t.final_path == final_path for t in self._transfers.values()):
+                    # Staging cleanup is still pending; a metadata retry is admitted later.
+                    return
             if (
                 len(self._transfers) >= self.config.max_active_transfers
                 or sum(t.manifest.file_size for t in self._transfers.values()) + manifest.file_size
@@ -506,6 +799,7 @@ class SpaceSyncReceiver:
             self._transfer_ids_by_signature[self._manifest_signature(manifest)] = (
                 manifest.transfer_id
             )
+            self._update_primary_frontier(self._transfers[manifest.transfer_id], manifest)
             self._ensure_mapped_file_locked(self._transfers[manifest.transfer_id])
             buffered_chunks = self._pop_pre_metadata_buffer_locked(manifest.transfer_id)
             if manifest.total_chunks == 0:
@@ -515,6 +809,7 @@ class SpaceSyncReceiver:
                 self._transfers[manifest.transfer_id],
                 force=True,
             )
+            self._queue_existing_file_check(sock, self._transfers[manifest.transfer_id])
         LOGGER.debug(
             "transfer prepared transfer_id=%s file=%s chunks=%d source=%s:%d",
             manifest.transfer_id.hex(),
@@ -552,6 +847,8 @@ class SpaceSyncReceiver:
         sock: socket.socket,
         manifest: TransferManifest,
         source_addr: tuple[str, int],
+        *,
+        defer_checksum: bool = True,
     ) -> bool:
         path_raw = manifest.metadata.get(int(MetadataType.FILE_INFO_QUERY_PATH))
         if path_raw is None:
@@ -574,6 +871,12 @@ class SpaceSyncReceiver:
             and len(include_checksum_raw) > 0
             and include_checksum_raw[0]
         )
+        if include_checksum and defer_checksum and self._existing_thread is not None:
+            try:
+                self._existing_queue.put_nowait(_ChecksumQuery(sock, manifest, source_addr))
+            except queue_mod.Full:
+                self.rejected_packets += 1
+            return True
         info = self._query_local_file(
             remote_path=remote_path,
             include_checksum=include_checksum,
@@ -602,9 +905,16 @@ class SpaceSyncReceiver:
     ) -> None:
         if not self.config.enable_feedback:
             return
-        if transfer.tracker.received_count() <= 0:
+        if transfer.primary_frontier is None and transfer.tracker.received_count() <= 0:
             return
         now = time.monotonic()
+        if (
+            self.config.repair_pipeline_batches > 1 or transfer.primary_frontier is not None
+        ) and transfer.tracker.missing_ranges():
+            # Metadata retries share the same window; an untracked status here
+            # would re-request batches already in flight and bypass packet bounds.
+            self._send_pipelined_repairs(sock, transfer, now)
+            return
         if (
             transfer.last_data_s > 0
             and now - transfer.last_data_s < self.config.forward_stream_quiet_s
@@ -655,7 +965,9 @@ class SpaceSyncReceiver:
     def _file_identity(info: os.stat_result) -> tuple[int, ...]:
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    def _is_matching_completed_file(self, final_path: Path, manifest: TransferManifest) -> bool:
+    def _is_matching_completed_file(
+        self, final_path: Path, manifest: TransferManifest, *, allow_hash: bool = True
+    ) -> bool:
         try:
             relative = str(final_path.relative_to(self.config.output_dir))
             with self._storage.open(relative) as stream:
@@ -663,19 +975,89 @@ class SpaceSyncReceiver:
                 if before.st_size != manifest.file_size:
                     return False
                 identity = self._file_identity(before)
-                if self._completed_hash_cache.get(final_path) == (identity, manifest.sha256):
-                    return True
+                with self._lock:
+                    cached = self._completed_hash_cache.get(final_path)
+                    if cached is not None and cached[0] == identity:
+                        return cached[1] == manifest.sha256
+                if not allow_hash:
+                    return False
                 digest = self._hash_stream(stream)
                 if identity != self._file_identity(os.fstat(stream.fileno())):
                     return False
-                if digest != manifest.sha256:
-                    return False
-                self._completed_hash_cache[final_path] = (identity, digest)
-                self._trim_completed_hash_cache()
-                return True
+                # The opened descriptor may outlive a clear or replacement.
+                with self._lock, self._storage.open(relative) as current:
+                    if identity != self._file_identity(os.fstat(current.fileno())):
+                        return False
+                    self._completed_hash_cache[final_path] = (identity, digest)
+                    self._trim_completed_hash_cache()
+                return digest == manifest.sha256
         except (OSError, ValueError):
-            self._completed_hash_cache.pop(final_path, None)
+            with self._lock:
+                self._completed_hash_cache.pop(final_path, None)
             return False
+
+    def _queue_existing_file_check(self, sock: socket.socket, transfer: _TransferStateData) -> None:
+        if self._existing_thread is None or transfer.existing_check_pending or transfer.finalized:
+            return
+        try:
+            relative = str(transfer.final_path.relative_to(self.config.output_dir))
+            with self._storage.open(relative) as stream:
+                info = os.fstat(stream.fileno())
+            if info.st_size != transfer.manifest.file_size:
+                return
+            cached = self._completed_hash_cache.get(transfer.final_path)
+            if cached is not None and cached[0] == self._file_identity(info):
+                return
+            self._existing_queue.put_nowait((sock, transfer))
+            transfer.existing_check_pending = True
+        except (OSError, ValueError, queue_mod.Full):
+            return
+
+    def _run_existing_file_worker(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                job = self._existing_queue.get(timeout=0.1)
+            except queue_mod.Empty:
+                continue
+            if isinstance(job, _ChecksumQuery):
+                try:
+                    self._maybe_handle_file_info_query(
+                        job.sock, job.manifest, job.source_addr, defer_checksum=False
+                    )
+                except (OSError, ValueError, OverflowError):
+                    self.rejected_packets += 1
+                    LOGGER.debug("file-info query failed", exc_info=True)
+                continue
+            sock, transfer = job
+            try:
+                with self._lock:
+                    if self._transfers.get(transfer.manifest.transfer_id) is not transfer:
+                        continue
+                matches = self._is_matching_completed_file(transfer.final_path, transfer.manifest)
+                with self._lock:
+                    if (
+                        not matches
+                        or self._transfers.get(transfer.manifest.transfer_id) is not transfer
+                        or transfer.finalized
+                        or not self._is_matching_completed_file(
+                            transfer.final_path, transfer.manifest, allow_hash=False
+                        )
+                    ):
+                        continue
+                    transfer.finalized = True
+                    try:
+                        self._close_transfer_mmap(transfer)
+                        self._finalize_transfer_impl(sock, transfer, [], verified_existing=True)
+                    except (OSError, ValueError):
+                        transfer.finalized = False
+                        transfer.done = False
+                        self._mark_journal_dirty_locked()
+                        LOGGER.warning(
+                            "existing-file completion failed; retaining transfer", exc_info=True
+                        )
+            finally:
+                with self._lock:
+                    transfer.existing_check_pending = False
 
     def _safe_destination_path(self, file_name: str) -> Path | None:
         try:
@@ -727,8 +1109,16 @@ class SpaceSyncReceiver:
         finalize_transfer: _TransferStateData | None = None
         finalize_missing_ranges: list[tuple[int, int]] | None = None
         with self._lock:
+            if transfer_id in self._cancelled_ids:
+                return
             transfer = self._transfers.get(transfer_id)
             if transfer is None:
+                completed = self._completed.get(transfer_id)
+                if completed is not None:
+                    self._publish_completed_arrival(
+                        completed, chunk_index, len(payload), source_addr
+                    )
+                    return
                 self._buffer_pre_metadata_chunk_locked(transfer_id, chunk_index, payload)
                 return
             if transfer.done or transfer.finalized:
@@ -742,7 +1132,12 @@ class SpaceSyncReceiver:
             if len(payload) != expected:
                 self.rejected_packets += 1
                 return
+            now_data = time.monotonic()
+            transfer.last_chunk_seen = chunk_index
+            transfer.last_arrival_s = now_data
             if any(start <= chunk_index < end for start, end in transfer.tracker.received_ranges()):
+                self._mark_journal_dirty_locked()
+                self._publish_transfer_update_locked(transfer, force=False)
                 return  # first valid chunk wins; duplicate bytes cannot overwrite it
             if transfer.mapped_file is not None:
                 transfer.mapped_file[chunk_start : chunk_start + len(payload)] = payload
@@ -758,13 +1153,24 @@ class SpaceSyncReceiver:
             changed = transfer.tracker.add(chunk_index)
             if changed and chunk_index < transfer.highest_chunk_seen:
                 transfer.backfill_chunks += 1
-            now_data = time.monotonic()
+            if changed and chunk_index > transfer.highest_chunk_seen:
+                transfer.repair_pipeline.window.forward_data(len(payload), now_data)
+            if (
+                changed
+                and (
+                    self.config.repair_pipeline_batches > 1 or transfer.primary_frontier is not None
+                )
+                and transfer.repair_pipeline.batches
+            ):
+                transfer.repair_pipeline.received(
+                    chunk_index, now_data, self._repair_response_timeout(transfer)
+                )
+            transfer.repair_suspended = False
             transfer.last_activity_s = now_data
             transfer.last_activity_wall_s = time.time()
             transfer.last_data_s = now_data
             if chunk_index > transfer.highest_chunk_seen:
                 transfer.highest_chunk_seen = chunk_index
-            transfer.last_chunk_seen = chunk_index
             # Keep receiver->sender beacons alive even under sustained inbound
             # traffic; relying only on timeout ticks can starve beacon sends.
             self._maybe_send_beacon(sock, transfer)
@@ -899,9 +1305,20 @@ class SpaceSyncReceiver:
             return
         if self.config.periodic_repair_request_s <= 0:
             return
-        if transfer.highest_chunk_seen + 1 < self.config.periodic_repair_min_seen_chunks:
-            return
         now = time.monotonic()
+        if (
+            transfer.primary_frontier is None
+            and transfer.highest_chunk_seen + 1 < self.config.periodic_repair_min_seen_chunks
+        ):
+            activity = transfer.last_data_s or transfer.last_activity_s
+            if (
+                self.config.repair_pipeline_batches == 1
+                or now - activity < self.config.forward_stream_quiet_s
+            ):
+                return
+        if self.config.repair_pipeline_batches > 1 or transfer.primary_frontier is not None:
+            self._send_pipelined_repairs(sock, transfer, now)
+            return
         if not self._can_send_repair_request(transfer, now):
             return
         if (
@@ -914,6 +1331,161 @@ class SpaceSyncReceiver:
         if not missing_ranges:
             return
         self._send_repair_request(sock, transfer, missing_ranges, periodic=True)
+
+    def _update_primary_frontier(
+        self, transfer: _TransferStateData, manifest: TransferManifest
+    ) -> None:
+        raw = manifest.metadata.get(int(MetadataType.PRIMARY_FRONTIER))
+        if not self.config.streaming_repairs or raw is None or len(raw) != 4:
+            return
+        cursor = int.from_bytes(raw, "big")
+        if cursor > manifest.total_chunks:
+            return
+        if transfer.primary_frontier is None:
+            transfer.primary_frontier = PrimaryFrontier()
+        transfer.repair_suspended = False
+        now = time.monotonic()
+        transfer.last_activity_s = now
+        transfer.last_activity_wall_s = time.time()
+        transfer.primary_frontier.advertised = max(transfer.primary_frontier.advertised, cursor)
+        transfer.primary_frontier.sample(transfer.highest_chunk_seen + 1, now)
+        peer = self._repair_peers.setdefault(transfer.source_addr[0], RepairPipeline())
+        transfer.repair_pipeline.window = peer.window
+        transfer.repair_pipeline.feedback_queue = peer
+
+    def _send_pipelined_repairs(
+        self, sock: socket.socket | None, transfer: _TransferStateData, now: float
+    ) -> None:
+        if transfer.repair_suspended:
+            return
+        batches = self._select_repair_window(transfer)
+        activity = transfer.last_data_s or transfer.last_activity_s
+        resumed = transfer.last_data_s <= 0 and transfer.tracker.received_count() > 0
+        quiet = resumed or now - activity >= self.config.forward_stream_quiet_s
+        forward_end_seen = transfer.highest_chunk_seen + 1 >= transfer.manifest.total_chunks
+        streaming = transfer.primary_frontier is not None
+        if (
+            not streaming
+            and not quiet
+            and not forward_end_seen
+            and not transfer.repair_pipeline.batches
+        ):
+            return
+        # During an active forward stream, only ask for holes behind its
+        # frontier. After a quiet period, include a lost final DATA chunk too.
+        frontier = (
+            transfer.manifest.total_chunks
+            if quiet or forward_end_seen
+            else transfer.highest_chunk_seen + 1
+        )
+        credit = None
+        budget = self.config.repair_pipeline_batches
+        if transfer.primary_frontier is not None:
+            frontier = transfer.primary_frontier.sample(transfer.highest_chunk_seen + 1, now)
+            peers = [
+                t
+                for t in self._transfers.values()
+                if not t.done and not t.finalized and t.source_addr[0] == transfer.source_addr[0]
+            ]
+            credit = max(
+                0,
+                batches
+                * min(
+                    MAX_BATCH_CHUNKS, self.config.max_repair_chunks_per_request or MAX_BATCH_CHUNKS
+                )
+                - sum(t.repair_pipeline.pending_count for t in peers),
+            )
+            tick = int(now / 0.05)
+            prior_tick, used = self._peer_emission.get(transfer.source_addr[0], (tick, 0))
+            budget = max(0, 8 - (used if tick == prior_tick else 0))
+        requests = transfer.repair_pipeline.requests(
+            transfer.tracker.missing_ranges(),
+            frontier,
+            now=now,
+            max_batches=batches,
+            batch_chunks=self.config.max_repair_chunks_per_request or MAX_BATCH_CHUNKS,
+            retry_timeout=self._repair_response_timeout(transfer),
+            request_budget=budget,
+            new_credit=credit,
+            return_bps=self._repair_link.return_bps if self._repair_link else 0,
+            feedback_delay_s=self._repair_link.round_trip_s if self._repair_link else 0,
+        )
+        for ranges in requests:
+            self._sendto_best_effort(
+                sock,
+                encode_status(
+                    TransferStatus(
+                        transfer_id=transfer.manifest.transfer_id,
+                        kind=StatusKind.TRANSFER,
+                        state=TransferState.INCOMPLETE,
+                        missing_ranges=ranges,
+                    )
+                ),
+                self._effective_reply_addr(transfer),
+                reason="repair_status_incomplete",
+            )
+        if requests:
+            if streaming:
+                tick = int(now / 0.05)
+                prior_tick, used = self._peer_emission.get(transfer.source_addr[0], (tick, 0))
+                self._peer_emission[transfer.source_addr[0]] = (
+                    tick,
+                    (used if tick == prior_tick else 0) + len(requests),
+                )
+                transfer.last_matching_control_s = now
+            transfer.last_periodic_repair_request_s = now
+            LOGGER.debug(
+                "transfer_id=%s repair_pipeline requests=%d batches=%d pending=%d max_bytes=%d",
+                transfer.manifest.transfer_id.hex(),
+                len(requests),
+                len(transfer.repair_pipeline.batches),
+                transfer.repair_pipeline.pending_count,
+                MAX_REPAIR_STATUS_BYTES,
+            )
+
+    def _select_repair_window(self, transfer: _TransferStateData) -> int:
+        batch_chunks = min(
+            MAX_BATCH_CHUNKS,
+            self.config.max_repair_chunks_per_request or MAX_BATCH_CHUNKS,
+        )
+        window = transfer.repair_pipeline.window
+        previous = (window.selected_batches, window.selected_chunks, window.selected_rtt_s)
+        batches = window.select(
+            chunk_size=transfer.manifest.chunk_size,
+            batch_chunks=batch_chunks,
+            fallback_batches=self.config.repair_pipeline_batches,
+            max_batches=self.config.repair_pipeline_max_batches,
+            adaptive=self.config.adaptive_repair_window,
+            link=self._repair_link,
+        )
+        if previous != (window.selected_batches, window.selected_chunks, window.selected_rtt_s):
+            LOGGER.info(
+                "transfer_id=%s repair_window mode=%s batches=%d chunks=%d "
+                "rate_bps=%.0f rtt_s=%.3f",
+                transfer.manifest.transfer_id.hex(),
+                "auto" if self.config.adaptive_repair_window else "fixed",
+                batches,
+                window.selected_chunks,
+                window.selected_rate_bps,
+                window.selected_rtt_s,
+            )
+            self._publish_transfer_update_locked(transfer, force=True)
+        return batches
+
+    def _repair_response_timeout(self, transfer: _TransferStateData) -> float:
+        return transfer.repair_pipeline.window.retry_timeout(
+            fallback_s=self.config.repair_request_inflight_timeout_s,
+            chunk_size=transfer.manifest.chunk_size,
+            adaptive=self.config.adaptive_repair_timeout,
+        )
+
+    def _refresh_repair_link(self, now: float) -> None:
+        if self._repair_link_provider is not None and now - self._last_repair_link_poll_s >= 0.1:
+            self._last_repair_link_poll_s = now
+            try:
+                self._repair_link = self._repair_link_provider()
+            except (OSError, ValueError):
+                pass  # Preserve the last acknowledged link settings during updates.
 
     def _tick_periodic_repairs(self, sock: socket.socket) -> None:
         with self._lock:
@@ -928,20 +1500,31 @@ class SpaceSyncReceiver:
                 self._flush_transfer_mmap(transfer, force=False)
             self._maybe_finalize_stale_transfer(sock, transfer)
 
-    def _maybe_send_beacon(self, sock: socket.socket, transfer: _TransferStateData) -> None:
+    def _maybe_send_beacon(self, sock: socket.socket | None, transfer: _TransferStateData) -> None:
         if self.config.beacon_interval_s <= 0:
             return
         now = time.monotonic()
-        if (
-            transfer.last_beacon_s > 0
-            and now - transfer.last_beacon_s < self.config.beacon_interval_s
-        ):
+        beacon_interval = self.config.beacon_interval_s
+        if transfer.primary_frontier is not None:
+            active_stream = (
+                transfer.primary_frontier.advertised < transfer.manifest.total_chunks
+                or (transfer.last_data_s > 0 and now - transfer.last_data_s < 1)
+            )
+            beacon_interval = max(beacon_interval, 2.0 if active_stream else 20.0)
+        if now - max(transfer.last_beacon_s, transfer.last_matching_control_s) < beacon_interval:
+            return
+        if transfer.last_beacon_s > 0 and now - transfer.last_beacon_s < beacon_interval:
             return
         if transfer.last_beacon_rx_s > 0:
             age = int((now - transfer.last_beacon_rx_s) * 1000)
             peer_age = min(age, BEACON_PEER_AGE_NEVER - 1)
         else:
             peer_age = BEACON_PEER_AGE_NEVER
+        if transfer.primary_frontier is not None:
+            peer = transfer.source_addr[0]
+            if now < self._peer_beacon_ready.get(peer, 0):
+                return
+            self._peer_beacon_ready[peer] = now + 0.25
         sent = self._sendto_best_effort(
             sock,
             encode_beacon(
@@ -1001,8 +1584,9 @@ class SpaceSyncReceiver:
         transfer.mmap_dirty = False
         transfer.last_mmap_flush_s = now
 
-    def _close_transfer_mmap(self, transfer: _TransferStateData) -> None:
-        self._flush_transfer_mmap(transfer, force=True)
+    def _close_transfer_mmap(self, transfer: _TransferStateData, *, flush: bool = True) -> None:
+        if flush:
+            self._flush_transfer_mmap(transfer, force=True)
         if transfer.mapped_file is not None:
             transfer.mapped_file.close()
             transfer.mapped_file = None
@@ -1088,6 +1672,9 @@ class SpaceSyncReceiver:
             missing_ranges = transfer.tracker.missing_ranges()
             transfer_id_hex = transfer.manifest.transfer_id.hex()
             if missing_ranges:
+                if transfer.primary_frontier is not None:
+                    transfer.repair_pipeline.batches.clear()
+                    transfer.repair_suspended = True
                 # Keep stale incomplete transfers resumable and visible in the
                 # active journal instead of finalizing/removing them.
                 transfer.last_activity_s = time.monotonic()
@@ -1127,12 +1714,23 @@ class SpaceSyncReceiver:
         missing_ranges: list[tuple[int, int]],
     ) -> None:
         with self._lock:
-            if transfer.finalized:
+            if (
+                self._transfers.get(transfer.manifest.transfer_id) is not transfer
+                or transfer.finalized
+                or transfer.cancelled
+            ):
                 return
             transfer.finalized = True
-            self._close_transfer_mmap(transfer)
-            self._mark_journal_dirty_locked()
-            self._flush_journal_locked(force=True)
+            try:
+                self._close_transfer_mmap(transfer)
+                self._mark_journal_dirty_locked()
+                self._flush_journal_locked(force=True)
+            except (OSError, ValueError):
+                transfer.finalized = False
+                transfer.finalization_retry_after_s = time.monotonic() + 0.5
+                self._mark_journal_dirty_locked()
+                LOGGER.warning("finalization preparation failed; retaining transfer", exc_info=True)
+                return
         if self._finalize_thread is not None and self._finalize_thread.is_alive():
             self._finalize_queue.put((sock, transfer, missing_ranges))
         else:
@@ -1144,16 +1742,19 @@ class SpaceSyncReceiver:
         transfer: _TransferStateData,
         missing_ranges: list[tuple[int, int]],
     ) -> None:
-        with self._lock:
-            if self._transfers.get(transfer.manifest.transfer_id) is not transfer:
-                return
-            try:
-                self._finalize_transfer_impl(sock, transfer, missing_ranges)
-            except (OSError, ValueError):
+        try:
+            self._finalize_transfer_impl(sock, transfer, missing_ranges)
+        except (OSError, ValueError):
+            with self._lock:
+                if self._transfers.get(transfer.manifest.transfer_id) is not transfer:
+                    return
+                if transfer.cancelled:
+                    return
                 # Preserve the full journal record for a subsequent retry/restart.
                 transfer.finalized = False
                 transfer.done = False
                 transfer.last_activity_s = time.monotonic()
+                transfer.finalization_retry_after_s = time.monotonic() + 0.5
                 self._mark_journal_dirty_locked()
                 LOGGER.warning("publication failed; retaining resumable transfer", exc_info=True)
 
@@ -1162,25 +1763,61 @@ class SpaceSyncReceiver:
         sock: socket.socket,
         transfer: _TransferStateData,
         missing_ranges: list[tuple[int, int]],
+        *,
+        verified_existing: bool = False,
     ) -> None:
         with self._lock:
+            if (
+                self._transfers.get(transfer.manifest.transfer_id) is not transfer
+                or not transfer.finalized
+                or transfer.cancelled
+            ):
+                return
             manifest = transfer.manifest
             transfer_id = manifest.transfer_id
-            transfer_id_hex = transfer_id.hex()
-            source_addr = self._effective_reply_addr(transfer)
             part_path = transfer.part_path
-            final_path = transfer.final_path
             expected_sha256 = manifest.sha256
-            source_mtime = manifest.metadata.get(int(MetadataType.SOURCE_MTIME_NS))
-            file_name = manifest.file_name
-            status_repeat = self.config.status_repeat
-            feedback_enabled = self.config.enable_feedback
-            keep_part_files = self.config.keep_part_files_on_complete
+        # A clear can unlink staging while hashing its open descriptor. Recheck
+        # ownership below before any publication, journal commit or terminal event.
+        actual_hash = (
+            expected_sha256
+            if verified_existing or missing_ranges
+            else self._stream_file_sha256(part_path)
+        )
+        with self._lock:
+            if (
+                self._transfers.get(transfer_id) is not transfer
+                or not transfer.finalized
+                or transfer.cancelled
+            ):
+                return
+            self._commit_verified_transfer(
+                sock, transfer, missing_ranges, actual_hash, verified_existing=verified_existing
+            )
+
+    def _commit_verified_transfer(
+        self,
+        sock: socket.socket,
+        transfer: _TransferStateData,
+        missing_ranges: list[tuple[int, int]],
+        actual_hash: bytes,
+        *,
+        verified_existing: bool,
+    ) -> None:
+        """Publish and commit while serialized with clear and destination owners."""
+        manifest = transfer.manifest
+        transfer_id = manifest.transfer_id
+        transfer_id_hex = transfer_id.hex()
+        source_addr = self._effective_reply_addr(transfer)
+        part_path, final_path = transfer.part_path, transfer.final_path
+        source_mtime = manifest.metadata.get(int(MetadataType.SOURCE_MTIME_NS))
+        file_name = manifest.file_name
         state = TransferState.INCOMPLETE
         hash_mismatch = False
         if not missing_ranges:
-            actual_hash = self._stream_file_sha256(part_path)
-            if actual_hash == expected_sha256:
+            if actual_hash == manifest.sha256:
+                state = TransferState.COMPLETE
+            if state == TransferState.COMPLETE and not verified_existing:
                 relative_part = str(part_path.relative_to(self.config.output_dir))
                 if source_mtime is not None and len(source_mtime) == 8:
                     with self._storage.open(relative_part, "r+b", internal=True) as stream:
@@ -1201,19 +1838,11 @@ class SpaceSyncReceiver:
                         follow_symlinks=False,
                     )
                 self._storage.replace(temporary, file_name)
-                state = TransferState.COMPLETE
-            else:
+            elif state != TransferState.COMPLETE:
                 hash_mismatch = True
                 state = TransferState.HASH_MISMATCH
-                try:
-                    self._storage.unlink(str(part_path.relative_to(self.config.output_dir)))
-                except OSError:
-                    LOGGER.warning(
-                        "transfer_id=%s failed_to_remove_hash_mismatch_part=%s",
-                        transfer_id_hex,
-                        part_path,
-                    )
         with self._lock:
+            previous = transfer.done, transfer.hash_mismatch
             transfer.done = state == TransferState.COMPLETE
             transfer.hash_mismatch = hash_mismatch
             self._completed_hash_cache.pop(final_path, None)
@@ -1225,11 +1854,23 @@ class SpaceSyncReceiver:
                 hash_mismatch=hash_mismatch,
             )
             self._mark_journal_dirty_locked()
-            self._flush_journal_locked(force=True)
-            self._completed.append(info)
+            try:
+                self._flush_journal_locked(force=True)
+            except (OSError, ValueError):
+                # Keep staging and coverage journalable until the terminal
+                # transition commits, including integrity failures.
+                transfer.done, transfer.hash_mismatch = previous
+                raise
+            self._remember_terminal_locked(transfer.manifest, transfer.source_addr[0], info)
             self._remove_transfer_locked(transfer_id)
-        if state == TransferState.COMPLETE and not keep_part_files:
-            self._storage.unlink(str(part_path.relative_to(self.config.output_dir)))
+        if state == TransferState.HASH_MISMATCH or (
+            state == TransferState.COMPLETE
+            and (verified_existing or not self.config.keep_part_files_on_complete)
+        ):
+            try:
+                self._storage.unlink(str(part_path.relative_to(self.config.output_dir)))
+            except OSError:
+                LOGGER.warning("committed transfer retained staging link", exc_info=True)
         LOGGER.info(
             "transfer finalize transfer_id=%s state=%s missing=%s hash_mismatch=%s",
             transfer_id_hex,
@@ -1241,9 +1882,10 @@ class SpaceSyncReceiver:
             transfer_id_hex=transfer_id_hex,
             state=state.name,
             missing_ranges=missing_ranges,
+            backfill_chunks=transfer.backfill_chunks,
         )
-        if feedback_enabled:
-            for _ in range(status_repeat):
+        if self.config.enable_feedback:
+            for _ in range(self.config.status_repeat):
                 self._sendto_best_effort(
                     sock,
                     encode_status(
@@ -1417,6 +2059,18 @@ class SpaceSyncReceiver:
                 self._monitor_ipc_send_sock = None
             return
 
+    def _streaming_telemetry(self, transfer: _TransferStateData) -> dict[str, object]:
+        if transfer.primary_frontier is None:
+            return {}
+        return {
+            "eligible_frontier": transfer.primary_frontier.eligible,
+            "shared_repair_pending": sum(
+                t.repair_pipeline.pending_count
+                for t in self._transfers.values()
+                if not t.done and not t.finalized and t.source_addr[0] == transfer.source_addr[0]
+            ),
+        }
+
     def _publish_transfer_update_locked(self, transfer: _TransferStateData, *, force: bool) -> None:
         now = time.monotonic()
         if (
@@ -1436,11 +2090,53 @@ class SpaceSyncReceiver:
                 "total_chunks": transfer.manifest.total_chunks,
                 "received_chunks": transfer.tracker.received_count(),
                 "range_count": len(transfer.tracker.received_ranges()),
-                "stream_cursor_chunk": max(transfer.last_chunk_seen, transfer.highest_chunk_seen),
+                "stream_cursor_chunk": transfer.highest_chunk_seen,
+                "arrival_cursor_chunk": transfer.last_chunk_seen,
+                "last_arrival_s": transfer.last_arrival_s,
                 "last_beacon_tx_s": transfer.last_beacon_s,
                 "last_beacon_rx_s": transfer.last_beacon_rx_s,
                 "last_sender_peer_age_ms": transfer.last_sender_peer_age_ms,
                 "backfill_chunks": transfer.backfill_chunks,
+                **self._streaming_telemetry(transfer),
+                "repair_window_batches": transfer.repair_pipeline.window.selected_batches,
+                "repair_window_chunks": transfer.repair_pipeline.window.selected_chunks,
+                "repair_window_rtt_s": transfer.repair_pipeline.window.selected_rtt_s,
+                "adaptive_repair_window": self.config.adaptive_repair_window,
+                "repair_retry_timeout_s": self._repair_response_timeout(transfer),
+                "adaptive_repair_timeout": self.config.adaptive_repair_timeout,
+                "ts_s": now,
+            }
+        )
+
+    def _publish_completed_arrival(
+        self,
+        transfer: _TerminalTransfer,
+        chunk_index: int,
+        payload_size: int,
+        source_addr: tuple[str, int] | None,
+    ) -> None:
+        if (
+            self.config.monitor_ipc_socket is None
+            or not transfer.info.completed
+            or (source_addr is not None and source_addr[0] != transfer.source_host)
+            or not 0 <= chunk_index < transfer.total_chunks
+            or payload_size
+            != min(transfer.chunk_size, transfer.file_size - chunk_index * transfer.chunk_size)
+        ):
+            return
+        now = time.monotonic()
+        if now - transfer.last_monitor_publish_s < _MONITOR_IPC_MIN_UPDATE_INTERVAL_S:
+            return
+        transfer.last_monitor_publish_s = now
+        self._publish_monitor_event(
+            {
+                "type": "completed_arrival",
+                "transfer_id_hex": transfer.info.transfer_id_hex,
+                "file_name": transfer.info.file_name,
+                "file_size": transfer.file_size,
+                "chunk_size": transfer.chunk_size,
+                "total_chunks": transfer.total_chunks,
+                "arrival_cursor_chunk": chunk_index,
                 "ts_s": now,
             }
         )
@@ -1473,6 +2169,7 @@ class SpaceSyncReceiver:
         transfer_id_hex: str,
         state: str,
         missing_ranges: list[tuple[int, int]],
+        backfill_chunks: int,
     ) -> None:
         self._publish_monitor_event(
             {
@@ -1480,26 +2177,89 @@ class SpaceSyncReceiver:
                 "transfer_id_hex": transfer_id_hex,
                 "state": state,
                 "missing_ranges": [list(item) for item in missing_ranges],
+                "backfill_chunks": backfill_chunks,
                 "ts_s": time.monotonic(),
             }
         )
 
     def _maybe_handle_clear_request(self) -> None:
         with self._lock:
-            if not consume_clear_request(self.config.output_dir):
+            now = time.monotonic()
+            if now < self._clear_retry_after_s:
                 return
-            for transfer in self._transfers.values():
-                self._close_transfer_mmap(transfer)
-                self._storage.unlink(str(transfer.part_path.relative_to(self.config.output_dir)))
-            self._transfers.clear()
-            self._transfer_ids_by_signature.clear()
-            self._completed.clear()
-            self._completed_hash_cache.clear()
-            self._pending_pre_metadata.clear()
-            self._pending_pre_metadata_total_bytes = 0
-            clear_output_dir(self.config.output_dir)
+            try:
+                generation = read_clear_request(self.config.output_dir)
+                if generation is None:
+                    self._clear_pending = False
+                    self._clear_generation = None
+                    self._clear_physically_completed = False
+                    self._clear_completed_at_s = None
+                    self._clear_boot_id = None
+                    return
+                if generation != self._clear_generation:
+                    self._clear_pending = True
+                    self._clear_generation = generation
+                    self._clear_physically_completed = False
+                    self._clear_completed_at_s = None
+                    self._clear_boot_id = None
+                acknowledgment = clear_acknowledgment(self.config.output_dir)
+                if acknowledgment is not None and acknowledgment[0] == generation:
+                    finish_clear_request(self.config.output_dir, generation)
+                    self._clear_pending = False
+                    self._clear_generation = None
+                    self._clear_physically_completed = False
+                    self._clear_completed_at_s = None
+                    self._clear_boot_id = None
+                    self._mark_journal_dirty_locked()
+                    return
+                if not self._clear_physically_completed:
+                    for tid, transfer in self._transfers.items():
+                        transfer.cancelled = transfer.finalized = True
+                        transfer.repair_suspended = True
+                        transfer.repair_pipeline.batches.clear()
+                        self._remember_cancelled_id(tid)
+                    self._mark_journal_dirty_locked()
+                    for transfer in self._transfers.values():
+                        self._close_transfer_mmap(transfer, flush=False)
+                        self._storage.unlink(
+                            str(transfer.part_path.relative_to(self.config.output_dir))
+                        )
+                    self._transfers.clear()
+                    self._transfer_ids_by_signature.clear()
+                    self._completed.clear()
+                    self._cancelled_prefixes.clear()
+                    self._cancelled_ids.clear()
+                    self._completed_hash_cache.clear()
+                    self._pending_pre_metadata.clear()
+                    self._pending_pre_metadata_total_bytes = 0
+                    clear_output_dir(
+                        self.config.output_dir,
+                        preserve_paths=(self.config.monitor_ipc_socket,)
+                        if self.config.monitor_ipc_socket is not None
+                        else (),
+                    )
+                    self._clear_completed_at_s = time.monotonic()
+                    self._clear_boot_id = current_boot_id()
+                    self._clear_physically_completed = True
+                    self._mark_journal_dirty_locked()
+                self._flush_journal_locked(force=True)
+                acknowledge_clear_request(
+                    self.config.output_dir,
+                    generation=generation,
+                    cleared_at_s=self._clear_completed_at_s,
+                    boot_id=self._clear_boot_id,
+                )
+                finish_clear_request(self.config.output_dir, generation)
+            except OSError:
+                self._clear_retry_after_s = now + 0.5
+                LOGGER.warning("receiver clear will retry", exc_info=True)
+                return
+            self._clear_pending = False
+            self._clear_generation = None
+            self._clear_physically_completed = False
+            self._clear_completed_at_s = None
+            self._clear_boot_id = None
             self._mark_journal_dirty_locked()
-            self._flush_journal_locked(force=True)
 
     def _manifest_signature(self, manifest: TransferManifest) -> tuple[int, int, bytes, str]:
         return (
@@ -1514,11 +2274,13 @@ class SpaceSyncReceiver:
         for transfer_id, transfer in self._transfers.items():
             if transfer.done or transfer.hash_mismatch:
                 continue
-            self._flush_transfer_mmap(transfer, force=True)
+            if not transfer.cancelled:
+                self._flush_transfer_mmap(transfer, force=True)
             records.append(
                 {
                     "transfer_id_hex": transfer_id.hex(),
                     "finalizing": transfer.finalized,
+                    "cancelled": transfer.cancelled,
                     "last_activity_wall_s": transfer.last_activity_wall_s,
                     "manifest": {
                         "file_name": transfer.manifest.file_name,
@@ -1536,6 +2298,14 @@ class SpaceSyncReceiver:
                     "received_ranges": [list(item) for item in transfer.tracker.received_ranges()],
                     "highest_chunk_seen": transfer.highest_chunk_seen,
                     "last_chunk_seen": transfer.last_chunk_seen,
+                    "last_arrival_s": transfer.last_arrival_s,
+                    **self._streaming_telemetry(transfer),
+                    "repair_window_batches": transfer.repair_pipeline.window.selected_batches,
+                    "repair_window_chunks": transfer.repair_pipeline.window.selected_chunks,
+                    "repair_window_rtt_s": transfer.repair_pipeline.window.selected_rtt_s,
+                    "adaptive_repair_window": self.config.adaptive_repair_window,
+                    "repair_retry_timeout_s": self._repair_response_timeout(transfer),
+                    "adaptive_repair_timeout": self.config.adaptive_repair_timeout,
                     "source_addr": [transfer.source_addr[0], transfer.source_addr[1]],
                     "reply_addr": list(self._effective_reply_addr(transfer)),
                     "last_beacon_tx_s": transfer.last_beacon_s,
@@ -1544,7 +2314,19 @@ class SpaceSyncReceiver:
                     "backfill_chunks": transfer.backfill_chunks,
                 }
             )
-        self._storage.write_journal(json.dumps({"transfers": records}).encode())
+        journal: dict[str, object] = {
+            "transfers": records,
+            "cancelled_ids": [tid.hex() for tid in self._cancelled_ids],
+            "cancelled_prefixes": list(self._cancelled_prefixes),
+        }
+        if self._clear_pending:
+            journal["pending_clear"] = {
+                "generation": self._clear_generation,
+                "physically_completed": self._clear_physically_completed,
+                "cleared_at_s": self._clear_completed_at_s,
+                "boot_id": self._clear_boot_id,
+            }
+        self._storage.write_journal(json.dumps(journal).encode())
 
     def _mark_journal_dirty_locked(self) -> None:
         self._journal_dirty = True
@@ -1571,6 +2353,7 @@ class SpaceSyncReceiver:
         try:
             with self._storage.open(relative_journal, internal=True) as stream:
                 raw = json.load(stream)
+                journal_modified_at_s = os.fstat(stream.fileno()).st_mtime
         except (OSError, json.JSONDecodeError):
             return
         if not isinstance(raw, dict):
@@ -1579,6 +2362,62 @@ class SpaceSyncReceiver:
         if not isinstance(transfers_raw, list):
             return
         with self._lock:
+            cancelled_ids = raw.get("cancelled_ids", [])
+            if isinstance(cancelled_ids, list):
+                for value in cancelled_ids[-_CANCELLATION_TOMBSTONE_LIMIT:]:
+                    if not isinstance(value, str):
+                        continue
+                    try:
+                        tid = bytes.fromhex(value)
+                    except ValueError:
+                        continue
+                    if len(tid) == TRANSFER_ID_SIZE:
+                        self._remember_cancelled_id(tid)
+            cancelled_prefixes = raw.get("cancelled_prefixes", [])
+            if isinstance(cancelled_prefixes, list):
+                for value in cancelled_prefixes[-_CANCELLATION_TOMBSTONE_LIMIT:]:
+                    if not isinstance(value, str):
+                        continue
+                    try:
+                        prefix = "/".join(payload_parts(value.rstrip("/"))) + "/"
+                    except ValueError:
+                        continue
+                    if prefix == value:
+                        self._cancelled_prefixes[prefix] = None
+            pending_clear = raw.get("pending_clear")
+            if isinstance(pending_clear, dict):
+                generation = pending_clear.get("generation")
+                cutoff = pending_clear.get("cleared_at_s")
+                if isinstance(generation, str) and generation == read_clear_request(
+                    self.config.output_dir
+                ):
+                    self._clear_pending = True
+                    self._clear_generation = generation
+                    try:
+                        cutoff_s = (
+                            float(cutoff)
+                            if isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
+                            else 0.0
+                        )
+                    except OverflowError:
+                        cutoff_s = 0.0
+                    has_cutoff = math.isfinite(cutoff_s) and cutoff_s > 0
+                    # Physical completion survives reboot even though its IPC
+                    # timestamp belongs to a different monotonic clock.
+                    self._clear_physically_completed = (
+                        pending_clear.get("physically_completed") is True or has_cutoff
+                    )
+                    if has_cutoff:
+                        self._clear_completed_at_s = cutoff_s
+                    boot_id = pending_clear.get("boot_id")
+                    if isinstance(boot_id, str):
+                        self._clear_boot_id = boot_id
+                    elif clear_record_is_current_boot(boot_id, journal_modified_at_s):
+                        self._clear_boot_id = current_boot_id()
+                    else:
+                        # Explicitly mark an unknown legacy clock so writing
+                        # its acknowledgment cannot relabel it as this boot.
+                        self._clear_boot_id = "legacy-unknown-boot"
             for item in transfers_raw:
                 if not isinstance(item, dict):
                     continue
@@ -1612,6 +2451,11 @@ class SpaceSyncReceiver:
         transfer = self._transfers.pop(transfer_id, None)
         if transfer is None:
             return None
+        peer = transfer.source_addr[0]
+        if not any(t.source_addr[0] == peer for t in self._transfers.values()):
+            self._repair_peers.pop(peer, None)
+            self._peer_emission.pop(peer, None)
+            self._peer_beacon_ready.pop(peer, None)
         signature = self._manifest_signature(transfer.manifest)
         indexed_transfer_id = self._transfer_ids_by_signature.get(signature)
         if indexed_transfer_id == transfer_id:
@@ -1691,6 +2535,9 @@ class SpaceSyncReceiver:
         final_path = self._safe_destination_path(manifest.file_name)
         if final_path is None:
             return None
+        cancelled = raw.get("cancelled") is True
+        if cancelled:
+            self._remember_cancelled_id(manifest.transfer_id)
         try:
             with self._storage.open(str(part_relative), internal=True) as stream:
                 if os.fstat(stream.fileno()).st_size != manifest.file_size:
@@ -1704,6 +2551,9 @@ class SpaceSyncReceiver:
             final_path=final_path,
             tracker=tracker,
             source_addr=source_addr,
+            cancelled=cancelled,
+            finalized=cancelled,
+            repair_suspended=cancelled,
             last_activity_s=time.monotonic(),
             last_activity_wall_s=self._coerce_optional_float(
                 raw.get("last_activity_wall_s"), time.time()
@@ -1719,7 +2569,9 @@ class SpaceSyncReceiver:
                 transfer.reply_addr = (str(reply[0]), int(reply[1]))
             except (TypeError, ValueError):
                 return None
-        self._ensure_mapped_file_locked(transfer)
+        if not cancelled:
+            self._update_primary_frontier(transfer, manifest)
+            self._ensure_mapped_file_locked(transfer)
         return transfer
 
     def _query_local_file(self, *, remote_path: str, include_checksum: bool) -> RemoteFileInfo:
@@ -1727,6 +2579,11 @@ class SpaceSyncReceiver:
             with self._storage.open(remote_path) as stream:
                 info = os.fstat(stream.fileno())
                 digest = self._hash_stream(stream) if include_checksum else None
+                if self._file_identity(info) != self._file_identity(os.fstat(stream.fileno())):
+                    return RemoteFileInfo(path=remote_path, exists=False)
+                with self._lock, self._storage.open(remote_path) as current:
+                    if self._file_identity(info) != self._file_identity(os.fstat(current.fileno())):
+                        return RemoteFileInfo(path=remote_path, exists=False)
                 return RemoteFileInfo(
                     path=remote_path,
                     exists=True,
@@ -1777,22 +2634,47 @@ class SpaceSyncReceiver:
         DATA traffic.  Skips transfers whose forward stream is still active
         to avoid lock contention with the hot ``_accept_data`` path."""
         interval = self.config.periodic_repair_request_s
+        if self.config.repair_pipeline_batches > 1 or self.config.streaming_repairs:
+            interval = min(interval, 0.05)
         quiet = self.config.forward_stream_quiet_s
         while not self._stop_event.is_set():
             self._stop_event.wait(timeout=interval)
             if self._stop_event.is_set():
                 break
             now = time.monotonic()
+            self._refresh_repair_link(now)
             with self._lock:
                 active_transfers = list(self._transfers.values())
+            if active_transfers:
+                self._repair_rotation = (self._repair_rotation + 1) % len(active_transfers)
+                active_transfers = (
+                    active_transfers[self._repair_rotation :]
+                    + active_transfers[: self._repair_rotation]
+                )
             for transfer in active_transfers:
                 with self._lock:
                     if transfer.done or transfer.finalized:
                         continue
                     if (
-                        transfer.last_data_s > 0
+                        self.config.repair_pipeline_batches > 1
+                        or transfer.primary_frontier is not None
+                    ):
+                        self._select_repair_window(transfer)
+                    if transfer.primary_frontier is not None:
+                        self._maybe_send_beacon(None, transfer)
+                        transfer.primary_frontier.sample(transfer.highest_chunk_seen + 1, now)
+                    if (
+                        transfer.primary_frontier is None
+                        and transfer.last_data_s > 0
                         and now - transfer.last_data_s < quiet
                         and transfer.tracker.received_count() < transfer.manifest.total_chunks
+                        and (
+                            self.config.repair_pipeline_batches == 1
+                            or (
+                                transfer.highest_chunk_seen + 1 < transfer.manifest.total_chunks
+                                and not transfer.repair_pipeline.batches
+                            )
+                        )
                     ):
                         continue
                     self._maybe_send_periodic_repair_request(None, transfer)
@@ -1806,10 +2688,13 @@ class SpaceSyncReceiver:
             tx = self._tx_sock
             if tx is None:
                 continue
-            try:
-                tx.sendto(payload, destination)
-            except OSError:
-                pass
+            with self._lock:
+                if self._return_muted:
+                    continue
+                try:
+                    tx.sendto(payload, destination)
+                except OSError:
+                    pass
 
     def _sendto_best_effort(
         self,
@@ -1819,6 +2704,15 @@ class SpaceSyncReceiver:
         *,
         reason: str,
     ) -> bool:
+        if self._return_muted:
+            return False
+        peer = self._repair_peers.get(destination[0])
+        if peer is not None and reason != "repair_status_incomplete":
+            peer.reserve_bytes(
+                len(payload),
+                time.monotonic(),
+                self._repair_link.return_bps if self._repair_link else 0,
+            )
         if self._send_thread is not None and self._send_thread.is_alive():
             try:
                 self._send_queue.put_nowait((payload, destination))

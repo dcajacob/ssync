@@ -8,6 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+.venv-lab/
 .ssync-open-loop-state.json
 received/
 *.log

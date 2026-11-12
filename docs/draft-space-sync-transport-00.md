@@ -56,20 +56,38 @@ ordinary operation should stay well below it and within path MTU.
 |---:|---|
 | 1 | Mission tag, application-defined bytes |
 | 2 | User note, application-defined bytes |
-| 3 | Source mtime, 8-byte nanoseconds |
+| 3 | Optional source mtime, 8-byte unsigned nanoseconds |
 | 4 | Sender reply UDP port, 2 bytes; nonzero overrides source port |
+| 5 | Optional streaming primary frontier, 4-byte unsigned exclusive original cursor |
 | 100 | File-info query path, UTF-8 |
 | 101 | File-info checksum requested; first byte nonzero means yes |
 | 102 | File-info query token; response echo limited to 255 bytes |
 
+A valid primary frontier is in `0..total_chunks`. Initial zero advertises
+streaming support; `total_chunks` advertises natural original-pass EOF (including
+zero for empty files). Progress is mutable metadata and does not change transfer
+identity. Receivers ignore malformed/out-of-range values. New receivers retain
+legacy quiet/end behavior for senders without the TLV. In streaming mode only
+progress aged by the receiver's 500 ms reorder grace becomes repair-eligible;
+quiet periods never expose an unadvertised tail. EOF metadata repeats until a
+terminal outcome or a budget/cancellation limit. See [Streaming repairs](streaming-repairs.md)
+for session scheduling and shared per-peer request budgets.
+
 A query uses filename `__status_query__` with TLV 100; it is answered through
 STATUS kind 1 and does not create a transfer. The reply is sent to the querying
 source address. Queries obey the same payload path boundary as writes.
+Checksum queries run in bounded worker work so whole-file hashing does not block
+DATA reception. Source mtimes outside the unsigned range are omitted rather than
+preventing byte delivery.
 
 Matching transfer identity is `(file_size, chunk_size, sha256, file_name)`.
 Conflicting metadata for an active transfer ID is ignored. Matching identity
 under a fresh ID can resume coverage and replay DATA buffered for that ID.
-A different active identity cannot own the same final path concurrently.
+A different active identity cannot own the same final path concurrently. It
+supersedes an incomplete transfer when it carries a newer source mtime, or when
+that transfer has been idle for the receiver's inactivity timeout; the superseded
+ID is tombstoned and its staged data discarded. A fully received transfer is
+never superseded.
 
 `TransferMetadata` and codec wrappers are Python naming aliases. They do not add
 legacy wire frame types or a capability-negotiation protocol.
@@ -121,7 +139,7 @@ For kind 1, range count is zero and the tail is:
 | 1 | Exists flag |
 | 1 | Has-SHA-256 flag |
 | 8 | File size |
-| 8 | mtime in nanoseconds |
+| 8 | Unsigned mtime in nanoseconds; zero also means unavailable |
 | 32 | SHA-256, or zero bytes when absent |
 | 2 | UTF-8 path length |
 | variable | UTF-8 path |
@@ -129,6 +147,9 @@ For kind 1, range count is zero and the tail is:
 A requester matches token and path and applies its own unchanged policy.
 Size/mtime-only skip policy is heuristic and separate from verified transfer
 completion. Paths, response lengths, and tokens are bounded before encoding.
+The reference sender does not make a timestamp-only skip decision when the reply
+mtime is zero; this includes files timestamped exactly at the Unix epoch. A
+checksum comparison can still skip them safely.
 
 ## BEACON (type 10)
 

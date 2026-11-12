@@ -28,6 +28,8 @@ DATA_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sIH")
 STATUS_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sBBH")
 TLV_HEADER_STRUCT = struct.Struct("!BH")
 FILE_INFO_RESPONSE_FIXED_STRUCT = struct.Struct(f"!BBQQ{SHA256_SIZE}sH")
+# Older senders compare the raw unsigned timestamp, so zero would match the epoch.
+_UNAVAILABLE_FILE_MTIME_NS = 2**64 - 1
 BEACON_STRUCT = struct.Struct(f"!B{TRANSFER_ID_SIZE}sI")
 _BEACON_STRUCT_LEGACY = struct.Struct(f"!B{TRANSFER_ID_SIZE}s")
 BEACON_PEER_AGE_NEVER: int = 0xFFFFFFFF
@@ -327,7 +329,9 @@ def encode_file_info_response(file_info: RemoteFileInfo) -> bytes:
             1 if file_info.exists else 0,
             1 if file_info.sha256 is not None else 0,
             file_info.size,
-            file_info.mtime_ns,
+            file_info.mtime_ns
+            if 0 <= file_info.mtime_ns < _UNAVAILABLE_FILE_MTIME_NS
+            else _UNAVAILABLE_FILE_MTIME_NS,
             sha256,
             len(path_bytes),
         )
@@ -357,6 +361,6 @@ def decode_file_info_response(payload: bytes) -> RemoteFileInfo:
         path=path,
         exists=bool(exists_raw),
         size=size,
-        mtime_ns=mtime_ns,
+        mtime_ns=0 if mtime_ns == _UNAVAILABLE_FILE_MTIME_NS else mtime_ns,
         sha256=sha256 if has_sha_raw else None,
     )

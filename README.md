@@ -53,11 +53,86 @@ hashes. Stop the receiver with Ctrl-C. To inspect transfers while it is running:
 
 The Textual monitor supports Up/Down or j/k to select a transfer, r to reset
 repair counters, x twice within three seconds to request a receiver clear, and
-q to quit. The transfer table scrolls, and the hole map adapts to the terminal.
+q to quit. The transfer table scrolls, and the chunk bitmap adapts to the terminal.
+Each pixel represents one DATA chunk; Earlier/Later page through large files,
+and Follow latest returns to the most recent arrival.
 
 On a second host, explicitly bind the receiver to an address on the controlled
 network and use that address as `--dest-host`. UDP return traffic uses the sender's
 advertised ephemeral reply port; account for it in network policy and captures.
+
+## Local link lab
+
+From a checkout, start everything with:
+
+```bash
+uv run ssync lab
+```
+
+Streaming repairs keep missing chunks moving alongside new files. The lab cycle
+starts its next payload after the previous first pass, while older trials finish
+repairs and verification. Use `--no-streaming-repairs` for the legacy comparison,
+or `--repair-policy weighted --repair-share .05` for a 5% repair share. See
+[streaming repairs](docs/streaming-repairs.md) for scheduling and budget details.
+
+The Textual dashboard shows transfer progress, the chunk bitmap, sender/receiver
+logs, and live link controls in one terminal. It uses real Linux `tc/netem`
+between two isolated networks:
+
+```bash
+ssync lab
+ssync lab ./example.bin --profile leo_stressed
+```
+
+No sudo is required on hosts that allow unprivileged user/network namespaces.
+Ubuntu's restricted namespace policy may require the documented
+[one-time lab permission](docs/local-lab.md#ubuntus-one-time-namespace-permission).
+The lab sets up the networks and receiver automatically. Click **Send trial** to
+send. Edit bandwidth, delay, jitter, packet loss, and corruption for either
+direction and click its **Apply** button; **Both off**, **Return off**, **Restore**, and **Reset link**
+buttons control outages and recovery while the transfer runs. Each trial
+verifies SHA-256 and saves settings, logs, and results in `artifacts/lab-*/`.
+The ground extra supplies Textual; tmux is not needed for the default dashboard.
+F4 focuses link controls, F5 sends a trial, and F12 stops the lab. The earlier
+layouts remain available with `--layout tmux` or `--layout tabs`.
+
+The default `clean` profile has no added delay, jitter, loss, or corruption.
+Use the dashboard's **Profile** selector and **Apply profile** to switch both
+directions live, or choose `--profile leo_nominal` at startup. In that profile,
+loss, corruption, and jitter are independent settings; setting loss to zero
+leaves the other two active.
+
+Sender pacing follows the selected downlink bandwidth, including live changes.
+Use `--rate-bps` only when you want a separate sender payload cap. The receiver
+shows useful file throughput, which excludes headers and repair overhead.
+Repair retries adapt to measured response delay and jitter; the TUI shows the
+current timeout. Ground requests repeat without exponential backoff; the sender
+de-duplicates identical queued, active, and recently serviced requests.
+Use `--no-adaptive-repair-timeout` for a fixed-floor comparison.
+
+The **Payload** selector (F6) offers random files from 1 KiB to 256 MiB, a random
+size each trial, and a nested-folder test with five files. Pick a payload and
+press F5 to send it. Files are generated on demand; each trial records verification
+of its selected bytes and paths.
+
+Click **Start cycle** or press **F7** to loop through all six sizes and the nested
+folder test until stopped. Open-loop repeats fill holes in the original transfer,
+and verification runs while the next payload sends. Link controls remain live. **Stop cycle** cancels all active transfers and stops automatic sends.
+**Stop transfer** (F8) cancels active manual work. Both keep the lab running;
+**Stop lab** exits the lab. Every trial retains its
+verification result and cycle position.
+
+Trial time limits adapt to payload size and link speed by default. Use
+`--timeout SECONDS` for a fixed limit.
+
+For an automated run without tabs:
+
+```bash
+ssync lab --headless --profile leo_stressed --size-mib 1
+```
+
+See [local and two-laptop testing](docs/local-lab.md) for custom burst-loss
+patterns, controls, cleanup, and matching tests over a physical network.
 
 ## Choose space or ground installation
 
@@ -102,8 +177,10 @@ ssync -r --skip-unchanged --checksum ./payloads 127.0.0.1:incoming/ --feedback
 `host:path` is UDP addressing, **not SSH**. The legacy `user@host:path` spelling
 ignores `user`; it supplies neither login nor authentication. Paths are relative
 to the receiver root. Existing destination files are atomically replaced after
-verification. Concurrent transfers to the same destination path are rejected
-until the active transfer finishes.
+verification. Two transfers cannot own one destination path at once. Different
+content replaces an unfinished transfer when its source time is newer, or once
+that transfer has been idle for the receiver's inactivity timeout (10 s);
+otherwise it is ignored until the active transfer finishes.
 
 The syntax is rsync-like; this is not an rsync replacement. It does not implement
 remote deletion, delta/block comparison, ownership/permission preservation,
@@ -119,6 +196,8 @@ Open-loop directory sync repeats the file set for ten rounds by default. Use
 `--open-loop-max-rounds 1` for one pass or `0` for continuous sending. A local
 `.ssync-open-loop-state.json` tracks ordering/retransmission counts. Repetition
 improves the chance of delivery but cannot prove the receiver got the bytes.
+Sync excludes its configured state file and its temporary write file from payload
+selection, including when the source is the current directory.
 
 ## Outcomes and automation
 
@@ -140,11 +219,23 @@ arguments/configuration or a command error; interruption returns 130 for sending
 A receiver startup failure returns nonzero. A batch summary's `success` describes
 the requested operation, not universal remote delivery. Skipped unchanged and
 dry-run entries have their own `status`; inspect that before inferring delivery.
+Batch summaries wait for active repair work to finish or stop; queued or running
+repairs cannot silently disappear from incomplete counts.
+
+`--max-data-rate-bps` caps aggregate DATA payload bits sent to each destination
+by the command, including simultaneous forward traffic and repairs. It excludes
+protocol/network headers and control packets. Idle credit is limited to one
+DATA chunk. Reaching a repair-round limit stops further repairs but still allows
+a bounded wait for receiver confirmation, subject to the overall feedback time limit.
 
 Do not modify source files while they are being sent. `--checksum` performs
 content-based unchanged detection; size/mtime-only skip decisions are heuristic.
 Receiver `COMPLETE` short-circuiting always requires a content hash or a verified
 cache entry whose inode, size, mtime, and ctime remain unchanged.
+The wire format uses unsigned timestamps. Source mtimes outside that range are
+omitted, so file bytes still transfer but that optional timestamp is not preserved.
+File-info replies use zero for unavailable mtimes; timestamp-only unchanged checks
+always resend those files. `--checksum` can still identify unchanged content.
 
 ## Recovery and limits
 
@@ -174,6 +265,7 @@ receiver. It no longer deletes files independently. If the receiver is stopped,
 the request is applied when it next starts. This deliberately clears **all payloads**
 in the root; use a dedicated directory. An existing monitor socket is not replaced
 by a second monitor. Remove a stale socket only after verifying no monitor owns it.
+Clearing payloads preserves the configured live monitor socket and its updates.
 
 ## Configuration, diagnostics, and testing
 
@@ -205,6 +297,11 @@ MTU/rate, and both UDP directions before changing repair timing.
 [packet capture](docs/tcpdump-debugging.md) tools support disposable Linux labs.
 They are not evidence of actual flight performance. Record revision, conditions,
 receiver hashes, repeated trials, and resource measurements for published results.
+
+The lab's `open_loop_harsh` profile disables feedback; `leo_harsh` keeps feedback
+under the same impairments. On a feedback-enabled link, losing the uplink keeps
+new DATA moving and triggers replay of unconfirmed files after 30 seconds of
+silence, up to three spaced passes per file by default. See [uplink handling](docs/streaming-repairs.md#uplink-loss-and-open-loop-replay).
 
 ## License
 
