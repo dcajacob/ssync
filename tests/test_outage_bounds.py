@@ -205,8 +205,16 @@ def test_changed_file_is_delivered_after_an_interrupted_older_version(tmp_path: 
             )
         ).send_file(older, "127.0.0.1", receiver.bind_port, remote_name="data/report.bin")
         assert not first.completed
-        with receiver._lock:
-            assert [t.tracker.received_count() for t in receiver._transfers.values()] == [27]
+
+        def received() -> list[int]:
+            with receiver._lock:
+                return [t.tracker.received_count() for t in receiver._transfers.values()]
+
+        # An open-loop send returns once transmitted; a loaded receiver may lag.
+        deadline = time.monotonic() + 5
+        while received() != [27] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert received() == [27]
         second = SpaceSyncSender(
             SenderConfig(chunk_size=1000, enable_feedback=True, auto_feedback_discovery=False)
         ).send_file(

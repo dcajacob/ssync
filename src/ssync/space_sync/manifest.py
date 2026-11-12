@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .types import Range
+from .types import ChecksumType, Range
 
 
 @dataclass(slots=True)
@@ -16,8 +16,10 @@ class TransferManifest:
     file_size: int
     chunk_size: int
     total_chunks: int
+    # The whole-file digest, of the algorithm named by checksum_type.
     sha256: bytes
     metadata: dict[int, bytes] = field(default_factory=dict)
+    checksum_type: ChecksumType = ChecksumType.SHA256
 
     @classmethod
     def from_file(
@@ -63,6 +65,6 @@ class RepairRequest:
     missing_ranges: list[Range]
 
 
-# Compatibility alias: METADATA terminology without changing wire format.
+# Naming alias: METADATA terminology for the same model.
 TransferMetadata = TransferManifest
 

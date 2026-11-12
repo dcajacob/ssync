@@ -26,7 +26,9 @@ from .frames import (
     decode_data_chunk,
     decode_frame,
     decode_manifest,
+    decode_request,
     encode_beacon,
+    encode_request_result,
     encode_status,
 )
 from .manifest import TransferManifest
@@ -53,6 +55,7 @@ from .types import (
     ReceivedTransferInfo,
     ReceiverConfig,
     RemoteFileInfo,
+    ResultCode,
     StatusKind,
     TransferState,
 )
@@ -575,6 +578,9 @@ class SpaceSyncReceiver:
         payload: bytes,
         source_addr: tuple[str, int],
     ) -> None:
+        if frame_type == FrameType.REQUEST:
+            self._handle_request(sock, payload, source_addr)
+            return
         if frame_type == FrameType.METADATA:
             try:
                 manifest = decode_manifest(payload)
@@ -623,6 +629,22 @@ class SpaceSyncReceiver:
                     timestamp_s=transfer.last_activity_s,
                 )
             return
+
+    def _handle_request(
+        self, sock: socket.socket, payload: bytes, source_addr: tuple[str, int]
+    ) -> None:
+        try:
+            request = decode_request(payload)
+        except ValueError:
+            self.rejected_packets += 1
+            return
+        # No operation is served yet; every request gets a definite answer.
+        self._sendto_best_effort(
+            sock,
+            encode_request_result(request.token, ResultCode.NOT_SUPPORTED),
+            source_addr,
+            reason="request_result",
+        )
 
     def _prepare_transfer(
         self, sock: socket.socket, manifest: TransferManifest, source_addr: tuple[str, int]

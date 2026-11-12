@@ -65,7 +65,7 @@ def test_data_frame_round_trip() -> None:
 
 def test_decode_unknown_frame_type() -> None:
     payload = b"abc"
-    raw = HEADER_STRUCT.pack(b"SS", 1, 99, 0, 0, len(payload)) + payload
+    raw = HEADER_STRUCT.pack(b"SS", 2, 99, 0, 0, len(payload)) + payload
     parsed = decode_frame(raw)
     assert parsed.frame_type is None
     assert parsed.frame_type_raw == 99
@@ -160,3 +160,60 @@ def test_beacon_round_trip() -> None:
     assert role == BeaconRole.SENDER
     assert transfer_id == b"\xee" * 16
     assert peer_age == 1234
+
+
+def test_version_1_frames_are_rejected() -> None:
+    import pytest
+
+    raw = HEADER_STRUCT.pack(b"SS", 1, int(FrameType.DATA), 0, 0, 0)
+    with pytest.raises(ValueError, match="version"):
+        decode_frame(raw)
+
+
+def test_manifest_carries_its_checksum_type_and_digest() -> None:
+    import pytest
+
+    from ssync.space_sync.frames import MANIFEST_FIXED_STRUCT
+    from ssync.space_sync.types import ChecksumType
+
+    manifest = TransferManifest(b"\x01" * 16, "a.bin", 10, 4, 3, b"\x07" * 32)
+    raw = encode_manifest(manifest)
+    payload = decode_frame(raw).payload
+    fixed = MANIFEST_FIXED_STRUCT.unpack_from(payload)
+    assert fixed[-2:] == (int(ChecksumType.SHA256), 32)
+    assert decode_manifest(payload).checksum_type == ChecksumType.SHA256
+    with pytest.raises(ValueError, match="digest size"):
+        encode_manifest(TransferManifest(b"\x01" * 16, "a.bin", 10, 4, 3, b"\x07" * 4))
+    # Other algorithms are defined on the wire but not accepted until phase 4.
+    crc = bytearray(payload)
+    crc[MANIFEST_FIXED_STRUCT.size - 2 : MANIFEST_FIXED_STRUCT.size] = bytes([1, 4])
+    with pytest.raises(ValueError, match="not supported"):
+        decode_manifest(bytes(crc))
+
+
+def test_request_frame_round_trip_keeps_unknown_operations() -> None:
+    from ssync.space_sync.frames import Request, decode_request, encode_request
+    from ssync.space_sync.types import RequestField, RequestFlag, RequestOp
+
+    request = Request(
+        b"\x05" * 16,
+        int(RequestOp.GET),
+        int(RequestFlag.NOW),
+        {int(RequestField.PATH): b"logs/pass-42.bin"},
+    )
+    parsed = decode_frame(encode_request(request))
+    assert parsed.frame_type == FrameType.REQUEST
+    assert decode_request(parsed.payload) == request
+    unknown = Request(b"\x06" * 16, 200)
+    assert decode_request(decode_frame(encode_request(unknown)).payload).op == 200
+
+
+def test_request_result_round_trip() -> None:
+    from ssync.space_sync.frames import encode_request_result
+    from ssync.space_sync.types import ResultCode
+
+    parsed = decode_frame(encode_request_result(b"\x09" * 16, ResultCode.NOT_SUPPORTED))
+    status = decode_status(parsed.payload)
+    assert status.kind == StatusKind.REQUEST_RESULT
+    assert status.transfer_id == b"\x09" * 16
+    assert status.result == ResultCode.NOT_SUPPORTED

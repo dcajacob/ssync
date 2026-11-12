@@ -5,7 +5,7 @@ from enum import IntEnum
 from pathlib import Path
 
 PROTOCOL_MAGIC = b"SS"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 TRANSFER_ID_SIZE = 16
 SHA256_SIZE = 32
 MAX_TLV_VALUE_SIZE = 65535
@@ -21,6 +21,7 @@ DEFAULT_SOCKET_TIMEOUT = 0.5
 class FrameType(IntEnum):
     METADATA = 1
     DATA = 2
+    REQUEST = 3
     STATUS = 4
     BEACON = 10
 
@@ -41,6 +42,62 @@ class TransferState(IntEnum):
 class StatusKind(IntEnum):
     TRANSFER = 0
     FILE_INFO_RESPONSE = 1
+    # The STATUS ID is a request token; the state byte holds a ResultCode.
+    REQUEST_RESULT = 2
+
+
+class RequestOp(IntEnum):
+    FILE_INFO = 1
+    LIST = 2
+    GET = 3
+    CANCEL = 4
+    QUEUE_INFO = 5
+    # Reserved: decoded, always answered NOT_SUPPORTED until authentication exists.
+    DELETE = 6
+    TAKE = 7
+
+
+class RequestFlag(IntEnum):
+    NOW = 0x01
+
+
+class RequestField(IntEnum):
+    PATH = 1
+    INCLUDE_CHECKSUM = 2
+    RECURSIVE = 3
+    PATTERN = 4
+    SAVE_AS = 5
+    TRANSFER_ID = 6
+
+
+class ResultCode(IntEnum):
+    ACCEPTED = 0
+    NOT_FOUND = 1
+    NOT_PERMITTED = 2
+    NOT_SUPPORTED = 3
+    BUSY = 4
+    TOO_LARGE = 5
+    BAD_REQUEST = 6
+    SUPERSEDED = 7
+
+
+class ChecksumType(IntEnum):
+    NONE = 0
+    CRC32 = 1
+    SHA256 = 2
+
+
+CHECKSUM_DIGEST_SIZES: dict[ChecksumType, int] = {
+    ChecksumType.NONE: 0,
+    ChecksumType.CRC32: 4,
+    ChecksumType.SHA256: 32,
+}
+
+
+class ContentKind(IntEnum):
+    FILE = 0
+    DIRECTORY_LISTING = 1
+    QUEUE_LISTING = 2
 
 
 class MetadataType(IntEnum):
@@ -49,6 +106,8 @@ class MetadataType(IntEnum):
     SOURCE_MTIME_NS = 3
     REPLY_PORT = 4
     PRIMARY_FRONTIER = 5
+    IN_REPLY_TO = 6
+    CONTENT_KIND = 7
     FILE_INFO_QUERY_PATH = 100
     FILE_INFO_QUERY_INCLUDE_CHECKSUM = 101
     FILE_INFO_QUERY_TOKEN = 102

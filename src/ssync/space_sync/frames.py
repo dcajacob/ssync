@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .manifest import TransferManifest
 from .ranges import decode_ranges, encode_ranges
 from .types import (
+    CHECKSUM_DIGEST_SIZES,
     MAX_FILE_NAME_BYTES,
     MAX_RANGES_PER_FRAME,
     MAX_TLV_TOTAL_SIZE,
@@ -15,18 +16,23 @@ from .types import (
     SHA256_SIZE,
     TRANSFER_ID_SIZE,
     BeaconRole,
+    ChecksumType,
     FrameType,
     RemoteFileInfo,
+    ResultCode,
     StatusKind,
     TransferState,
 )
 
 HEADER_STRUCT = struct.Struct("!2sBBBBI")
-MANIFEST_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sQII{SHA256_SIZE}sH")
+# transfer_id, file_size, chunk_size, total_chunks, checksum_type, digest_size;
+# the digest follows, then the file name size, name, metadata size and TLVs.
+MANIFEST_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sQIIBB")
 METADATA_FIXED_STRUCT = MANIFEST_FIXED_STRUCT
 DATA_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sIH")
 STATUS_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sBBH")
 TLV_HEADER_STRUCT = struct.Struct("!BH")
+REQUEST_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sBBH")
 FILE_INFO_RESPONSE_FIXED_STRUCT = struct.Struct(f"!BBQQ{SHA256_SIZE}sH")
 # Older senders compare the raw unsigned timestamp, so zero would match the epoch.
 _UNAVAILABLE_FILE_MTIME_NS = 2**64 - 1
@@ -52,6 +58,16 @@ class DataChunk:
 
 
 @dataclass(slots=True)
+class Request:
+    """A peer's request. ``op`` stays an int so an unknown one can be refused."""
+
+    token: bytes
+    op: int
+    flags: int = 0
+    fields: dict[int, bytes] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class TransferStatus:
     transfer_id: bytes
     kind: StatusKind
@@ -59,6 +75,7 @@ class TransferStatus:
     missing_ranges: list[tuple[int, int]]
     file_info: RemoteFileInfo | None = None
     query_token: bytes | None = None
+    result: ResultCode | None = None
 
 
 def encode_frame(frame_type: FrameType, payload: bytes, flags: int = 0) -> bytes:
@@ -138,31 +155,50 @@ def encode_manifest(manifest: TransferManifest) -> bytes:
         raise ValueError("file_name must not be empty")
     if len(file_name_bytes) > MAX_FILE_NAME_BYTES:
         raise ValueError("file_name too long")
+    if len(manifest.sha256) != CHECKSUM_DIGEST_SIZES[ChecksumType(manifest.checksum_type)]:
+        raise ValueError("digest size does not match checksum type")
     tlv_bytes = encode_tlvs(manifest.metadata)
     fixed = MANIFEST_FIXED_STRUCT.pack(
         manifest.transfer_id,
         manifest.file_size,
         manifest.chunk_size,
         manifest.total_chunks,
-        manifest.sha256,
-        len(file_name_bytes),
+        int(manifest.checksum_type),
+        len(manifest.sha256),
     )
-    tail = file_name_bytes + struct.pack("!H", len(tlv_bytes)) + tlv_bytes
+    tail = (
+        manifest.sha256
+        + struct.pack("!H", len(file_name_bytes))
+        + file_name_bytes
+        + struct.pack("!H", len(tlv_bytes))
+        + tlv_bytes
+    )
     return encode_frame(FrameType.METADATA, fixed + tail)
 
 
 def decode_manifest(payload: bytes) -> TransferManifest:
-    if len(payload) < MANIFEST_FIXED_STRUCT.size + 2:
+    if len(payload) < MANIFEST_FIXED_STRUCT.size + 4:
         raise ValueError("Manifest payload too short")
     (
         transfer_id,
         file_size,
         chunk_size,
         total_chunks,
-        sha256,
-        file_name_size,
+        raw_checksum_type,
+        digest_size,
     ) = MANIFEST_FIXED_STRUCT.unpack_from(payload, 0)
+    checksum_type = ChecksumType(raw_checksum_type)
+    if checksum_type != ChecksumType.SHA256:
+        raise ValueError(f"Checksum type {checksum_type.name} is not supported yet")
+    if digest_size != CHECKSUM_DIGEST_SIZES[checksum_type]:
+        raise ValueError("Manifest digest size does not match its checksum type")
     cursor = MANIFEST_FIXED_STRUCT.size
+    if len(payload) - cursor < digest_size + 2:
+        raise ValueError("Manifest missing digest or file name size")
+    sha256 = payload[cursor : cursor + digest_size]
+    cursor += digest_size
+    file_name_size = struct.unpack_from("!H", payload, cursor)[0]
+    cursor += 2
     if len(payload) - cursor < file_name_size + 2:
         raise ValueError("Manifest missing file name or metadata size")
     file_name = payload[cursor : cursor + file_name_size].decode("utf-8")
@@ -189,6 +225,7 @@ def decode_manifest(payload: bytes) -> TransferManifest:
         total_chunks=total_chunks,
         sha256=sha256,
         metadata=metadata,
+        checksum_type=checksum_type,
     )
 
 
@@ -236,12 +273,19 @@ def encode_status(status: TransferStatus) -> bytes:
             raise ValueError("query token too large")
         tail = struct.pack("!B", len(token)) + token + file_info_payload
         ranges_payload = b""
+    elif status.kind == StatusKind.REQUEST_RESULT:
+        if status.result is None:
+            raise ValueError("result required for REQUEST_RESULT status")
+        tail = ranges_payload = b""
     else:
         raise ValueError("Unknown STATUS kind")
+    state_byte = int(status.state)
+    if status.kind == StatusKind.REQUEST_RESULT and status.result is not None:
+        state_byte = int(status.result)
     fixed = STATUS_FIXED_STRUCT.pack(
         status.transfer_id,
         int(status.kind),
-        int(status.state),
+        state_byte,
         len(ranges_payload) // 8,
     )
     return encode_frame(FrameType.STATUS, fixed + tail)
@@ -264,6 +308,16 @@ def decode_status(payload: bytes) -> TransferStatus:
             kind=kind,
             state=TransferState(raw_state),
             missing_ranges=decode_ranges(ranges_payload),
+        )
+    if kind == StatusKind.REQUEST_RESULT:
+        if range_count or len(payload) != cursor:
+            raise ValueError("Request result carries no body")
+        return TransferStatus(
+            transfer_id=transfer_id,
+            kind=kind,
+            state=TransferState.INCOMPLETE,
+            missing_ranges=[],
+            result=ResultCode(raw_state),
         )
     if len(payload) - cursor < 1:
         raise ValueError("Status file-info payload missing token size")
@@ -290,6 +344,37 @@ def try_decode_status(payload: bytes) -> TransferStatus | None:
         return decode_status(payload)
     except ValueError:
         return None
+
+
+def encode_request(request: Request) -> bytes:
+    if len(request.token) != TRANSFER_ID_SIZE:
+        raise ValueError("Request token size mismatch")
+    if not 0 <= request.op <= 0xFF or not 0 <= request.flags <= 0xFF:
+        raise ValueError("Request op and flags must fit in one byte")
+    tlv_bytes = encode_tlvs(request.fields)
+    fixed = REQUEST_FIXED_STRUCT.pack(request.token, request.op, request.flags, len(tlv_bytes))
+    return encode_frame(FrameType.REQUEST, fixed + tlv_bytes)
+
+
+def decode_request(payload: bytes) -> Request:
+    if len(payload) < REQUEST_FIXED_STRUCT.size:
+        raise ValueError("Request payload too short")
+    token, op, flags, tlv_size = REQUEST_FIXED_STRUCT.unpack_from(payload, 0)
+    if len(payload) - REQUEST_FIXED_STRUCT.size != tlv_size:
+        raise ValueError("Request field size mismatch")
+    return Request(token, op, flags, decode_tlvs(payload[REQUEST_FIXED_STRUCT.size :]))
+
+
+def encode_request_result(token: bytes, result: ResultCode) -> bytes:
+    return encode_status(
+        TransferStatus(
+            transfer_id=token,
+            kind=StatusKind.REQUEST_RESULT,
+            state=TransferState.INCOMPLETE,
+            missing_ranges=[],
+            result=result,
+        )
+    )
 
 
 def encode_beacon(
