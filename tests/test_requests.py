@@ -48,3 +48,86 @@ def test_malformed_request_is_counted_and_not_answered(receiver: SpaceSyncReceiv
             sock.recv(65535)
     assert receiver.rejected_packets == 1
     assert receiver.failure is None
+
+
+def test_file_info_is_answered_under_the_request_token(
+    receiver: SpaceSyncReceiver, tmp_path: Path
+) -> None:
+    from ssync.space_sync.types import RequestField
+
+    (receiver.config.output_dir / "logs").mkdir()
+    (receiver.config.output_dir / "logs" / "a.bin").write_bytes(b"abc")
+    token = b"\x11" * 16
+    fields = {int(RequestField.PATH): b"logs/a.bin", int(RequestField.INCLUDE_CHECKSUM): b"\x01"}
+    status = ask(receiver, Request(token, int(RequestOp.FILE_INFO), fields=fields))
+    assert status.kind == StatusKind.FILE_INFO_RESPONSE  # type: ignore[attr-defined]
+    assert status.transfer_id == token  # type: ignore[attr-defined]
+    info = status.file_info  # type: ignore[attr-defined]
+    assert info.exists and info.size == 3 and info.sha256 is not None
+    missing = ask(
+        receiver,
+        Request(token, int(RequestOp.FILE_INFO), fields={int(RequestField.PATH): b"../etc"}),
+    )
+    assert not missing.file_info.exists  # type: ignore[attr-defined]
+    no_path = ask(receiver, Request(token, int(RequestOp.FILE_INFO)))
+    assert no_path.result == ResultCode.BAD_REQUEST  # type: ignore[attr-defined]
+
+
+def test_file_info_query_repeats_a_lost_request(tmp_path: Path) -> None:
+    import threading
+
+    from ssync.space_sync.frames import TransferStatus, encode_status
+    from ssync.space_sync.sender import SpaceSyncSender
+    from ssync.space_sync.types import RemoteFileInfo, SenderConfig, TransferState
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        peer.bind(("127.0.0.1", 0))
+        peer.settimeout(2)
+        seen: list[int] = []
+
+        def answer_second_copy() -> None:
+            from ssync.space_sync.frames import decode_request
+
+            for attempt in range(2):
+                raw, address = peer.recvfrom(65535)
+                seen.append(attempt)
+                if attempt == 0:
+                    continue  # the first request is "lost"
+                request = decode_request(decode_frame(raw).payload)
+                peer.sendto(
+                    encode_status(
+                        TransferStatus(
+                            request.token,
+                            StatusKind.FILE_INFO_RESPONSE,
+                            TransferState.COMPLETE,
+                            [],
+                            file_info=RemoteFileInfo("a.bin", True, size=1),
+                        )
+                    ),
+                    address,
+                )
+
+        thread = threading.Thread(target=answer_second_copy, daemon=True)
+        thread.start()
+        sender = SpaceSyncSender(SenderConfig(feedback_wait_s=1.5, manifest_repeats=3))
+        info = sender.query_remote_file(
+            destination_host="127.0.0.1",
+            destination_port=peer.getsockname()[1],
+            remote_name="a.bin",
+            include_checksum=False,
+        )
+        thread.join(2)
+    assert info.exists and seen == [0, 1]
+
+
+def test_file_info_refusal_raises(receiver: SpaceSyncReceiver) -> None:
+    from ssync.space_sync.sender import SpaceSyncSender
+    from ssync.space_sync.types import SenderConfig
+
+    with pytest.raises(ValueError, match="BAD_REQUEST"):
+        SpaceSyncSender(SenderConfig(feedback_wait_s=1)).query_remote_file(
+            destination_host="127.0.0.1",
+            destination_port=receiver.bind_port,
+            remote_name="",
+            include_checksum=False,
+        )

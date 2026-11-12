@@ -17,10 +17,12 @@ import pytest
 
 from ssync.space_sync import cli
 from ssync.space_sync.frames import (
+    Request,
     decode_frame,
     decode_manifest,
     decode_status,
     encode_manifest,
+    encode_request,
 )
 from ssync.space_sync.manifest import TransferManifest
 from ssync.space_sync.monitor import _count_completed_files
@@ -32,6 +34,9 @@ from ssync.space_sync.types import (
     MetadataType,
     ReceiverConfig,
     RemoteFileInfo,
+    RequestField,
+    RequestOp,
+    ResultCode,
     SenderConfig,
     SendResult,
 )
@@ -411,14 +416,13 @@ def test_f5_checksum_query_does_not_block_data_or_return_cleared_file(
     monkeypatch.setattr(receiver, "_hash_stream", slow_hash)
     receiver.start()
     try:
-        query = TransferManifest.from_bytes(
-            raw=b"",
-            file_name="__status_query__",
-            chunk_size=4,
-            metadata={
-                int(MetadataType.FILE_INFO_QUERY_PATH): b"existing",
-                int(MetadataType.FILE_INFO_QUERY_INCLUDE_CHECKSUM): b"\x01",
-                int(MetadataType.FILE_INFO_QUERY_TOKEN): b"correlation",
+        token = b"correlation-0001"
+        query = Request(
+            token,
+            int(RequestOp.FILE_INFO),
+            fields={
+                int(RequestField.PATH): b"existing",
+                int(RequestField.INCLUDE_CHECKSUM): b"\x01",
             },
         )
         incoming = TransferManifest.from_bytes(raw=b"abcdefgh", file_name="incoming", chunk_size=4)
@@ -427,7 +431,7 @@ def test_f5_checksum_query_does_not_block_data_or_return_cleared_file(
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
             peer.settimeout(1)
             destination = ("127.0.0.1", receiver.bind_port)
-            peer.sendto(encode_manifest(query), destination)
+            peer.sendto(encode_request(query), destination)
             assert entered.wait(1)
             peer.sendto(encode_manifest(incoming), destination)
             peer.sendto(encode_data_chunk(incoming.transfer_id, 0, b"abcd"), destination)
@@ -443,7 +447,7 @@ def test_f5_checksum_query_does_not_block_data_or_return_cleared_file(
                 receiver._maybe_handle_clear_request()
             release.set()
             status = decode_status(decode_frame(peer.recv(65535)).payload)
-            assert status.query_token == b"correlation" and status.file_info is not None
+            assert status.transfer_id == token and status.file_info is not None
             assert status.file_info.exists == (not clear)
             if not clear:
                 assert status.file_info.sha256 == hashlib.sha256(b"existing file").digest()
@@ -456,20 +460,19 @@ def test_f5_checksum_query_does_not_block_data_or_return_cleared_file(
 def test_f5_checksum_query_queue_is_bounded(tmp_path: Path) -> None:
     receiver = SpaceSyncReceiver("127.0.0.1", 0, ReceiverConfig(tmp_path / "rx"))
     receiver._existing_thread = Mock()
-    query = TransferManifest.from_bytes(
-        raw=b"",
-        file_name="__status_query__",
-        chunk_size=4,
-        metadata={
-            int(MetadataType.FILE_INFO_QUERY_PATH): b"existing",
-            int(MetadataType.FILE_INFO_QUERY_INCLUDE_CHECKSUM): b"\x01",
-        },
+    query = Request(
+        b"\x07" * 16,
+        int(RequestOp.FILE_INFO),
+        fields={int(RequestField.PATH): b"existing", int(RequestField.INCLUDE_CHECKSUM): b"\x01"},
     )
     sock = Mock(spec=socket.socket)
     for _ in range(129):
-        assert receiver._maybe_handle_file_info_query(sock, query, ADDR)
+        receiver._answer_file_info(sock, query, ADDR)
     assert receiver._existing_queue.qsize() == 128 and receiver.rejected_packets == 1
-    sock.sendto.assert_not_called()
+    # The overflowing query is refused as BUSY instead of being dropped silently.
+    sock.sendto.assert_called_once()
+    busy = decode_status(decode_frame(sock.sendto.call_args.args[0]).payload)
+    assert busy.transfer_id == b"\x07" * 16 and busy.result == ResultCode.BUSY
     receiver._existing_thread = None
     receiver.stop()
 

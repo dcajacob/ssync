@@ -21,11 +21,13 @@ if TYPE_CHECKING:
 
 from .frames import (
     BEACON_PEER_AGE_NEVER,
+    Request,
     decode_beacon,
     decode_frame,
     encode_beacon,
     encode_data_chunk,
     encode_metadata,
+    encode_request,
     try_decode_status,
 )
 from .manifest import TransferManifest
@@ -37,6 +39,9 @@ from .types import (
     FrameType,
     MetadataType,
     RemoteFileInfo,
+    RequestField,
+    RequestOp,
+    ResultCode,
     SenderConfig,
     SendResult,
     StatusKind,
@@ -1259,31 +1264,39 @@ class SpaceSyncSender:
         remote_name: str,
         include_checksum: bool,
     ) -> RemoteFileInfo:
+        """Ask the peer about one path with a FILE_INFO request.
+
+        The request is repeated within the wait, since either datagram can be
+        lost. A BUSY answer keeps waiting; any other refusal raises ValueError.
+        """
         destination = (destination_host, destination_port)
-        query_token = str(time.time_ns()).encode("utf-8")
-        query_metadata = {
-            int(MetadataType.FILE_INFO_QUERY_PATH): remote_name.encode("utf-8"),
-            int(MetadataType.FILE_INFO_QUERY_INCLUDE_CHECKSUM): (
-                b"\x01" if include_checksum else b"\x00"
-            ),
-            int(MetadataType.FILE_INFO_QUERY_TOKEN): query_token,
-        }
-        query_manifest = TransferManifest.from_bytes(
-            raw=b"",
-            file_name="__status_query__",
-            chunk_size=1,
-            metadata=query_metadata,
+        token = uuid.uuid4().bytes
+        request = encode_request(
+            Request(
+                token,
+                int(RequestOp.FILE_INFO),
+                fields={
+                    int(RequestField.PATH): remote_name.encode("utf-8"),
+                    int(RequestField.INCLUDE_CHECKSUM): b"\x01" if include_checksum else b"\x00",
+                },
+            )
         )
+        repeat_s = self.config.feedback_wait_s / max(1, self.config.manifest_repeats)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(self.config.feedback_wait_s)
-            sock.sendto(encode_metadata(query_manifest), destination)
             deadline = time.monotonic() + self.config.feedback_wait_s
+            next_send = time.monotonic()
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for matching STATUS FILE_INFO_RESPONSE")
-                sock.settimeout(remaining)
-                response_raw, _ = sock.recvfrom(65535)
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError("Timed out waiting for the FILE_INFO answer")
+                if now >= next_send:
+                    sock.sendto(request, destination)
+                    next_send = now + repeat_s
+                sock.settimeout(max(0.001, min(deadline, next_send) - now))
+                try:
+                    response_raw, _ = sock.recvfrom(65535)
+                except TimeoutError:
+                    continue
                 try:
                     parsed = decode_frame(response_raw)
                 except ValueError:
@@ -1291,11 +1304,14 @@ class SpaceSyncSender:
                 if parsed.frame_type != FrameType.STATUS:
                     continue
                 status = try_decode_status(parsed.payload)
-                if status is None or status.kind != StatusKind.FILE_INFO_RESPONSE:
+                if status is None or status.transfer_id != token:
                     continue
-                if status.query_token != query_token:
-                    continue
-                if status.file_info is None:
+                if status.kind == StatusKind.REQUEST_RESULT:
+                    if status.result == ResultCode.BUSY:
+                        continue
+                    name = status.result.name if status.result is not None else "unknown"
+                    raise ValueError(f"FILE_INFO for {remote_name!r} refused: {name}")
+                if status.kind != StatusKind.FILE_INFO_RESPONSE or status.file_info is None:
                     continue
                 if status.file_info.path != remote_name:
                     continue

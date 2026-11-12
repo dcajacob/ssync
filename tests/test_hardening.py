@@ -333,12 +333,8 @@ def test_receiver_bounds_and_retention(rx: SpaceSyncReceiver, peer: socket.socke
 
 
 def test_malformed_status_and_query_are_ignored(rx: SpaceSyncReceiver, peer: socket.socket) -> None:
-    m = manifest(b"", "__status_query__")
-    m.metadata = {
-        int(MetadataType.FILE_INFO_QUERY_PATH): b"file",
-        int(MetadataType.FILE_INFO_QUERY_TOKEN): b"x" * 256,
-    }
-    rx._handle_frame(peer, FrameType.METADATA, decode_frame(encode_manifest(m)).payload, ADDR)
+    rx._handle_frame(peer, FrameType.REQUEST, b"\x00" * 7, ADDR)  # shorter than a request
+    assert rx.rejected_packets == 1
     peer.setblocking(False)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
         tx.sendto(encode_frame(FrameType.STATUS, b""), peer.getsockname())

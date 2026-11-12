@@ -108,9 +108,6 @@ class MetadataType(IntEnum):
     PRIMARY_FRONTIER = 5
     IN_REPLY_TO = 6
     CONTENT_KIND = 7
-    FILE_INFO_QUERY_PATH = 100
-    FILE_INFO_QUERY_INCLUDE_CHECKSUM = 101
-    FILE_INFO_QUERY_TOKEN = 102
 
 
 Range = tuple[int, int]

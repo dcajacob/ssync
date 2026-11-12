@@ -142,12 +142,11 @@ def test_status_file_info_response_round_trip() -> None:
                 mtime_ns=22,
                 sha256=b"\xab" * 32,
             ),
-            query_token=b"tok-1",
         )
     )
     status_decoded = decode_status(decode_frame(status_raw).payload)
     assert status_decoded.kind == StatusKind.FILE_INFO_RESPONSE
-    assert status_decoded.query_token == b"tok-1"
+    assert status_decoded.transfer_id == b"\xcc" * 16  # the request token
     assert status_decoded.file_info is not None
     assert status_decoded.file_info.path == "nested/file.bin"
 

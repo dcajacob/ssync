@@ -367,7 +367,6 @@ def test_query_remote_file_times_out_on_non_matching_responses() -> None:
                     state=TransferState.INCOMPLETE,
                     missing_ranges=[],
                     file_info=RemoteFileInfo(path="wrong-name.bin", exists=False),
-                    query_token=b"wrong",
                 )
             )
             while not stop_event.is_set():

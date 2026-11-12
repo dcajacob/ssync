@@ -21,6 +21,7 @@ from typing import BinaryIO
 
 from .frames import (
     BEACON_PEER_AGE_NEVER,
+    Request,
     TransferStatus,
     decode_beacon,
     decode_data_chunk,
@@ -55,6 +56,8 @@ from .types import (
     ReceivedTransferInfo,
     ReceiverConfig,
     RemoteFileInfo,
+    RequestField,
+    RequestOp,
     ResultCode,
     StatusKind,
     TransferState,
@@ -130,7 +133,7 @@ class _PendingPreMetadata:
 @dataclass(slots=True)
 class _ChecksumQuery:
     sock: socket.socket
-    manifest: TransferManifest
+    request: Request
     source_addr: tuple[str, int]
 
 
@@ -586,8 +589,6 @@ class SpaceSyncReceiver:
                 manifest = decode_manifest(payload)
             except ValueError:
                 return
-            if self._maybe_handle_file_info_query(sock, manifest, source_addr):
-                return
             try:
                 self._prepare_transfer(sock, manifest, source_addr)
             except (OSError, ValueError, OverflowError):
@@ -638,11 +639,23 @@ class SpaceSyncReceiver:
         except ValueError:
             self.rejected_packets += 1
             return
-        # No operation is served yet; every request gets a definite answer.
+        if request.op == RequestOp.FILE_INFO:
+            self._answer_file_info(sock, request, source_addr)
+            return
+        # Every request gets a definite answer, including ones not served here.
+        self._send_request_result(sock, request, ResultCode.NOT_SUPPORTED, source_addr)
+
+    def _send_request_result(
+        self,
+        sock: socket.socket,
+        request: Request,
+        result: ResultCode,
+        destination: tuple[str, int],
+    ) -> None:
         self._sendto_best_effort(
             sock,
-            encode_request_result(request.token, ResultCode.NOT_SUPPORTED),
-            source_addr,
+            encode_request_result(request.token, result),
+            destination,
             reason="request_result",
         )
 
@@ -866,61 +879,47 @@ class SpaceSyncReceiver:
                 if current is not None:
                     self._maybe_advertise_receiver_state(sock, current)
 
-    def _maybe_handle_file_info_query(
+    def _answer_file_info(
         self,
         sock: socket.socket,
-        manifest: TransferManifest,
+        request: Request,
         source_addr: tuple[str, int],
         *,
         defer_checksum: bool = True,
-    ) -> bool:
-        path_raw = manifest.metadata.get(int(MetadataType.FILE_INFO_QUERY_PATH))
-        if path_raw is None:
-            return False
-        if manifest.file_name != "__status_query__":
-            return False
-        include_checksum_raw = manifest.metadata.get(
-            int(MetadataType.FILE_INFO_QUERY_INCLUDE_CHECKSUM)
-        )
-        query_token = manifest.metadata.get(int(MetadataType.FILE_INFO_QUERY_TOKEN))
-        if query_token is not None and len(query_token) > 255:
-            self.rejected_packets += 1
-            return True
+    ) -> None:
+        path_raw = request.fields.get(int(RequestField.PATH))
         try:
-            remote_path = path_raw.decode("utf-8")
+            remote_path = path_raw.decode("utf-8") if path_raw else ""
         except UnicodeDecodeError:
-            return True
-        include_checksum = bool(
-            include_checksum_raw is not None
-            and len(include_checksum_raw) > 0
-            and include_checksum_raw[0]
-        )
+            remote_path = ""
+        if not remote_path:
+            self._send_request_result(sock, request, ResultCode.BAD_REQUEST, source_addr)
+            return
+        flag = request.fields.get(int(RequestField.INCLUDE_CHECKSUM), b"")
+        include_checksum = bool(flag and flag[0])
         if include_checksum and defer_checksum and self._existing_thread is not None:
+            # Hashing is slow; it runs on the worker so DATA keeps flowing.
             try:
-                self._existing_queue.put_nowait(_ChecksumQuery(sock, manifest, source_addr))
+                self._existing_queue.put_nowait(_ChecksumQuery(sock, request, source_addr))
             except queue_mod.Full:
                 self.rejected_packets += 1
-            return True
-        info = self._query_local_file(
-            remote_path=remote_path,
-            include_checksum=include_checksum,
-        )
+                self._send_request_result(sock, request, ResultCode.BUSY, source_addr)
+            return
+        info = self._query_local_file(remote_path=remote_path, include_checksum=include_checksum)
         self._sendto_best_effort(
             sock,
             encode_status(
                 TransferStatus(
-                    transfer_id=manifest.transfer_id,
+                    transfer_id=request.token,
                     kind=StatusKind.FILE_INFO_RESPONSE,
                     state=TransferState.COMPLETE if info.exists else TransferState.INCOMPLETE,
                     missing_ranges=[],
                     file_info=info,
-                    query_token=query_token,
                 )
             ),
             source_addr,
             reason="status_file_info_response",
         )
-        return True
 
     def _maybe_advertise_receiver_state(
         self,
@@ -1045,8 +1044,8 @@ class SpaceSyncReceiver:
                 continue
             if isinstance(job, _ChecksumQuery):
                 try:
-                    self._maybe_handle_file_info_query(
-                        job.sock, job.manifest, job.source_addr, defer_checksum=False
+                    self._answer_file_info(
+                        job.sock, job.request, job.source_addr, defer_checksum=False
                     )
                 except (OSError, ValueError, OverflowError):
                     self.rejected_packets += 1

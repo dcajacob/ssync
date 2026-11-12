@@ -74,7 +74,6 @@ class TransferStatus:
     state: TransferState
     missing_ranges: list[tuple[int, int]]
     file_info: RemoteFileInfo | None = None
-    query_token: bytes | None = None
     result: ResultCode | None = None
 
 
@@ -267,11 +266,8 @@ def encode_status(status: TransferStatus) -> bytes:
     elif status.kind == StatusKind.FILE_INFO_RESPONSE:
         if status.file_info is None:
             raise ValueError("file_info required for FILE_INFO_RESPONSE status")
-        file_info_payload = encode_file_info_response(status.file_info)
-        token = status.query_token or b""
-        if len(token) > 255:
-            raise ValueError("query token too large")
-        tail = struct.pack("!B", len(token)) + token + file_info_payload
+        # The STATUS ID is the request token; the body is the file info alone.
+        tail = encode_file_info_response(status.file_info)
         ranges_payload = b""
     elif status.kind == StatusKind.REQUEST_RESULT:
         if status.result is None:
@@ -319,23 +315,14 @@ def decode_status(payload: bytes) -> TransferStatus:
             missing_ranges=[],
             result=ResultCode(raw_state),
         )
-    if len(payload) - cursor < 1:
-        raise ValueError("Status file-info payload missing token size")
-    token_size = payload[cursor]
-    cursor += 1
-    if len(payload) - cursor < token_size:
-        raise ValueError("Status file-info payload token size mismatch")
-    query_token = payload[cursor : cursor + token_size]
-    cursor += token_size
-    file_info_frame_payload = payload[cursor:]
-    file_info = decode_file_info_response(file_info_frame_payload)
+    if range_count:
+        raise ValueError("File info answer carries no ranges")
     return TransferStatus(
         transfer_id=transfer_id,
         kind=kind,
         state=TransferState(raw_state),
         missing_ranges=[],
-        file_info=file_info,
-        query_token=query_token or None,
+        file_info=decode_file_info_response(payload[cursor:]),
     )
 
 
