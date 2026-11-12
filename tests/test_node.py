@@ -189,3 +189,57 @@ def test_node_run_needs_a_peer_unless_configured(
     args = build_parser(load_cli_config_defaults("node")).parse_args(["run"])
     assert args.peer == ("10.0.0.2", 9000) and args.incoming == Path("in")
     assert args.checksum_type == "crc32"
+
+
+def test_monitor_shows_peer_files_and_gets_one_now(
+    linked: tuple[Node, Node, Path], tmp_path: Path
+) -> None:
+    import asyncio
+
+    from textual.widgets import DataTable
+
+    from ssync.space_sync.monitor import MonitorApp
+
+    craft, ground, sock = linked
+    wait_for(lambda: ground.endpoint.peer_listing is not None)
+    incoming = tmp_path / "ground" / "in"
+    app = MonitorApp(incoming, refresh_interval_s=0.2, control_socket=sock)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(120, 60)) as pilot:
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if app.peer_files:
+                    break
+            table = app.query_one("#peer-files", DataTable)
+            assert [entry["path"] for entry in app.peer_files] == ["log.txt"]
+            assert "two-way" in str(table.border_subtitle)
+            await pilot.press("g")
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if (incoming / "log.txt").exists():
+                    break
+            assert (incoming / "log.txt").read_bytes() == b"log"
+
+    asyncio.run(scenario())
+
+
+def test_monitor_reports_an_unreachable_node(tmp_path: Path) -> None:
+    import asyncio
+
+    from textual.widgets import DataTable
+
+    from ssync.space_sync.monitor import MonitorApp
+
+    app = MonitorApp(tmp_path / "in", control_socket=tmp_path / "missing.sock")
+
+    async def scenario() -> None:
+        async with app.run_test(size=(120, 60)) as pilot:
+            await pilot.pause(0.3)
+            subtitle = str(app.query_one("#peer-files", DataTable).border_subtitle)
+            assert "node unreachable" in subtitle
+            await pilot.press("g")
+            await pilot.pause(0.1)
+            assert app.status_message is not None and "No peer file" in app.status_message[0]
+
+    asyncio.run(scenario())

@@ -71,7 +71,11 @@ class Node:
         self.config = config
         receiver = config.receiver
         if receiver is None and config.incoming_dir is not None:
-            receiver = ReceiverConfig(config.incoming_dir, enable_feedback=True)
+            receiver = ReceiverConfig(
+                config.incoming_dir,
+                enable_feedback=True,
+                monitor_ipc_socket=config.incoming_dir / ".ssync-monitor.sock",
+            )
         self.endpoint = Endpoint(
             config.bind_host,
             config.bind_port,

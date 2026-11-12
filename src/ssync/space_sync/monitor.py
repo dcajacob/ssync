@@ -44,6 +44,7 @@ _FILE_SCROLL_STEP_S = 0.2
 _CLEAR_CONFIRM_KEY = "x"
 _CLEAR_CONFIRM_WINDOW_S = 3.0
 _STATUS_MESSAGE_TTL_S = 3.0
+_NODE_POLL_INTERVAL_S = 2.0
 _CHUNK_MAP_CSS = """
     #chunk-map-controls { height: 1; margin-top: 1; }
     #chunk-map-controls Button { height: 1; min-height: 1; min-width: 9;
@@ -589,12 +590,15 @@ class MonitorApp(App[int]):
     #transfers { height: 9; border: round $secondary; }
     #detail { height: auto; min-height: 7; border: round $accent; padding: 0 1; }
     #status { height: auto; padding: 0 1; }
+    #peer-files { height: 10; border: round $success; }
     """
     )
     BINDINGS = [
         Binding("q", "quit", "Quit", priority=True),
         Binding("r", "reset_counters", "Reset counters", priority=True),
         Binding("x", "clear_received", "Clear received dir", priority=True),
+        Binding("g", "get_now", "Get peer file now", priority=True),
+        Binding("c", "cancel_incoming", "Cancel incoming file", priority=True),
         Binding("up,k", "select_transfer(-1)", "Previous", show=False, priority=True),
         Binding("down,j", "select_transfer(1)", "Next", show=False, priority=True),
     ]
@@ -604,9 +608,15 @@ class MonitorApp(App[int]):
         output_dir: Path,
         refresh_interval_s: float = 0.2,
         monitor_ipc_socket: Path | None = None,
+        control_socket: Path | None = None,
     ) -> None:
+        """With ``control_socket`` (a running node's), the monitor also shows the
+        peer's files and can ask for one now (g) or cancel an incoming one (c)."""
         super().__init__()
         self.output_dir = output_dir
+        self.control_socket = control_socket
+        self.peer_files: list[dict[str, object]] = []
+        self.node_status: dict[str, object] | None = None
         self.refresh_interval_s = max(0.1, refresh_interval_s)
         self.monitor_ipc_socket = monitor_ipc_socket
         self.ipc_sock: socket.socket | None = None
@@ -649,6 +659,8 @@ class MonitorApp(App[int]):
             yield DataTable(id="transfers", cursor_type="row", zebra_stripes=True)
             yield self.chunk_map_controls()
             yield Static(id="detail", markup=False)
+            if self.control_socket is not None:
+                yield DataTable(id="peer-files", cursor_type="row", zebra_stripes=True)
         yield Static(id="status", markup=False)
         yield Footer()
 
@@ -667,6 +679,13 @@ class MonitorApp(App[int]):
         ]:
             table.add_column(label, key=label, width=width)
         self.query_one("#detail", Static).border_title = "Chunk bitmap · one pixel per chunk"
+        if self.control_socket is not None:
+            peer_table = self.query_one("#peer-files", DataTable)
+            peer_table.border_title = "Peer files (Tab to select · g: get now)"
+            peer_table.add_column("File", key="File", width=60)
+            peer_table.add_column("Size", key="Size", width=12)
+            self.poll_node()
+            self.set_interval(_NODE_POLL_INTERVAL_S, self.poll_node)
         table.focus()
         self.refresh_transfers()
         self.set_interval(self.refresh_interval_s, self.refresh_transfers)
@@ -940,6 +959,94 @@ class MonitorApp(App[int]):
         self.status_message_until_s = time.monotonic() + _STATUS_MESSAGE_TTL_S
         self.update_dashboard()
 
+    # A running node, through its control socket. Calls run on worker threads
+    # so a slow link never freezes the screen.
+
+    def poll_node(self) -> None:
+        self.run_worker(self._fetch_node, thread=True, exclusive=True, group="node-poll")
+
+    def _fetch_node(self) -> None:
+        from .node_control import ControlError, call
+
+        assert self.control_socket is not None
+        try:
+            status = call(self.control_socket, {"op": "status"}, timeout=5)["status"]
+            files = call(self.control_socket, {"op": "ls", "cached": True}, timeout=5)["files"]
+        except (ControlError, OSError, ValueError) as exc:
+            self.call_from_thread(self._show_node, None, [], str(exc))
+            return
+        self.call_from_thread(self._show_node, status, files, None)
+
+    def _show_node(
+        self, status: dict[str, object] | None, files: list[dict[str, object]], error: str | None
+    ) -> None:
+        self.node_status = status
+        table = self.query_one("#peer-files", DataTable)
+        if error is not None:
+            table.border_subtitle = f"node unreachable: {error}"
+            return
+        assert status is not None
+        age = status.get("peer_listing_age_s")
+        listing = f"listing {age:.0f} s old" if isinstance(age, (int, float)) else "no listing yet"
+        table.border_subtitle = f"link {status.get('link')} · {listing}"
+        paths = [str(entry.get("path", "")) for entry in files]
+        if paths == [str(entry.get("path", "")) for entry in self.peer_files]:
+            return  # keep the cursor where the operator left it
+        self.peer_files = files
+        row = table.cursor_row
+        table.clear()
+        for entry in files:
+            size = entry.get("size", 0)
+            table.add_row(
+                str(entry.get("path", "")),
+                _format_bytes(int(size) if isinstance(size, (int, float)) else 0),
+                key=str(entry.get("path", "")),
+            )
+        if files:
+            table.move_cursor(row=min(row, len(files) - 1))
+
+    def _node_action(self, request: dict[str, object], done: str) -> None:
+        from .node_control import ControlError, call
+
+        assert self.control_socket is not None
+        try:
+            call(self.control_socket, request, timeout=30)
+        except (ControlError, OSError, ValueError) as exc:
+            self.call_from_thread(self._message, f"{done.split(' ')[0]} failed: {exc}", "bold red")
+        else:
+            self.call_from_thread(self._message, done, "bold green")
+
+    def _message(self, text: str, style: str) -> None:
+        self.status_message = (text, style)
+        self.status_message_until_s = time.monotonic() + _STATUS_MESSAGE_TTL_S
+        self.update_dashboard()
+
+    def action_get_now(self) -> None:
+        if self.control_socket is None:
+            self._message("Get needs a node: start the monitor with --node-port", "yellow")
+            return
+        table = self.query_one("#peer-files", DataTable)
+        if not self.peer_files or table.cursor_row < 0:
+            self._message("No peer file selected", "yellow")
+            return
+        path = str(self.peer_files[min(table.cursor_row, len(self.peer_files) - 1)]["path"])
+        self._message(f"Asking the peer for {path} now…", "cyan")
+        request: dict[str, object] = {"op": "get", "path": path, "now": True}
+        self.run_worker(lambda: self._node_action(request, f"Requested {path} now"), thread=True)
+
+    def action_cancel_incoming(self) -> None:
+        if self.control_socket is None:
+            self._message("Cancel needs a node: start the monitor with --node-port", "yellow")
+            return
+        if not self.snapshots:
+            self._message("No incoming file selected", "yellow")
+            return
+        path = self.snapshots[self.selected_index].file_name
+        request: dict[str, object] = {"op": "cancel", "path": path}
+        self.run_worker(
+            lambda: self._node_action(request, f"Cancelled {path} on the peer"), thread=True
+        )
+
     def action_clear_received(self) -> None:
         now = time.monotonic()
         if now <= self.clear_armed_until_s:
@@ -1207,8 +1314,9 @@ def run_monitor_tui(
     output_dir: Path,
     refresh_interval_s: float,
     monitor_ipc_socket: Path | None = None,
+    control_socket: Path | None = None,
 ) -> int:
-    app = MonitorApp(output_dir, refresh_interval_s, monitor_ipc_socket)
+    app = MonitorApp(output_dir, refresh_interval_s, monitor_ipc_socket, control_socket)
     try:
         return app.run() or 0
     finally:

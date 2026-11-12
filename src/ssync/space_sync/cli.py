@@ -533,6 +533,18 @@ def _build_parser(config_defaults: dict[str, Any] | None = None) -> argparse.Arg
         default=g("monitor_ipc_socket", None),
         hidden=True,
     )
+    monitor.add_argument(
+        "--node-port",
+        type=int,
+        default=g("node_port", None),
+        help="Port of a running `ssync node` to show the peer's files and act on them",
+    )
+    monitor.add_argument(
+        "--control-socket",
+        type=Path,
+        default=g("control_socket", None),
+        help="Control socket of a running node (instead of --node-port)",
+    )
     _add_log_level_arg(monitor, g)
     return parser
 
@@ -2495,6 +2507,16 @@ def _run_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _monitor_control_socket(args: argparse.Namespace) -> Path | None:
+    if getattr(args, "control_socket", None) is not None:
+        return Path(args.control_socket)
+    if getattr(args, "node_port", None) is not None:
+        from .node_control import default_control_socket
+
+        return default_control_socket(int(args.node_port))
+    return None
+
+
 def _run_monitor(args: argparse.Namespace) -> int:
     try:
         from .monitor import run_monitor_tui
@@ -2515,6 +2537,7 @@ def _run_monitor(args: argparse.Namespace) -> int:
             monitor_ipc_socket=(
                 args.monitor_ipc_socket or _default_monitor_ipc_socket_for_dir(args.output_dir)
             ),
+            control_socket=_monitor_control_socket(args),
         )
     except KeyboardInterrupt:
         return 0

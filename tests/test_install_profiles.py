@@ -84,11 +84,15 @@ def test_ground_monitor_dispatch(
     from ssync.space_sync import monitor
 
     def fake_monitor(
-        output_dir: Path, refresh_interval_s: float, monitor_ipc_socket: Path | None
+        output_dir: Path,
+        refresh_interval_s: float,
+        monitor_ipc_socket: Path | None,
+        control_socket: Path | None = None,
     ) -> int:
         assert output_dir == Path("received")
         assert refresh_interval_s == 0.2
         assert monitor_ipc_socket == (ipc_path or Path("received/.ssync-monitor.sock"))
+        assert control_socket is None  # no node unless asked for
         return 0
 
     monkeypatch.setattr(monitor, "run_monitor_tui", fake_monitor)

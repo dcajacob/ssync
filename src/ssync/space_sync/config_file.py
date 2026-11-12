@@ -122,6 +122,8 @@ _MONITOR_KEYS: Final[frozenset[str]] = frozenset(
         "output_dir",
         "refresh_interval_s",
         "monitor_ipc_socket",
+        "node_port",
+        "control_socket",
     }
 )
 
