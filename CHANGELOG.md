@@ -6,6 +6,12 @@
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
   frame with a magic filename. DELETE and TAKE are reserved and refused.
+- Add requests between linked nodes: list the peer's export directory, get a
+  file from it (optionally "now", pre-empting the file in progress, which
+  then resumes), cancel a file the peer is sending, and see the peer's send
+  queue. Listings travel as verified transfers. Once a link is two-way a node
+  can fetch its peer's listing automatically. A node drops datagrams from
+  anyone but its configured peer.
 - Add a node endpoint that sends and receives files over one UDP port, so two
   nodes can exchange files in both directions at once. Feedback for incoming
   files is charged to the outgoing rate budget, so it goes ahead of file data.

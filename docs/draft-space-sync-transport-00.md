@@ -10,8 +10,8 @@ Version 2 adds the REQUEST frame and result codes, names the checksum
 algorithm in METADATA, and moves the file-info query off its METADATA disguise.
 Version 1 was never released; it is rejected, with no compatibility mode.
 BEACON describes a node rather than a transfer, and a node can carry files in
-both directions over one UDP port. The remaining request operations are planned
-and described as such below.
+both directions over one UDP port. The first deployment is a direct link
+between two nodes, such as one spacecraft and one ground station.
 
 ## Encapsulation and common header
 
@@ -68,8 +68,8 @@ ordinary operation should stay well below it and within path MTU.
 | 3 | Optional source mtime, 8-byte unsigned nanoseconds |
 | 4 | Sender reply UDP port, 2 bytes; nonzero overrides source port |
 | 5 | Optional streaming primary frontier, 4-byte unsigned exclusive original cursor |
-| 6 | In reply to: the 16-byte token of the REQUEST this transfer answers (defined; not yet sent) |
-| 7 | Content kind: FILE=0, DIRECTORY_LISTING=1, QUEUE_LISTING=2 (defined; not yet sent) |
+| 6 | In reply to: the 16-byte token of the REQUEST this transfer answers |
+| 7 | Content kind, one byte: FILE=0, DIRECTORY_LISTING=1, QUEUE_LISTING=2; absent means FILE |
 
 The reference implementation currently sends and accepts only SHA-256; the
 other checksum types are reserved for selectable checksums and are refused on
@@ -130,10 +130,10 @@ not permission to publish unknown or unverified data.
 | Op | Name | Fields | Answer | Status |
 |---:|---|---|---|---|
 | 1 | FILE_INFO | PATH, INCLUDE_CHECKSUM | STATUS kind 1 | implemented |
-| 2 | LIST | PATH, RECURSIVE, PATTERN | transfer | planned |
-| 3 | GET | PATH, SAVE_AS | transfer | planned |
-| 4 | CANCEL | TRANSFER_ID or PATH | STATUS kind 2 | planned |
-| 5 | QUEUE_INFO | none | transfer | planned |
+| 2 | LIST | PATH, RECURSIVE, PATTERN | ACCEPTED, then a listing transfer | implemented |
+| 3 | GET | PATH, SAVE_AS; flag NOW | ACCEPTED, then the file | implemented |
+| 4 | CANCEL | TRANSFER_ID or PATH | STATUS kind 2 | implemented |
+| 5 | QUEUE_INFO | none | ACCEPTED, then a listing transfer | implemented |
 | 6 | DELETE | PATH | NOT_SUPPORTED | reserved |
 | 7 | TAKE | PATH | NOT_SUPPORTED | reserved |
 
@@ -141,7 +141,7 @@ Field tags: PATH=1 (UTF-8), INCLUDE_CHECKSUM=2 (first byte nonzero means yes),
 RECURSIVE=3, PATTERN=4, SAVE_AS=5, TRANSFER_ID=6.
 
 Every decodable request gets an answer under its token: the operation's
-answer, or a STATUS kind 2 result. Unknown, planned and reserved operations are
+answer, or a STATUS kind 2 result. Unknown and reserved operations are
 answered NOT_SUPPORTED, so an old peer is distinguishable from a lost request.
 Undecodable requests are discarded and counted. Answers go to the request's
 source address.
@@ -156,6 +156,31 @@ start work will be de-duplicated by token on the responder.
 FILE_INFO obeys the same payload path boundary as writes; a path outside it is
 reported as not existing. A checksum query runs on a bounded worker so hashing
 does not block DATA reception; when that queue is full the answer is BUSY.
+
+LIST and GET are served only from a node's export directory, which is off by
+default; without one they are answered NOT_SUPPORTED. Paths are relative to it,
+`..` and `.ssync` names are rejected, and no path component may be a symbolic
+link; anything else is NOT_FOUND. A GET for a file over the sender's limits is
+TOO_LARGE.
+
+A listing is JSON lines, one object per regular file, sorted by path:
+`{"path": ..., "size": ..., "mtime_ns": ...}`. A queue listing has one object
+per file the answering node is sending to the requester: `transfer_id`, `path`,
+`size`, `chunks`, `sent` (first-pass cursor), `first_pass_done` and `priority`.
+Both travel as ordinary transfers with IN_REPLY_TO and CONTENT_KIND set, ahead
+of other files, so they are repaired and verified like any file. A receiver
+accepts such a transfer only while a request with that token is waiting for it,
+keeps it out of its published files, and refuses any other with NOT_PERMITTED.
+A GET answer is the file itself, with IN_REPLY_TO set, published normally.
+
+GET without NOW queues the file behind the node's current work. With NOW it
+pre-empts the file in progress, which keeps its position and resumes
+afterwards; a later NOW goes ahead of an earlier one. A GET for a file already
+being sent only changes its priority.
+
+A responder remembers the tokens it has answered and repeats the same answer
+for a repeated request, without doing the work again. Requests are advisory: a
+node's own queue runs unchanged when none arrive.
 
 ## STATUS (type 4)
 
@@ -207,7 +232,7 @@ to that transfer's METADATA). The state byte is a result code:
 | 0 | ACCEPTED | Request accepted; for LIST/GET a transfer follows |
 | 1 | NOT_FOUND | No such path |
 | 2 | NOT_PERMITTED | Path outside what this node serves or accepts |
-| 3 | NOT_SUPPORTED | Unknown, planned or reserved operation |
+| 3 | NOT_SUPPORTED | Unknown or reserved operation, or one this node does not serve |
 | 4 | BUSY | Not now: path owned by another transfer, or a limit is full |
 | 5 | TOO_LARGE | Over this node's file or format limits |
 | 6 | BAD_REQUEST | Required fields missing or malformed |
@@ -234,8 +259,8 @@ A beacon describes the node, not a transfer. The node ID is random, persisted in
 the node's private state directory, and stays the same across restarts; a node
 that both sends and receives uses one ID for both. Capability flags:
 RECEIVES=0x01 (accepts incoming files), FEEDBACK=0x02 (sends repair and
-completion STATUS), SENDS=0x04, SERVES_REQUESTS=0x08 (answers LIST and GET;
-not yet set by the reference implementation).
+completion STATUS), SENDS=0x04, SERVES_REQUESTS=0x08 (has an export directory
+and answers LIST and GET).
 
 Peer-beacon age is the time since this node last heard a beacon from the host it
 is addressing; `0xffffffff` means never, and measured ages saturate below it.
@@ -247,6 +272,15 @@ one transfer, which only STATUS provides, and it never enables repair. A node
 ignores a beacon carrying its own node ID.
 
 ## Nodes and ports
+
+A node is configured with one peer. With the peer lock, on by default, it drops
+datagrams from any other address.
+
+While a link comes up, a node answers a peer's beacon immediately when it had
+not heard that peer for five seconds, or when the peer's beacon says it has not
+heard this node; both ends then know within one round trip that the link works
+both ways. A node that advertises SERVES_REQUESTS can then be listed
+automatically by its peer, and the listing refreshed on a timer.
 
 A node endpoint owns one UDP socket. It routes STATUS to the sender side for
 that peer, METADATA, DATA and REQUEST to the receiver side, and a peer's BEACON
