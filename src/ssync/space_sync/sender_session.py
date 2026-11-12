@@ -99,6 +99,9 @@ class TransferHandle:
     stream: BinaryIO
     identity: tuple[int, int, int, int, int]
     dedup: RepairRequestDeduplicator
+    # Higher goes first; a file asked for "now" pre-empts the current one, which
+    # keeps its cursor and resumes after.
+    priority: int = 0
     primary_done: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     result: SendResult | None = None
@@ -253,6 +256,8 @@ class SenderSession:
         budget_started_s_override: float | None = None,
         previously_sent_chunks: int = 0,
         expected_source_identity: tuple[int, int, int, int, int] | None = None,
+        metadata: dict[int, bytes] | None = None,
+        priority: int = 0,
     ) -> TransferHandle:
         source = file_path.resolve()
         stat = source.stat()
@@ -272,7 +277,7 @@ class SenderSession:
                 raise ValueError("previously sent frontier must be within the file")
             if total > 0xFFFFFFFF:
                 raise ValueError("file has too many chunks for the wire format")
-            metadata: dict[int, bytes] = {}
+            metadata = dict(metadata or {})
             if self.rx is not None:
                 metadata[int(MetadataType.REPLY_PORT)] = self.rx.getsockname()[1].to_bytes(2, "big")
             if 0 <= stat.st_mtime_ns < 2**64:
@@ -292,6 +297,7 @@ class SenderSession:
                 stream,
                 _identity(stat),
                 RepairRequestDeduplicator(self.config.repair_duplicate_suppression_s),
+                priority=priority,
                 cursor=0 if send_initial_data else total,
                 repair_frontier=previously_sent_chunks,
                 started_s=budget_started_s_override if budget_started_s_override is not None else 0,
@@ -442,6 +448,22 @@ class SenderSession:
             self._apply_feedback_state(enabled, False)
             self.cv.notify_all()
 
+    def prioritize(self, handle: TransferHandle, priority: int) -> None:
+        """Move a live file ahead of (or behind) others still on their first pass."""
+        with self.cv:
+            handle.priority = priority
+            self.cv.notify_all()
+
+    def live_handles(self) -> list[TransferHandle]:
+        with self.cv:
+            return list(self.live.values())
+
+    def find_live(self, remote_name: str) -> TransferHandle | None:
+        with self.cv:
+            return next(
+                (h for h in self.live.values() if h.manifest.file_name == remote_name), None
+            )
+
     def cancel_transfer(self, handle: TransferHandle) -> None:
         with self.cv:
             handle.cancelled = True
@@ -518,10 +540,12 @@ class SenderSession:
 
     def snapshot(self) -> dict[str, object]:
         with self.cv:
-            primary = next(
-                (h.manifest.file_name for h in self.live.values() if not h.primary_done.is_set()),
-                None,
+            current = max(
+                (h for h in self.live.values() if not h.primary_done.is_set()),
+                key=lambda h: h.priority,
+                default=None,
             )
+            primary = current.manifest.file_name if current is not None else None
             return {
                 "primary": primary,
                 "live_files": len(self.live),
@@ -967,7 +991,12 @@ class SenderSession:
                     ):
                         self._metadata(h, now)
                     self._beacon(h, time.monotonic())
-                primary = next((h for h in self.live.values() if not h.primary_done.is_set()), None)
+                # Highest priority first; equal priorities keep submission order.
+                primary = max(
+                    (h for h in self.live.values() if not h.primary_done.is_set()),
+                    key=lambda h: h.priority,
+                    default=None,
+                )
                 repeating = False
                 if primary is None and self.uplink.repeat_due(now):
                     replay = [

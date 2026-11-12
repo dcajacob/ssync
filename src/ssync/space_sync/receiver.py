@@ -53,6 +53,7 @@ from .streaming_frontier import PrimaryFrontier
 from .types import (
     DEFAULT_SOCKET_TIMEOUT,
     TRANSFER_ID_SIZE,
+    ContentKind,
     FrameType,
     MetadataType,
     NodeCapability,
@@ -184,6 +185,10 @@ class SpaceSyncReceiver:
         # Set by a node endpoint: told of every control frame this receiver sends,
         # so the node's DATA to that peer can yield link capacity to it.
         self.control_sent: Callable[[tuple[str, int], int], None] | None = None
+        # Set by a node endpoint that makes requests: whether a listing reply is
+        # awaited for a request token, and where to hand it once verified.
+        self.reply_expected: Callable[[bytes, int], bool] | None = None
+        self.reply_received: Callable[[bytes, int, bytes], None] | None = None
         self._transfer_ids_by_signature: dict[tuple[int, int, bytes, str], bytes] = {}
         self._completed: dict[bytes, _TerminalTransfer] = {}
         self._thread: threading.Thread | None = None
@@ -802,6 +807,18 @@ class SpaceSyncReceiver:
                 return
             self._prepare_transfer_locked(sock, manifest, source_addr)
 
+    @staticmethod
+    def _content_kind(manifest: TransferManifest) -> int:
+        raw = manifest.metadata.get(int(MetadataType.CONTENT_KIND), b"")
+        return raw[0] if raw else int(ContentKind.FILE)
+
+    @staticmethod
+    def _reply_destination(manifest: TransferManifest) -> str | None:
+        """Listings answer a request and are kept privately, never published."""
+        if SpaceSyncReceiver._content_kind(manifest) == ContentKind.FILE:
+            return None
+        return f"{STATE_DIR}/replies/{manifest.transfer_id.hex()}"
+
     def _prepare_transfer_locked(
         self,
         sock: socket.socket,
@@ -820,6 +837,20 @@ class SpaceSyncReceiver:
                 sock, manifest.transfer_id, ResultCode.TOO_LARGE, reply_addr
             )
             return
+        reply_destination = self._reply_destination(manifest)
+        if reply_destination is not None:
+            token = manifest.metadata.get(int(MetadataType.IN_REPLY_TO), b"")
+            if not (
+                self.reply_expected is not None
+                and len(token) == TRANSFER_ID_SIZE
+                and self.reply_expected(token, self._content_kind(manifest))
+            ):
+                # Nobody here asked for this listing.
+                self._refuse_transfer_locked(
+                    sock, manifest.transfer_id, ResultCode.NOT_PERMITTED, reply_addr
+                )
+                return
+            final_path = self.config.output_dir / reply_destination
         if self._cancelled_prefixes and any(
             ("/".join(payload_parts(manifest.file_name))).startswith(prefix)
             for prefix in self._cancelled_prefixes
@@ -848,7 +879,7 @@ class SpaceSyncReceiver:
                     reason="terminal_metadata_retry",
                 )
             return
-        if self._is_matching_completed_file(
+        if reply_destination is None and self._is_matching_completed_file(
             final_path, manifest, allow_hash=self._existing_thread is None
         ):
             # This acknowledgement is terminal even when no DATA was needed.
@@ -1998,7 +2029,11 @@ class SpaceSyncReceiver:
                         dst_dir_fd=fd,
                         follow_symlinks=False,
                     )
-                self._storage.replace(temporary, file_name)
+                reply_destination = self._reply_destination(manifest)
+                if reply_destination is None:
+                    self._storage.replace(temporary, file_name)
+                else:
+                    self._storage.replace(temporary, reply_destination, destination_internal=True)
             elif state != TransferState.COMPLETE:
                 hash_mismatch = True
                 state = TransferState.HASH_MISMATCH
@@ -2032,6 +2067,8 @@ class SpaceSyncReceiver:
                 self._storage.unlink(str(part_path.relative_to(self.config.output_dir)))
             except OSError:
                 LOGGER.warning("committed transfer retained staging link", exc_info=True)
+        if state == TransferState.COMPLETE and not verified_existing:
+            self._deliver_reply(manifest)
         LOGGER.info(
             "transfer finalize transfer_id=%s state=%s missing=%s hash_mismatch=%s",
             transfer_id_hex,
@@ -2060,6 +2097,19 @@ class SpaceSyncReceiver:
                     source_addr,
                     reason="final_status",
                 )
+
+    def _deliver_reply(self, manifest: TransferManifest) -> None:
+        reply_destination = self._reply_destination(manifest)
+        if reply_destination is None:
+            return
+        try:
+            with self._storage.open(reply_destination, internal=True) as stream:
+                content = stream.read()
+        finally:
+            self._storage.unlink(reply_destination)
+        token = manifest.metadata.get(int(MetadataType.IN_REPLY_TO), b"")
+        if self.reply_received is not None:
+            self.reply_received(token, self._content_kind(manifest), content)
 
     def _buffer_pre_metadata_chunk_locked(
         self,
