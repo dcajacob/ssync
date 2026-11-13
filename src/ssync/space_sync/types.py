@@ -164,6 +164,12 @@ class SenderConfig:
     uplink_repeat_after_s: float = 30.0
     uplink_recovery_hold_s: float = 2.0
     uplink_max_repeat_passes: int = 3
+    # For testing: with feedback off, send each file this many times in all
+    # under one transfer ID; 0 repeats until the transfer is released or
+    # cancelled (a test harness does that once the receiver has the file).
+    open_loop_passes: int = 1
+    # Pause between those passes.
+    open_loop_pass_interval_s: float = 0.0
     # Whole-file digest sent in METADATA and checked by the receiver.
     checksum_type: ChecksumType = ChecksumType.SHA256
     # Hash during the first pass so the first byte leaves at once. Hashing

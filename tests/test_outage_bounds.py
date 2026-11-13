@@ -229,3 +229,71 @@ def test_changed_file_is_delivered_after_an_interrupted_older_version(tmp_path: 
         assert delivered.read_bytes() == newer.read_bytes()
     finally:
         receiver.stop()
+
+
+def open_loop_config(**overrides: object) -> SenderConfig:
+    settings: dict[str, object] = {
+        "chunk_size": 1000,
+        "enable_feedback": False,
+        "auto_feedback_discovery": False,
+        "tail_redundancy_chunks": 0,
+    }
+    return SenderConfig(**{**settings, **overrides})  # type: ignore[arg-type]
+
+
+def test_open_loop_sends_the_number_of_passes_asked_for(tmp_path: Path) -> None:
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 3000)
+    sender = SpaceSyncSender(open_loop_config(open_loop_passes=3, open_loop_pass_interval_s=0.3))
+    with silent_peer() as (port, data_frames), sender.open_session("127.0.0.1", port) as session:
+        started = time.monotonic()
+        result = session.submit(source).wait(6)
+        elapsed = time.monotonic() - started
+        time.sleep(0.2)
+    assert result.outcome == "sent_unconfirmed" and result.repeated_chunks == 6
+    assert data_frames[0] == 9
+    assert elapsed >= 0.6  # two pauses between three passes
+
+
+def test_open_loop_is_one_pass_unless_asked(tmp_path: Path) -> None:
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 3000)
+    sender = SpaceSyncSender(open_loop_config())
+    with silent_peer() as (port, data_frames), sender.open_session("127.0.0.1", port) as session:
+        result = session.submit(source).wait(6)
+        time.sleep(0.2)
+    assert result.outcome == "sent_unconfirmed" and data_frames[0] == 3
+
+
+def test_open_loop_repeats_until_the_receiver_has_the_file(tmp_path: Path) -> None:
+    payload = os.urandom(200_000)
+    source = tmp_path / "source.bin"
+    source.write_bytes(payload)
+    receiver = SpaceSyncReceiver(
+        bind_host="127.0.0.1",
+        bind_port=0,
+        config=ReceiverConfig(output_dir=tmp_path / "rx", enable_feedback=False),
+    )
+    receiver.start()
+    # A fifth of the first pass is lost and nothing ever asks for it again.
+    sender = SpaceSyncSender(open_loop_config(open_loop_passes=0, drop_rate=0.2))
+    try:
+        with sender.open_session("127.0.0.1", receiver.bind_port) as session:
+            handle = session.submit(source)
+            target = tmp_path / "rx" / "source.bin"
+            deadline = time.monotonic() + 10
+            while not target.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert target.read_bytes() == payload
+            # Nothing tells the sender, so it is still going until it is released.
+            assert not handle.done.is_set() and handle.repeat_passes + handle.repeat_cursor > 0
+            assert session.release_unconfirmed(handle)
+            assert handle.wait(2).outcome == "sent_unconfirmed"
+    finally:
+        receiver.stop()
+
+
+def test_negative_open_loop_passes_are_rejected() -> None:
+    sender = SpaceSyncSender(open_loop_config(open_loop_passes=-1))
+    with pytest.raises(ValueError, match="open_loop_passes"):
+        sender.open_session("127.0.0.1", 19999)

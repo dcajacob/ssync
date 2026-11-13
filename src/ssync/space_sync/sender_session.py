@@ -196,6 +196,10 @@ class SenderSession:
             raise ValueError("metadata repeats and feedback wait must be positive")
         if self.config.uplink_max_repeat_passes < 0:
             raise ValueError("uplink_max_repeat_passes must be >= 0")
+        if self.config.open_loop_passes < 0 or not (
+            0 <= self.config.open_loop_pass_interval_s < float("inf")
+        ):
+            raise ValueError("open_loop_passes and open_loop_pass_interval_s must be >= 0")
         self.destination = socket.gethostbyname(host), port
         self.stop_requested = stop_requested
         if sender._feedback_provider is not None:
@@ -591,19 +595,17 @@ class SenderSession:
                     break
 
     def release_unconfirmed(self, handle: TransferHandle) -> bool:
-        """End a file that is only waiting to be replayed into a silent uplink.
+        """End a file that is only being repeated with nobody confirming it.
 
-        It finishes as sent-unconfirmed, freeing its place for a file that has
-        not gone out yet; the caller may send it again later under the same ID.
+        It finishes as sent-unconfirmed. That frees the place of a file waiting
+        to be replayed into a silent uplink (the caller may send it again later
+        under the same ID), and ends repeated open-loop passes at once.
         """
         with self.cv:
-            if (
-                handle.done.is_set()
-                or not handle.primary_done.is_set()
-                or not handle.automatic_open_loop
-                or handle.repeat_cursor > 0
-            ):
+            if handle.done.is_set() or not handle.primary_done.is_set() or handle.feedback_active:
                 return False
+            if handle.automatic_open_loop and handle.repeat_cursor > 0:
+                return False  # let a replay pass that has started finish
             handle.released = True
             handle.repeat_cancel_event.set()
             self.cv.notify_all()
@@ -1048,6 +1050,16 @@ class SenderSession:
             now >= h.next_repeat_s and (limit <= 0 or h.outage_repeat_passes < limit)
         )
 
+    def _open_loop_repeats(self, h: TransferHandle) -> bool:
+        """Whether a file sent with feedback off has another pass to come."""
+        limit = self.config.open_loop_passes
+        return (
+            not h.feedback_active
+            and not h.automatic_open_loop
+            and h.manifest.total_chunks > 0
+            and (h.repeat_cursor > 0 or limit == 0 or 1 + h.repeat_passes < limit)
+        )
+
     def _replay_exhausted(self, h: TransferHandle, now: float) -> bool:
         # A prolonged outage would otherwise retain and replay a file forever.
         limit = self.config.uplink_max_repeat_passes
@@ -1122,6 +1134,7 @@ class SenderSession:
                         open_loop = not h.feedback_active and not h.automatic_open_loop
                         if self._replay_exhausted(h, now) or (
                             open_loop
+                            and not self._open_loop_repeats(h)
                             and (
                                 not self.config.auto_feedback_discovery
                                 or now - h.primary_finished_s >= self.config.feedback_wait_s
@@ -1132,6 +1145,7 @@ class SenderSession:
                             continue
                         if (h.confirmation_until_s and now >= h.confirmation_until_s) or (
                             not h.automatic_open_loop
+                            and not self._open_loop_repeats(h)
                             and now - h.last_activity_s >= self.config.transfer_silence_timeout_s
                         ):
                             self._finish(h, "incomplete")
@@ -1160,14 +1174,24 @@ class SenderSession:
                 ) or max(pending, key=lambda h: h.priority, default=None)
                 # Otherwise highest priority first; equal priorities keep submission order.
                 repeating = False
-                if primary is None and self.uplink.repeat_due(now):
+                if primary is None:
+                    outage = self.uplink.repeat_due(now)
                     replay = [
                         h
                         for h in self.live.values()
-                        if h.automatic_open_loop
-                        and not h.stop_repairs
-                        and h.manifest.total_chunks > 0
-                        and self._replay_ready(h, now)
+                        if h.manifest.total_chunks > 0
+                        and (
+                            (
+                                outage
+                                and h.automatic_open_loop
+                                and not h.stop_repairs
+                                and self._replay_ready(h, now)
+                            )
+                            or (
+                                self._open_loop_repeats(h)
+                                and (h.repeat_cursor > 0 or now >= h.next_repeat_s)
+                            )
+                        )
                     ]
                     primary = (
                         self._repeat_context
@@ -1201,6 +1225,9 @@ class SenderSession:
                     self._metadata(primary, now)
                     if not primary.feedback_active and not primary.automatic_open_loop:
                         self._open_loop_tail(primary)
+                        primary.next_repeat_s = (
+                            time.monotonic() + self.config.open_loop_pass_interval_s
+                        )
                     self.cv.notify_all()
                     continue
                 ready = [
@@ -1330,7 +1357,7 @@ class SenderSession:
                         else:
                             request.next_chunk = following
                 elif repeating:
-                    if h.repeat_cursor == 0:
+                    if h.repeat_cursor == 0 and h.automatic_open_loop:
                         h.next_repeat_s = h.last_activity_s + self.config.uplink_repeat_after_s
                     h.repeated_chunks += 1
                     h.repeat_cursor += 1
@@ -1338,7 +1365,12 @@ class SenderSession:
                     if h.repeat_cursor >= h.manifest.total_chunks:
                         h.repeat_cursor = 0
                         h.repeat_passes += 1
-                        h.outage_repeat_passes += 1
+                        if h.automatic_open_loop:
+                            h.outage_repeat_passes += 1
+                        else:
+                            h.next_repeat_s = (
+                                h.last_activity_s + self.config.open_loop_pass_interval_s
+                            )
                 else:
                     h.cursor += 1
                     h.primary_chunks += int(not dropped)

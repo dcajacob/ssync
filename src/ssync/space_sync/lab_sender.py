@@ -50,6 +50,8 @@ def run(config: Any) -> int:
         uplink_recovery_hold_s=config.uplink_recovery_hold_s,
         # Lab cycles hold files across long outages; trial timeouts bound replay.
         uplink_max_repeat_passes=0,
+        # Open-loop trials repeat until the supervisor reports the payload received.
+        open_loop_passes=0 if getattr(config, "open_loop_repeat", True) else 1,
     )
     pacer = LabPacer(config.root, config.down, config.rate_bps, lambda: stopped)
     feedback_mode = LabFeedback(config.root, config.effective_feedback)
@@ -99,6 +101,7 @@ def _serve_trials(
 
     trials: dict[int, dict[str, Any]] = {}
     cancelled_trials: set[int] = set()
+    received_trials: set[int] = set()
     current: int | None = None
     interrupted = False  # the session refused work because it is closing
     with opened as session:
@@ -116,6 +119,12 @@ def _serve_trials(
                             trials[trial]["cancelled"] = True
                         for handle in trials.get(trial, {}).get("handles", []):
                             session.cancel_transfer(handle)
+                        path.unlink()
+                        continue
+                    if command.get("action") == "received":
+                        received_trials.add(trial)
+                        if len(received_trials) > 128:
+                            received_trials.remove(min(received_trials))
                         path.unlink()
                         continue
                     if current is not None:
@@ -202,6 +211,11 @@ def _serve_trials(
                         current = None
             for trial, state in list(trials.items()):
                 handles = state["handles"]
+                # A cycle carries its files over to the next contact itself.
+                if trial in received_trials or state["source"].get("cycle"):
+                    for h in handles:
+                        if not (h.done.is_set() or h.feedback_active or h.automatic_open_loop):
+                            session.release_unconfirmed(h)
                 if (trial == current or not all(h.done.is_set() for h in handles)) and not stopped:
                     continue
                 if stopped:
@@ -268,6 +282,7 @@ def _serve_trials(
                 )
                 del trials[trial]
                 cancelled_trials.discard(trial)
+                received_trials.discard(trial)
                 session.reap()
             _write_json(
                 root / "sender-state.json",

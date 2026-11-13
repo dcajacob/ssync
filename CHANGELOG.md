@@ -36,6 +36,11 @@
   slot is held by a file waiting to be replayed, the one held longest ends as
   sent-unconfirmed so the next file can go out; it is repeated later under the
   same transfer ID.
+- For testing, an open-loop send can repeat: `--open-loop-passes N` (0 repeats
+  until interrupted) sends each file again under the same transfer ID. In the lab
+  an open-loop trial now repeats until the receiver has the whole payload or the
+  trial times out (`--no-open-loop-repeat` restores one pass); cycles are
+  unchanged. The default outside the lab is still one pass.
 - A digest the caller already has is reused for any checksum type, not only
   SHA-256.
 - Repeat unconfirmed outbox files: on a one-way link a node sends each file up

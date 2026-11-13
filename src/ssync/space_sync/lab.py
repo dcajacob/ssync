@@ -97,6 +97,9 @@ class LabConfig:
     # Run each side as a node endpoint (one port, beacons, requests, uplink);
     # otherwise the separate sender and receiver workers, for comparison.
     nodes: bool = True
+    # With feedback off, repeat a trial's files until the receiver has them all
+    # (the trial timeout still applies); otherwise one pass.
+    open_loop_repeat: bool = True
 
     @property
     def node_mode(self) -> bool:
@@ -167,7 +170,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--down-netem", help="Override forward netem options, quoted as one argument"
     )
     parser.add_argument("--up-netem", help="Override return netem options, quoted as one argument")
-    parser.add_argument("--no-feedback", action="store_true", help="Send one open-loop pass")
+    parser.add_argument(
+        "--no-feedback",
+        action="store_true",
+        help="Send open-loop, repeating until the receiver has the file",
+    )
+    parser.add_argument(
+        "--open-loop-repeat",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "With feedback off, repeat each trial until the receiver has the whole "
+            "payload or the trial times out; --no-open-loop-repeat sends one pass"
+        ),
+    )
     parser.add_argument(
         "--timeout",
         type=float,
@@ -1329,6 +1345,18 @@ def _supervise(config: LabConfig) -> int:
                     else {}
                 )
                 for number, state in list(inflight.items()):
+                    if (
+                        config.open_loop_repeat
+                        and not live.effective_feedback
+                        and not state.get("received")
+                        and receiver_payload_ready(root, state["source"], number)
+                    ):
+                        # Nothing tells an open-loop sender the payload arrived.
+                        state["received"] = True
+                        _write_json(
+                            root / "sender-requests" / f"received-{number:06d}.json",
+                            {"action": "received", "trial": number},
+                        )
                     if config.timeout == 0:
                         state["timeout"] = max(
                             state["timeout"], _trial_timeout(config, state["source"], live.down)
@@ -1827,6 +1855,7 @@ def run_lab(args: argparse.Namespace) -> int:
             args.uplink_repeat_after_s,
             args.uplink_recovery_hold_s,
             args.nodes,
+            args.open_loop_repeat,
         )
         _write_json(root / "config.json", dataclasses.asdict(config))
         print(

@@ -339,8 +339,13 @@ not measured radio channels. `leo_nominal` includes 10 ms / 25 ms forward/return
 jitter and 0.01% / 0.03% corruption in addition to packet loss; all are shown in
 the dashboard.
 `open_loop_harsh` disables feedback and repairs at both endpoints, including
-receiver beacons. Each manual trial sends one pass with bounded tail redundancy;
-loss can leave the file incomplete. A cycle continues the same transfer on later passes. `leo_harsh` uses the same impairments with feedback enabled.
+receiver beacons. Each manual trial repeats its files, under the same transfer
+IDs, until the receiver has the whole payload or the trial times out: the
+supervisor sees the received files and tells the sender to stop, since nothing
+on the link can. Start the lab with `--no-open-loop-repeat` to send one pass with
+bounded tail redundancy instead; loss can then leave the file incomplete. A cycle
+sends one pass per contact and continues the same transfer on later passes. The
+`--no-streaming-repairs` comparison sender also sends one pass. `leo_harsh` uses the same impairments with feedback enabled.
 Applying either profile changes protocol mode during an active transfer without
 restarting the workers. Clean and LEO profiles restore feedback unless the lab
 was started with `--no-feedback`, which overrides every profile.
@@ -407,9 +412,10 @@ ssync lab --headless --profile clean --no-feedback --size-mib 1
 
 `--headless` starts one transfer automatically, verifies the destination, and
 cleans up. It does not need tmux, Textual, or a desktop terminal. `--no-feedback` sends
-one open-loop pass. Its sender outcome remains `sent_unconfirmed`; the separate
-lab result can verify local receiver bytes. Loss may leave an incomplete file,
-which correctly fails the lab check. Set a timeout large enough for the payload,
+open-loop and repeats until the receiver has the payload. Its sender outcome
+remains `sent_unconfirmed`; the separate lab result verifies the receiver's
+bytes. With `--no-open-loop-repeat` it sends one pass, and loss may leave an
+incomplete file, which correctly fails the lab check. Set a timeout large enough for the payload,
 pacing, and intended outages. The default automatic limit (`--timeout 0`) is at
 least 180 seconds, with additional time for larger files or slower links. It
 allows twice the estimated paced transmission duration plus 60 seconds for

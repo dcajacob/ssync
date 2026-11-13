@@ -200,6 +200,27 @@ def test_real_netem_loss_repairs_and_verifies_bytes(
     _assert_cleaned(root)
 
 
+def test_open_loop_trial_repeats_until_the_receiver_has_the_file(
+    rootless_networks: None, tmp_path: Path
+) -> None:
+    root = tmp_path / "open-loop-repeat"
+    process = subprocess.run(
+        _command(root, "--profile", "open_loop_harsh", "--timeout", "0"),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    result = json.loads((root / "result-001.json").read_text())
+    assert process.returncode == 0 and result["success"] and not result["timed_out"]
+    assert result["source_sha256"] == result["received_sha256"]
+    # Nothing came back over the link: the file was completed by repeated passes.
+    assert result["sender"]["outcome"] == "sent_unconfirmed"
+    assert result["sender"]["repaired_chunks"] == 0
+    assert result["sender"]["repeated_chunks"] > 0
+    assert not json.loads((root / "receiver-mode.json").read_text())["feedback"]
+    _assert_cleaned(root)
+
+
 @pytest.mark.parametrize("streaming", [True, False])
 @pytest.mark.parametrize("feedback", [True, False])
 def test_harsh_profile_handles_send_queue_pressure(
@@ -212,6 +233,8 @@ def test_harsh_profile_handles_send_queue_pressure(
     args = ["--profile", "leo_harsh" if feedback else "open_loop_harsh", "--timeout", "0"]
     if not streaming:
         args.append("--no-streaming-repairs")
+    if not feedback:
+        args.append("--no-open-loop-repeat")  # one pass, which this link defeats
     process = subprocess.run(_command(root, *args), capture_output=True, text=True, timeout=45)
     result = json.loads((root / "result-001.json").read_text())
     assert not result["timed_out"]
@@ -1243,6 +1266,11 @@ def test_persistent_sender_reports_missing_source_and_accepts_next_trial(tmp_pat
                 lab._write_json(tmp_path / f"trial-{trial:03d}-source.json", {"path": str(path)})
                 lab._write_json(
                     commands / f"send-{trial:06d}.json", {"action": "send", "trial": trial}
+                )
+                # An open-loop trial repeats until it is told the payload arrived.
+                lab._write_json(
+                    commands / f"received-{trial:06d}.json",
+                    {"action": "received", "trial": trial},
                 )
                 result = tmp_path / f"sender-{trial:03d}.json"
                 deadline = time.monotonic() + 5

@@ -196,6 +196,10 @@ Open-loop directory sync repeats the file set for ten rounds by default. Use
 `--open-loop-max-rounds 1` for one pass or `0` for continuous sending. A local
 `.ssync-open-loop-state.json` tracks ordering/retransmission counts. Repetition
 improves the chance of delivery but cannot prove the receiver got the bytes.
+For testing, `ssync send --no-feedback --open-loop-passes N` sends each file `N`
+times under one transfer ID (`0` repeats until interrupted), so a receiver can
+complete a file from several lossy passes.
+
 Sync excludes its configured state file and its temporary write file from payload
 selection, including when the source is the current directory.
 

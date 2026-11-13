@@ -613,6 +613,15 @@ def _add_streaming_args(
             help="Full replays of an unconfirmed file per uplink outage (0 means no limit)",
         )
         parser.add_argument(
+            "--open-loop-passes",
+            type=int,
+            default=1,
+            help=(
+                "For testing: with feedback off, send each file this many times "
+                "(0 repeats until interrupted). Default: 1"
+            ),
+        )
+        parser.add_argument(
             "--repair-policy",
             choices=("priority", "weighted"),
             default=g("repair_policy", "priority"),
@@ -1354,6 +1363,7 @@ def _run_sender(args: argparse.Namespace) -> int:
             uplink_repeat_after_s=getattr(args, "uplink_repeat_after_s", 30.0),
             uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
             uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
+            open_loop_passes=getattr(args, "open_loop_passes", 1),
             checksum_type=checksum_type_named(getattr(args, "checksum_type", "sha256")),
             hash_while_sending=not getattr(args, "hash_first", False),
             chunk_size=args.chunk_size,
@@ -1711,6 +1721,7 @@ def _run_sync(args: argparse.Namespace) -> int:
             uplink_repeat_after_s=getattr(args, "uplink_repeat_after_s", 30.0),
             uplink_recovery_hold_s=getattr(args, "uplink_recovery_hold_s", 2.0),
             uplink_max_repeat_passes=getattr(args, "uplink_max_repeat_passes", 3),
+            open_loop_passes=getattr(args, "open_loop_passes", 1),
             checksum_type=checksum_type_named(getattr(args, "checksum_type", "sha256")),
             hash_while_sending=not getattr(args, "hash_first", False),
             chunk_size=args.chunk_size,
