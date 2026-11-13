@@ -2,6 +2,10 @@
 
 ## Unreleased — announcement-readiness candidate
 
+- Shorten the README to an overview and move its detail into a documentation
+  set under `docs/` (getting started, installation, nodes, sending, outcomes,
+  recovery, development). The same pages build as a Sphinx site, with a
+  `.readthedocs.yaml` for Read the Docs.
 - Wire format version 2 (version 1 is rejected): add a REQUEST frame with
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA

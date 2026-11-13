@@ -46,7 +46,7 @@ filesystem before operational use.
 
 `ssync node run` is meant to run under a supervisor, the way `rsync --daemon`
 runs under its distribution's systemd unit. Files for both are in
-[`packaging/`](../packaging):
+[`packaging/`](https://github.com/dcajacob/ssync/tree/master/packaging):
 
 | File | Install as |
 |---|---|
