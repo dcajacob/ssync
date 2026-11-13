@@ -66,6 +66,13 @@ Count packets:
 tcpdump -nn -r ./ssync-loopback.pcap 2>/dev/null | wc -l
 ```
 
+Decode the frames by name (frame type, transfer ID, chunk index, missing
+ranges) with the Wireshark dissector; see [Decoding captures with Wireshark](wireshark.md):
+
+```bash
+tshark -X lua_script:tools/wireshark/ssync.lua -r ./ssync-loopback.pcap
+```
+
 Direction hints:
 
 ```bash

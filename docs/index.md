@@ -33,6 +33,7 @@ deployment
 local-lab
 traffic-emulation
 tcpdump-debugging
+wireshark
 development
 ```
 
