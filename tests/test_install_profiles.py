@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -39,11 +40,9 @@ def _run_without_site_packages(
     ("entrypoint", "args"),
     [
         ("main", ["--help"]),
-        ("main", ["send", "--help"]),
-        ("main", ["receive", "--help"]),
-        ("main", ["server", "--help"]),
-        ("main", ["ssyncd", "--help"]),
+        ("main", ["term", "--help"]),
         ("main", ["monitor", "--help"]),
+        ("main", ["bench", "--help"]),
         ("ssyncd_main", ["--help"]),
     ],
 )
@@ -55,14 +54,15 @@ def test_cli_help_without_third_party_packages(
     assert "usage:" in result.stdout
 
 
-def test_space_sync_dry_run_without_third_party_packages(tmp_path: Path) -> None:
-    source = tmp_path / "payload.bin"
-    source.write_bytes(b"space payload")
-    result = _run_without_site_packages(
-        tmp_path, "main", ["--dry-run", str(source), "127.0.0.1:payload.bin"]
-    )
+def test_node_settings_print_without_third_party_packages(tmp_path: Path) -> None:
+    result = _run_without_site_packages(tmp_path, "main", ["config"])
     assert result.returncode == 0, result.stderr
-    assert "would_send=1" in result.stdout
+    settings = json.loads(result.stdout)
+    # With nothing configured: both directories, under the default root, and
+    # the peer may browse the outbox.
+    for name in ("inbox", "outbox"):
+        assert settings[name] == str(tmp_path / "ssync" / name)
+    assert settings["allow_browse"] is True and settings["allow_delete"] is True
 
 
 def test_monitor_without_textual_reports_ground_extra(tmp_path: Path) -> None:
@@ -79,7 +79,7 @@ def test_monitor_without_textual_reports_ground_extra(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("ipc_path", [None, Path("custom.sock")])
 def test_ground_monitor_dispatch(
-    monkeypatch: pytest.MonkeyPatch, ipc_path: Path | None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ipc_path: Path | None
 ) -> None:
     from ssync.space_sync import monitor
 
@@ -96,7 +96,10 @@ def test_ground_monitor_dispatch(
         return 0
 
     monkeypatch.setattr(monitor, "run_monitor_tui", fake_monitor)
-    args = cli._build_parser().parse_args(["monitor", "--refresh-interval-s", "0.2"])
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))  # no node of this user's is found
+    args = cli.build_monitor_parser().parse_args(
+        ["--output-dir", "received", "--refresh-interval-s", "0.2"]
+    )
     args.monitor_ipc_socket = ipc_path
     assert cli._run_monitor(args) == 0
 
@@ -110,13 +113,13 @@ def test_ground_monitor_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> N
         "ssync.space_sync.monitor",
         SimpleNamespace(run_monitor_tui=interrupted_monitor),
     )
-    args = cli._build_parser().parse_args(["monitor"])
+    args = cli.build_monitor_parser().parse_args([])
     assert cli._run_monitor(args) == 0
 
 
 def test_monitor_does_not_hide_unrelated_import_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "ssync.space_sync.monitor", None)
-    args = cli._build_parser().parse_args(["monitor"])
+    args = cli.build_monitor_parser().parse_args([])
     with pytest.raises(ModuleNotFoundError) as exc_info:
         cli._run_monitor(args)
     assert exc_info.value.name == "ssync.space_sync.monitor"

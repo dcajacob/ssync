@@ -18,7 +18,7 @@ After=network-online.target
 # The node reports READY once its port and control socket are open.
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/bin/ssync node run --config /etc/ssync/node.toml
+ExecStart=/usr/local/bin/ssyncd --config /etc/ssync/node.toml
 User=ssync
 Group=ssync
 UMask=0027

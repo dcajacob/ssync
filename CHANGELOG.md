@@ -2,6 +2,38 @@
 
 ## Unreleased — announcement-readiness candidate
 
+- One command set built on nodes. `ssyncd` is now the node (it replaces the
+  receive-only daemon and `ssync node run`), and `ssync` is its client:
+  `ssync FILE :DIR/` sends, `ssync :PATH DEST` gets, `ssync :PATH` lists,
+  `--remove-source` takes, `--rm` deletes, and `ssync` alone (or `ssync term`)
+  opens an ftp-style prompt; `ssync -c "COMMAND"` runs one prompt command. A
+  leading colon marks the peer's side.
+- `ssync` transfers take `--include` and `--exclude` patterns and `-n`
+  (`--dry-run`), and `-r` gets a directory from the peer as well as sending
+  one. A trailing slash on a source directory means its contents, as in rsync.
+- A node needs only `--peer`: `inbox/` and `outbox/` are created under
+  `~/ssync` (`--root`, `$SSYNC_ROOT`), so one node's outbox flows to the other's
+  inbox. The outbox is also what the peer browses: `--allow-browse` and
+  `--allow-delete` (both on) say what it may do there. `--incoming` is now
+  `--inbox`, and the peer's port defaults to 9000. There is no separate export
+  directory.
+- `--allow-anywhere` (off by default) makes absolute paths work, as in
+  `ssync :/var/log/syslog .` and `ssync patch.bin :/opt/app/`, reaching any
+  file the peer's node can read or write. Both nodes must allow it. A file
+  sent to an absolute path is verified in the inbox and then moved into place.
+- DELETE and TAKE requests now work. A take removes the file only after the
+  requester has confirmed its copy and only if the file has not changed. A node
+  refuses both with `--no-allow-delete`.
+- Removed: `ssync send`, `ssync receive`, `ssync server`, the receive-only
+  `ssyncd`, the `ssync SRC host:path` sync and its `[send]`, `[receive]`,
+  `[sync]` and `[server]` config sections, and the fault-injection options
+  (use the lab's netem link). Config files now have `[node]`, `[monitor]` and
+  `[global]`. Scripts that drove the removed commands are gone, as is the
+  traffic-emulation guide the lab replaced.
+- Shorten the README to an overview and move its detail into a documentation
+  set under `docs/` (getting started, installation, nodes, sending, outcomes,
+  recovery, development). The same pages build as a Sphinx site, with a
+  `.readthedocs.yaml` for Read the Docs.
 - Wire format version 2 (version 1 is rejected): add a REQUEST frame with
   request tokens and result codes, and name the checksum algorithm and digest
   size in METADATA. File-info queries now use REQUEST instead of a METADATA
@@ -31,7 +63,7 @@
   When the monitor's live-update socket cannot be opened it says why in the
   header, takes over a socket a dead monitor left behind, and picks the socket
   up when another monitor closes. A socket path too long for a Unix socket is
-  named as such by the monitor, the receiver's log and `ssync node run`.
+  named as such by the monitor, the receiver's log and `ssyncd`.
 - Listings no longer starve behind file data. A listing reply always goes ahead
   of files (one asked for "now" also goes ahead of an automatic refresh), where
   an automatic refresh used to queue behind every file already being sent and

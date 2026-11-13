@@ -16,7 +16,7 @@ dependencies = []
 
 [project.urls]
 Repository = "https://github.com/dcajacob/ssync"
-Documentation = "https://github.com/dcajacob/ssync/blob/master/README.md"
+Documentation = "https://github.com/dcajacob/ssync/blob/master/docs/index.md"
 Issues = "https://github.com/dcajacob/ssync/issues"
 
 [project.optional-dependencies]

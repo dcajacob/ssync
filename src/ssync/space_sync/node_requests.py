@@ -50,7 +50,14 @@ LOGGER = logging.getLogger(__name__)
 
 # Operations answered by the endpoint; FILE_INFO is answered by the receiver.
 ENDPOINT_OPERATIONS = frozenset(
-    {RequestOp.LIST, RequestOp.GET, RequestOp.CANCEL, RequestOp.QUEUE_INFO}
+    {
+        RequestOp.LIST,
+        RequestOp.GET,
+        RequestOp.CANCEL,
+        RequestOp.QUEUE_INFO,
+        RequestOp.DELETE,
+        RequestOp.TAKE,
+    }
 )
 _REPLY_KINDS = {
     RequestOp.LIST: ContentKind.DIRECTORY_LISTING,
@@ -203,6 +210,25 @@ class RequestClient:
         flags = int(RequestFlag.NOW) if now else 0
         self.ask(RequestOp.GET, fields, flags=flags, timeout=timeout)
 
+    def take(
+        self,
+        path: str,
+        *,
+        now: bool = False,
+        save_as: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        """Ask for a file that the peer removes once this node has confirmed it."""
+        fields = {int(RequestField.PATH): path.encode("utf-8")}
+        if save_as:
+            fields[int(RequestField.SAVE_AS)] = save_as.encode("utf-8")
+        flags = int(RequestFlag.NOW) if now else 0
+        self.ask(RequestOp.TAKE, fields, flags=flags, timeout=timeout)
+
+    def delete(self, path: str, *, timeout: float = 10.0) -> None:
+        """Ask the peer to remove a file from its export."""
+        self.ask(RequestOp.DELETE, {int(RequestField.PATH): path.encode("utf-8")}, timeout=timeout)
+
     def cancel(
         self, *, path: str | None = None, transfer_id: bytes | None = None, timeout: float = 10.0
     ) -> None:
@@ -232,9 +258,20 @@ def _parse_lines(content: bytes) -> list[dict[str, Any]]:
 class RequestServer:
     """Answers the peer's LIST, GET, CANCEL and QUEUE_INFO requests."""
 
-    def __init__(self, endpoint: Endpoint, export_dir: Path | None) -> None:
+    def __init__(
+        self,
+        endpoint: Endpoint,
+        export_dir: Path | None,
+        *,
+        allow_delete: bool = False,
+        allow_anywhere: bool = False,
+    ) -> None:
         self.endpoint = endpoint
         self.export_dir = export_dir.resolve() if export_dir is not None else None
+        # Whether the peer may remove files from the export (DELETE and TAKE).
+        self.allow_delete = allow_delete
+        # Whether a path starting with a slash may name any file on this machine.
+        self.allow_anywhere = allow_anywhere
         self._served: OrderedDict[bytes, ResultCode] = OrderedDict()
         self._lock = threading.Lock()
         self._now_priority = itertools.count(1)
@@ -286,7 +323,10 @@ class RequestServer:
             return ResultCode.ACCEPTED, lambda: self._send_queue_info(
                 request.token, addr, _now(request)
             )
-        if self.export_dir is None:
+        absolute = _text(request, RequestField.PATH).startswith("/")
+        if absolute and not self.allow_anywhere:
+            return ResultCode.NOT_PERMITTED, None
+        if self.export_dir is None and not absolute:
             return ResultCode.NOT_SUPPORTED, None
         if op == RequestOp.LIST:
             target = self._export_path(_text(request, RequestField.PATH), directory=True)
@@ -297,23 +337,51 @@ class RequestServer:
             return ResultCode.ACCEPTED, lambda: self._send_listing(
                 request.token, addr, target, recursive, pattern, _now(request)
             )
-        # GET
+        # GET, TAKE and DELETE name one file in the export.
         path = _text(request, RequestField.PATH)
         if not path:
             return ResultCode.BAD_REQUEST, None
+        if op in {RequestOp.DELETE, RequestOp.TAKE} and not self.allow_delete:
+            return ResultCode.NOT_PERMITTED, None
         source = self._export_path(path, directory=False)
         if source is None:
             return ResultCode.NOT_FOUND, None
-        remote = "/".join(payload_parts(_text(request, RequestField.SAVE_AS) or path))
+        if op == RequestOp.DELETE:
+            try:
+                source.unlink()
+            except FileNotFoundError:
+                return ResultCode.NOT_FOUND, None
+            except OSError:
+                LOGGER.warning("could not delete %s", source, exc_info=True)
+                return ResultCode.NOT_PERMITTED, None
+            LOGGER.info("deleted %s at the peer's request", source)
+            return ResultCode.ACCEPTED, None
+        remote = "/".join(
+            payload_parts(
+                _text(request, RequestField.SAVE_AS) or (source.name if absolute else path)
+            )
+        )
         if source.stat().st_size > self.endpoint.sender.config.max_live_bytes:
             return ResultCode.TOO_LARGE, None
         now = bool(request.flags & RequestFlag.NOW)
+        take = op == RequestOp.TAKE
         return ResultCode.ACCEPTED, lambda: self._send_file(
-            request.token, addr, source, remote, now
+            request.token, addr, source, remote, now, take=take
         )
 
     def _export_path(self, relative: str, *, directory: bool) -> Path | None:
-        """A path inside the export directory, reached without following links."""
+        """A path inside the export directory, reached without following links.
+
+        A path starting with a slash is anywhere on this machine instead; the
+        caller has checked that this node allows that.
+        """
+        if relative.startswith("/"):
+            anywhere = Path(os.path.normpath(relative))
+            try:
+                mode = os.lstat(anywhere).st_mode
+            except OSError:
+                return None
+            return anywhere if (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)) else None
         assert self.export_dir is not None
         try:
             parts = payload_parts(relative) if relative else ()
@@ -335,7 +403,8 @@ class RequestServer:
         return current if (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)) else None
 
     def _listing(self, target: Path, recursive: bool, pattern: str | None) -> bytes:
-        assert self.export_dir is not None
+        # Paths outside the export are listed in full, with their leading slash.
+        inside = self.export_dir is not None and target.is_relative_to(self.export_dir)
         lines: list[str] = []
         for root, dirs, files in os.walk(target, followlinks=False):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".ssync"))
@@ -349,7 +418,11 @@ class RequestServer:
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     continue
-                relative = full.relative_to(self.export_dir).as_posix()
+                relative = (
+                    full.relative_to(self.export_dir).as_posix()  # type: ignore[arg-type]
+                    if inside
+                    else full.as_posix()
+                )
                 if pattern and not fnmatch.fnmatch(relative, pattern):
                     continue
                 entry = {"path": relative, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
@@ -421,21 +494,57 @@ class RequestServer:
         threading.Thread(target=cleanup, name="ssync-reply-cleanup", daemon=True).start()
 
     def _send_file(
-        self, token: bytes, addr: tuple[str, int], source: Path, remote: str, now: bool
+        self,
+        token: bytes,
+        addr: tuple[str, int],
+        source: Path,
+        remote: str,
+        now: bool,
+        *,
+        take: bool = False,
     ) -> None:
         session = self.endpoint.session_for(addr)
         priority = next(self._now_priority) if now else 0
+        version = os.lstat(source)
         live = session.find_live(remote)
         if live is not None:
             if now:
                 session.prioritize(live, priority)  # already going: just move it up
+        else:
+            live = session.submit(
+                source,
+                remote_name=remote,
+                metadata={int(MetadataType.IN_REPLY_TO): token},
+                priority=priority,
+            )
+        if take:
+            threading.Thread(
+                target=self._remove_once_confirmed,
+                args=(live, source, version),
+                name="ssync-take",
+                daemon=True,
+            ).start()
+
+    @staticmethod
+    def _remove_once_confirmed(handle: Any, source: Path, version: os.stat_result) -> None:
+        """A taken file goes only after the requester has verified its copy."""
+        if not handle.wait().completed:
+            LOGGER.info("take of %s not confirmed; the file stays", source)
             return
-        session.submit(
-            source,
-            remote_name=remote,
-            metadata={int(MetadataType.IN_REPLY_TO): token},
-            priority=priority,
-        )
+        try:
+            current = os.lstat(source)
+            same = (current.st_ino, current.st_size, current.st_mtime_ns) == (
+                version.st_ino,
+                version.st_size,
+                version.st_mtime_ns,
+            )
+            if same:
+                source.unlink()
+                LOGGER.info("removed %s after the peer took it", source)
+            else:
+                LOGGER.info("%s changed while it was taken; the file stays", source)
+        except OSError:
+            LOGGER.warning("could not remove taken file %s", source, exc_info=True)
 
     def _cancel(self, request: Request, addr: tuple[str, int]) -> ResultCode:
         session = self.endpoint.session_if_open(addr)

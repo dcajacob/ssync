@@ -109,11 +109,11 @@ def test_config_file_accepts_checksum_type(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
     config = tmp_path / ".ssync.toml"
-    config.write_text('[send]\nchecksum_type = "crc32"\n')
-    assert load_cli_config_defaults("send")["checksum_type"] == "crc32"
-    config.write_text('[send]\nchecksum_type = "md5"\n')
+    config.write_text('[node]\nchecksum_type = "crc32"\n')
+    assert load_cli_config_defaults("node")["checksum_type"] == "crc32"
+    config.write_text('[node]\nchecksum_type = "md5"\n')
     with pytest.raises(ValueError, match="checksum_type"):
-        load_cli_config_defaults("send")
+        load_cli_config_defaults("node")
 
 
 def test_session_hashes_while_sending_and_sends_the_digest_at_eof(tmp_path: Path) -> None:

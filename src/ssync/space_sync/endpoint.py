@@ -10,6 +10,8 @@ share one node ID, so a peer sees one node whichever way a file is moving.
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import socket
 import threading
 import time
@@ -33,7 +35,14 @@ from .receiver import SpaceSyncReceiver
 from .repair_window import RepairLink
 from .sender import SpaceSyncSender
 from .sender_session import SenderSession
-from .types import FrameType, NodeCapability, ReceiverConfig, ResultCode, StatusKind
+from .types import (
+    FrameType,
+    MetadataType,
+    NodeCapability,
+    ReceiverConfig,
+    ResultCode,
+    StatusKind,
+)
 
 LOGGER = logging.getLogger(__name__)
 _IDLE_TICK_S = 0.05
@@ -52,6 +61,8 @@ class Endpoint:
         peer: tuple[str, int] | None = None,
         peer_lock: bool = True,
         export_dir: Path | None = None,
+        allow_delete: bool = False,
+        allow_anywhere: bool = False,
         auto_list: bool = False,
         auto_list_interval_s: float = 60.0,
         on_peer_listing: Callable[[list[dict[str, Any]]], None] | None = None,
@@ -85,6 +96,10 @@ class Endpoint:
         if peer is not None:
             self.set_peer(*peer)
         self.export_dir = export_dir
+        self.allow_delete = allow_delete
+        # Absolute paths: the peer may read any file this node can, and have
+        # files it sends moved to any path this node can write.
+        self.allow_anywhere = allow_anywhere
         self.requests = RequestClient(self)
         self._server: RequestServer | None = None
         self.auto_list = auto_list
@@ -144,11 +159,17 @@ class Endpoint:
                 self.receiver.control_sent = self._control_sent
                 self.receiver.reply_expected = self.requests.expects
                 self.receiver.reply_received = self.requests.deliver
+                self.receiver.placed = self._place
             if self.export_dir is not None:
                 self.sender.extra_capabilities |= NodeCapability.SERVES_REQUESTS
                 if self.receiver is not None:
                     self.receiver.extra_capabilities |= NodeCapability.SERVES_REQUESTS
-            self._server = RequestServer(self, self.export_dir)
+            self._server = RequestServer(
+                self,
+                self.export_dir,
+                allow_delete=self.allow_delete,
+                allow_anywhere=self.allow_anywhere,
+            )
         except BaseException:
             sock.close()
             raise
@@ -319,6 +340,18 @@ class Endpoint:
             if session is not None:
                 session.handle_datagram(raw, addr)
             self._heard_beacon(frame.payload, addr)
+        if (
+            frame.frame_type == FrameType.METADATA
+            and self.receiver is not None
+            and not self.allow_anywhere
+        ):
+            # A file bound for an absolute path here needs this node's permission.
+            bound = try_decode_manifest(frame.payload)
+            if bound is not None and int(MetadataType.DESTINATION) in bound.metadata:
+                self.send_control(
+                    encode_request_result(bound.transfer_id, ResultCode.NOT_PERMITTED), addr
+                )
+                return
         if self.receiver is not None:
             self.receiver.handle_datagram(raw, addr)
         elif frame.frame_type == FrameType.METADATA:
@@ -328,6 +361,28 @@ class Endpoint:
                 self.send_control(
                     encode_request_result(manifest.transfer_id, ResultCode.NOT_PERMITTED), addr
                 )
+
+    def _place(self, manifest: Any, arrived: Path) -> None:
+        """Move a finished file to the absolute path its sender asked for."""
+        raw = manifest.metadata.get(int(MetadataType.DESTINATION))
+        if raw is None or not self.allow_anywhere:
+            return
+        destination = Path(raw.decode("utf-8"))
+        if not destination.is_absolute():
+            raise ValueError(f"destination {destination} is not absolute")
+        if raw.endswith(b"/") or destination.is_dir():
+            destination = destination / arrived.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # Copy beside the destination first, so it appears there complete.
+        partial = destination.with_name(f".{destination.name}.ssync-part")
+        shutil.copy2(arrived, partial)
+        os.replace(partial, destination)
+        arrived.unlink()
+        try:
+            arrived.parent.rmdir()  # its one-file holding directory
+        except OSError:
+            pass
+        LOGGER.info("placed %s at the peer's request", destination)
 
     def _handle_request(self, payload: bytes, raw: bytes, addr: tuple[str, int]) -> None:
         try:

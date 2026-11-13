@@ -1,166 +1,49 @@
-# Optional ssync configuration. Copy to .ssync.toml to activate.
-#
-# ssync loads config from ~/.config/ssync/config.toml, ~/.ssync.toml, then
-# ./.ssync.toml. Later files override earlier files.
+# Optional ssync configuration. Copy to ~/.config/ssync/config.toml,
+# ~/.ssync.toml or ./.ssync.toml to use it; later files override earlier ones,
+# and command-line options override them all. A service names one file with
+# `ssyncd --config FILE` instead (see packaging/node.example.toml).
 
 [global]
-# Omitted by default so SSYNC_LOG_LEVEL can still control logging.
-# log_level = "WARNING"
+# log_level = "INFO"
 
-[send]
-streaming_repairs = true
-# On a feedback link, retain/replay files after prolonged uplink loss.
-adaptive_feedback = true
-uplink_loss_timeout_s = 5.0
-uplink_repeat_after_s = 30.0
-uplink_recovery_hold_s = 2.0
-uplink_max_repeat_passes = 3 # Replays per file per outage; 0 means no limit
-repair_policy = "priority"
-repair_share = 0.10 # Used only by the weighted policy
-dest_host = "127.0.0.1"
-dest_port = 9000
-chunk_size = 1200
-manifest_repeats = 3
-# Omitted by default to preserve automatic feedback discovery.
-# feedback = true
-feedback_wait_s = 5.0
-max_repair_rounds = 32
-max_feedback_idle_timeouts = 2
-drop_every_nth_data = 0
-drop_rate = 0.0
-inter_packet_delay_s = 0.0
-max_data_rate_bps = 0
-midstream_repair_max_rounds_per_poll = 1
-midstream_repair_max_chunks_per_poll = 512
-repair_duplicate_suppression_s = 1.0
-repair_queue_max_pending_requests = 1024
-repair_worker_max_chunks_per_burst = 256
-initial_pass_repair_max_chunks_per_burst = 16
-repair_worker_poll_interval_s = 0.01
-beacon_interval_s = 1.0
-periodic_metadata_interval_s = 10.0
-periodic_metadata_every_n_chunks = 0
-revisit_incomplete_passes = 0
-revisit_max_rounds_per_pass = 8
-primary_feedback_max_rounds = 0
-primary_feedback_max_seconds = 0.0
-json_output = false
+# The node, `ssyncd`.
+[node]
+# The node at the other end of the link: HOST or HOST:PORT (port 9000).
+peer = "192.0.2.10"
+# bind_host = "0.0.0.0"
+# bind_port = 9000
 
-[receive]
-streaming_repairs = true
-bind_host = "127.0.0.1"
-bind_port = 9000
-output_dir = "./received"
-# Omitted by default; when unset, ssync derives the socket path from output_dir.
-# monitor_ipc_socket = "./received/.ssync-monitor.sock"
-feedback = false
-keep_part_files_on_complete = false
-status_repeat = 3
-periodic_repair_request_s = 0.5
-periodic_repair_min_seen_chunks = 32
-max_repair_chunks_per_request = 256
-adaptive_leading_hole_boost = true
-leading_hole_start_threshold_chunks = 512
-leading_hole_min_span_chunks = 2048
-leading_hole_boost_multiplier = 4
-leading_hole_max_repair_chunks_per_request = 2048
-repair_request_cooldown_s = 0.2
-# Initial fallback; measured delay and jitter adapt subsequent pipelined retries.
-repair_request_inflight_timeout_s = 1.5
-adaptive_repair_timeout = true
-transfer_inactivity_timeout_s = 10.0
-socket_rcvbuf_bytes = 8388608
-journal_flush_interval_s = 0.5
-beacon_interval_s = 1.0
-forward_stream_quiet_s = 0.5
-pre_metadata_max_pending_bytes = 8388608
-pre_metadata_max_pending_bytes_per_transfer = 524288
-pre_metadata_max_pending_transfers = 128
-pre_metadata_ttl_s = 30.0
+# The node's two directories default to inbox/ and outbox/ under the root
+# (~/ssync, or $SSYNC_ROOT). Each can be put elsewhere, or set to false.
+# root = "/var/lib/ssync"
+# inbox = "/data/uplink"       # files from the peer land here
+# outbox = "/data/downlink"    # everything here is sent to the peer
+# outbox_prefix = ""           # directory in the peer's inbox for outbox files
 
-[sync]
-streaming_repairs = true
-# On a feedback link, retain/replay files after prolonged uplink loss.
-adaptive_feedback = true
-uplink_loss_timeout_s = 5.0
-uplink_repeat_after_s = 30.0
-uplink_recovery_hold_s = 2.0
-uplink_max_repeat_passes = 3 # Replays per file per outage; 0 means no limit
-repair_policy = "priority"
-repair_share = 0.10 # Used only by the weighted policy
-destinations = []
-recursive = false
-dry_run = false
-verbose = 0
-include = []
-exclude = []
-delete = false
-skip_unchanged = false
-checksum = false
-dest_port = 9000
-chunk_size = 1200
-manifest_repeats = 3
-# Omitted by default to preserve automatic feedback discovery.
-# feedback = true
-feedback_wait_s = 5.0
-max_repair_rounds = 32
-max_feedback_idle_timeouts = 2
-drop_every_nth_data = 0
-drop_rate = 0.0
-inter_packet_delay_s = 0.0
-max_data_rate_bps = 0
-midstream_repair_max_rounds_per_poll = 1
-midstream_repair_max_chunks_per_poll = 512
-repair_duplicate_suppression_s = 1.0
-repair_queue_max_pending_requests = 1024
-repair_worker_max_chunks_per_burst = 256
-initial_pass_repair_max_chunks_per_burst = 16
-repair_worker_poll_interval_s = 0.01
-beacon_interval_s = 1.0
-periodic_metadata_interval_s = 10.0
-periodic_metadata_every_n_chunks = 0
-revisit_incomplete_passes = 0
-revisit_max_rounds_per_pass = 8
-primary_feedback_max_rounds = 0
-primary_feedback_max_seconds = 0.0
-state_file = ".ssync-open-loop-state.json"
-open_loop_max_rounds = 10
-json_output = false
+# What the peer may do. There is no authentication, so these trust the link.
+# allow_browse = true          # list the outbox and get files from it
+# allow_delete = true          # also delete and take those files
+# allow_anywhere = false       # absolute paths anywhere; both nodes must allow it
 
-[server]
-streaming_repairs = true
-bind_host = "127.0.0.1"
-bind_port = 9000
-root_dir = "./received"
-# Omitted by default; when unset, ssync derives the socket path from root_dir.
-# monitor_ipc_socket = "./received/.ssync-monitor.sock"
-feedback = true
-keep_part_files_on_complete = false
-status_repeat = 3
-periodic_repair_request_s = 0.5
-periodic_repair_min_seen_chunks = 32
-max_repair_chunks_per_request = 256
-adaptive_leading_hole_boost = true
-leading_hole_start_threshold_chunks = 512
-leading_hole_min_span_chunks = 2048
-leading_hole_boost_multiplier = 4
-leading_hole_max_repair_chunks_per_request = 2048
-repair_request_cooldown_s = 0.2
-# Initial fallback; measured delay and jitter adapt subsequent pipelined retries.
-repair_request_inflight_timeout_s = 1.5
-adaptive_repair_timeout = true
-transfer_inactivity_timeout_s = 10.0
-socket_rcvbuf_bytes = 8388608
-journal_flush_interval_s = 0.5
-beacon_interval_s = 1.0
-forward_stream_quiet_s = 0.5
-pre_metadata_max_pending_bytes = 8388608
-pre_metadata_max_pending_bytes_per_transfer = 524288
-pre_metadata_max_pending_transfers = 128
-pre_metadata_ttl_s = 30.0
+# Pace file data to the link, in bits per second; 0 sends as fast as possible.
+# max_data_rate_bps = 0
+# File bytes per packet; 1200 fits a 1500-byte MTU.
+# chunk_size = 1200
+# checksum_type = "sha256"     # or "crc32", "none"
+# hash_first = false
 
+# With nobody confirming (a one-way link), send each outbox file this many
+# times, this far apart. 0 passes: until confirmed.
+# open_loop_passes = 10
+# pass_interval_s = 30.0
+# Give up repairing a file after this many requests; 0: never.
+# max_repair_rounds = 0
+
+# auto_list = true             # fetch the peer's listing when the link is two-way
+# control_group = "ssync"      # let this group use the `ssync` client
+
+# `ssync monitor`.
 [monitor]
-output_dir = "./received"
-refresh_interval_s = 0.5
-# Omitted by default; when unset, ssync derives the socket path from output_dir.
-# monitor_ipc_socket = "./received/.ssync-monitor.sock"
+# output_dir = "/var/lib/ssync/inbox"
+# node_port = 9000
+# refresh_interval_s = 0.5

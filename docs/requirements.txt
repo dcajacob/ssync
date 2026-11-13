@@ -1,0 +1,4 @@
+# Documentation site only; the transport itself has no runtime dependencies.
+sphinx>=8.2
+myst-parser>=4.0
+furo>=2025.7.19

@@ -1,15 +1,15 @@
 # Experimental deployment
 
-Run as an unprivileged dedicated user with a receiver root owned by that user
-and mode 0700. Other local users must not be able to replace/rename directories
-in that tree. Choose a root containing only ssync-managed payloads. Use an
-access-controlled network or authenticated encapsulation; source-IP matching and
-transfer IDs are not authentication.
+Run the node as an unprivileged dedicated user, with a root directory owned by
+that user and mode 0700. Other local users must not be able to replace or rename
+directories in that tree. Use an access-controlled network or authenticated
+encapsulation; source-address matching and transfer IDs are not authentication.
+The peer can read the outbox and, unless `allow_delete = false`, delete files in
+it. Leave `allow_anywhere` off unless the link is trusted as far as a shell.
 
-`ssyncd` binds 127.0.0.1 by default. Specify `--bind-host` for an intended private
-interface. Senders use separate ephemeral sockets for outgoing DATA and incoming
-replies; receivers may also use an ephemeral reply-source socket. Firewall and
-capture rules must include both directions rather than only port 9000.
+`ssyncd` binds every interface by default; set `--bind-host` to the intended
+private interface. A node uses one UDP port (9000 by default) for both
+directions, so firewall rules need that port open both ways between the peers.
 
 Start with `--chunk-size 1200` and an explicit `--max-data-rate-bps` appropriate
 to the dedicated link. Packet size is payload plus 32 bytes of SSYNC overhead,
@@ -17,11 +17,10 @@ plus UDP/IP/encapsulation overhead. Avoid fragmentation. The rate cap counts DAT
 payload bytes, including repairs, rather than exact physical-link utilization.
 There is no congestion controller; shared/public networks are outside this scope.
 
-Set maximum file size, active transfers, aggregate staging bytes, and incomplete
-retention for the workload. These do not limit published files or debug retained
-parts; use operating-system disk quotas and monitor free space. Set retention
-longer than the intended interval between contacts. Maintain a backup for
-important data; a successful incoming transfer replaces an existing final file.
+The inbox has built-in limits on file size, active transfers and staging bytes
+(see [Recovery and limits](recovery.md)). They do not limit published files; use
+operating-system disk quotas and monitor free space. Keep a backup of important
+data: a successful incoming transfer replaces an existing file of the same name.
 
 The receiver obtains an exclusive root lock and fails startup if the port or
 root is already owned. Supervisors should restart on nonzero exit and capture
@@ -44,9 +43,9 @@ filesystem before operational use.
 
 ## Running a node as a service
 
-`ssync node run` is meant to run under a supervisor, the way `rsync --daemon`
+`ssyncd` is meant to run under a supervisor, the way `rsync --daemon`
 runs under its distribution's systemd unit. Files for both are in
-[`packaging/`](../packaging):
+[`packaging/`](https://github.com/dcajacob/ssync/tree/master/packaging):
 
 | File | Install as |
 |---|---|
@@ -79,8 +78,8 @@ sudo install -m 0644 packaging/systemd/ssync-node.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now ssync-node
 ```
 
-`ExecStart` assumes `/usr/local/bin/ssync`; change it if ssync is installed in a
-virtual environment. `ssync node run --config FILE` reads only that file, so the
+`ExecStart` assumes `/usr/local/bin/ssyncd`; change it if ssync is installed in a
+virtual environment. `ssyncd --config FILE` reads only that file, so the
 service does not pick up a user's `~/.ssync.toml`.
 
 What the units do:
@@ -94,14 +93,14 @@ What the units do:
   (`RestartPreventExitStatus=2`). A stop on request exits 0. The supervisord
   program uses the same codes (`exitcodes=0,2`, `autorestart=unexpected`).
 - **Where it can write:** `ProtectSystem=strict` leaves only `/var/lib/ssync`
-  (`StateDirectory=`) and `/run/ssync` writable. Put `incoming`, `outbox` and
-  `export` under `/var/lib/ssync`, or add `ReadWritePaths=` for each directory
+  (`StateDirectory=`) and `/run/ssync` writable. The example config sets
+  `root = "/var/lib/ssync"`, which puts `inbox` and `outbox` there, or add `ReadWritePaths=` for each directory
   elsewhere.
 - **Logs:** the node logs to standard error, which goes to the journal
   (`journalctl -u ssync-node`) or supervisord's log file.
 
-The control socket is `/run/ssync/node-PORT.sock`. Client commands look there
-when the user has no node of their own, so on the service host `ssync node
+The control socket is `/run/ssync/node-PORT.sock`. The `ssync` command looks
+there when the user has no node of their own, so on the service host `ssync -c
 status` works for root and for members of `control_group` (the example config
 sets it to `ssync`; add operators with `usermod -aG ssync NAME`). Without
 `control_group`, only the `ssync` user can use the socket.

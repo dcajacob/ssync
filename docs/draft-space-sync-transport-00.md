@@ -156,15 +156,24 @@ not permission to publish unknown or unverified data.
 | 3 | GET | PATH, SAVE_AS; flag NOW | ACCEPTED, then the file | implemented |
 | 4 | CANCEL | TRANSFER_ID or PATH | STATUS kind 2 | implemented |
 | 5 | QUEUE_INFO | none | ACCEPTED, then a listing transfer | implemented |
-| 6 | DELETE | PATH | NOT_SUPPORTED | reserved |
-| 7 | TAKE | PATH | NOT_SUPPORTED | reserved |
+| 6 | DELETE | PATH | STATUS kind 2 | implemented |
+| 7 | TAKE | PATH, SAVE_AS; flag NOW | ACCEPTED, then the file | implemented |
 
 Field tags: PATH=1 (UTF-8), INCLUDE_CHECKSUM=2 (first byte nonzero means yes),
 RECURSIVE=3, PATTERN=4, SAVE_AS=5, TRANSFER_ID=6.
 
 Every decodable request gets an answer under its token: the operation's
-answer, or a STATUS kind 2 result. Unknown and reserved operations are
-answered NOT_SUPPORTED, so an old peer is distinguishable from a lost request.
+answer, or a STATUS kind 2 result. Unknown operations are answered
+NOT_SUPPORTED, so an old peer is distinguishable from a lost request.
+
+DELETE removes one regular file inside the responder's export; the answer is
+ACCEPTED once it is gone. TAKE is a GET after which the responder removes the
+file, but only once the requester's receiver has confirmed it complete and
+only if the file has not changed meanwhile; an unconfirmed take leaves the file
+in place. A responder configured not to allow removal answers both
+NOT_PERMITTED. Neither operation acts on directories, on paths outside the
+export, or through symbolic links. The protocol has no authentication, so these
+operations rely on the link itself being trusted.
 Undecodable requests are discarded and counted. Answers go to the request's
 source address.
 
@@ -179,11 +188,25 @@ FILE_INFO obeys the same payload path boundary as writes; a path outside it is
 reported as not existing. A checksum query runs on a bounded worker so hashing
 does not block DATA reception; when that queue is full the answer is BUSY.
 
-LIST and GET are served only from a node's export directory, which is off by
-default; without one they are answered NOT_SUPPORTED. Paths are relative to it,
-`..` and `.ssync` names are rejected, and no path component may be a symbolic
-link; anything else is NOT_FOUND. A GET for a file over the sender's limits is
-TOO_LARGE.
+LIST, GET, TAKE and DELETE are served from a node's export directory (in the
+reference node, its outbox); a node without one answers NOT_SUPPORTED. Paths
+are relative to it, `..` and `.ssync` names are rejected, and no path component
+may be a symbolic link; anything else is NOT_FOUND. A GET for a file over the
+sender's limits is TOO_LARGE.
+
+A PATH beginning with `/` is absolute on the responder instead. A responder
+that does not permit absolute paths answers NOT_PERMITTED; one that does
+serves any regular file or directory it can read, and lists such a directory
+with full paths. A GET or TAKE of an absolute path is saved under the file's
+own name unless SAVE_AS says otherwise.
+
+A sender may ask for a file to be placed at an absolute path on the receiver
+with the METADATA field DESTINATION (type 10, UTF-8; a trailing `/` means "in
+this directory, under the file's own name"). A receiver that does not permit
+that answers the transfer with a STATUS kind 2 result NOT_PERMITTED and ignores
+it. One that does receives and verifies the file as usual, then moves it to
+the destination, creating missing directories. The reference node requires its
+own permission before asking for either, so both ends must enable it.
 
 A listing is JSON lines, one object per regular file, sorted by path:
 `{"path": ..., "size": ..., "mtime_ns": ...}`. A queue listing has one object
@@ -329,8 +352,8 @@ address for the node whichever way a file moves, and a sender on an endpoint
 omits the reply-port TLV. When the node's outgoing DATA to a peer is rate
 capped, each control frame the node sends that peer is charged to the same
 budget: control goes at once, later DATA waits, and the link stays within its
-cap. Standalone senders and receivers, as used by `ssync send` and `ssyncd`
-today, keep separate sockets and the reply-port TLV.
+cap. A sender or receiver used on its own, outside a node, keeps separate
+sockets and the reply-port TLV.
 
 ## Transfer lifecycle and outcomes
 

@@ -1,188 +1,59 @@
 # Configuration reference
 
-CLI arguments override TOML. Config files load from `~/.config/ssync/config.toml`, `~/.ssync.toml`, then `./.ssync.toml`. The example file is opt-in. These are effective built-in defaults; use `ssync config COMMAND` to inspect local overrides.
+Settings come from, in rising order of precedence:
 
-## [send]
+1. built-in defaults;
+2. `~/.config/ssync/config.toml`, then `~/.ssync.toml`, then `./.ssync.toml`;
+3. command-line options.
 
-| Option | Default |
-|---|---|
-| `beacon_interval_s` | `1.0` |
-| `chunk_size` | `1200` |
-| `dest_host` | `"127.0.0.1"` |
-| `dest_port` | `9000` |
-| `drop_every_nth_data` | `0` |
-| `drop_rate` | `0.0` |
-| `feedback` | `null` |
-| `feedback_wait_s` | `2.0` |
-| `initial_pass_repair_max_chunks_per_burst` | `16` |
-| `inter_packet_delay_s` | `0.0` |
-| `json_output` | `false` |
-| `log_level` | `"WARNING"` |
-| `manifest_repeats` | `null` |
-| `max_data_rate_bps` | `0` |
-| `max_feedback_idle_timeouts` | `2` |
-| `max_repair_rounds` | `32` |
-| `midstream_repair_max_chunks_per_poll` | `512` |
-| `midstream_repair_max_rounds_per_poll` | `1` |
-| `periodic_metadata_every_n_chunks` | `0` |
-| `periodic_metadata_interval_s` | `10.0` |
-| `primary_feedback_max_rounds` | `0` |
-| `primary_feedback_max_seconds` | `0.0` |
-| `repair_duplicate_suppression_s` | `0.2` |
-| `repair_queue_max_pending_requests` | `1024` |
-| `repair_worker_max_chunks_per_burst` | `256` |
-| `repair_worker_poll_interval_s` | `0.01` |
-| `revisit_incomplete_passes` | `2` |
-| `revisit_max_rounds_per_pass` | `8` |
+A service names exactly one file instead: `ssyncd --config /etc/ssync/node.toml`
+reads only that file. `ssync config` prints the node's effective settings.
+Unknown sections and keys are errors, so a typo is not silently ignored.
 
-## [receive]
-
-| Option | Default |
-|---|---|
-| `adaptive_leading_hole_boost` | `true` |
-| `beacon_interval_s` | `1.0` |
-| `bind_host` | `"127.0.0.1"` |
-| `bind_port` | `9000` |
-| `feedback` | `false` |
-| `forward_stream_quiet_s` | `0.5` |
-| `incomplete_retention_s` | `86400.0` |
-| `journal_flush_interval_s` | `0.5` |
-| `keep_part_files_on_complete` | `false` |
-| `leading_hole_boost_multiplier` | `4` |
-| `leading_hole_max_repair_chunks_per_request` | `2048` |
-| `leading_hole_min_span_chunks` | `2048` |
-| `leading_hole_start_threshold_chunks` | `512` |
-| `log_level` | `"WARNING"` |
-| `max_active_allocation_bytes` | `34359738368` |
-| `max_active_transfers` | `64` |
-| `max_file_size_bytes` | `8589934592` |
-| `max_repair_chunks_per_request` | `256` |
-| `monitor_ipc_socket` | `null` |
-| `output_dir` | `"received"` |
-| `periodic_repair_min_seen_chunks` | `32` |
-| `periodic_repair_request_s` | `0.5` |
-| `pre_metadata_max_pending_bytes` | `8388608` |
-| `pre_metadata_max_pending_bytes_per_transfer` | `524288` |
-| `pre_metadata_max_pending_transfers` | `128` |
-| `pre_metadata_ttl_s` | `30.0` |
-| `repair_request_cooldown_s` | `0.2` |
-| `repair_request_inflight_timeout_s` | `1.5` |
-| `socket_rcvbuf_bytes` | `8388608` |
-| `status_repeat` | `3` |
-| `transfer_inactivity_timeout_s` | `10.0` |
-
-## [sync]
-
-| Option | Default |
-|---|---|
-| `beacon_interval_s` | `1.0` |
-| `checksum` | `false` |
-| `chunk_size` | `1200` |
-| `delete` | `false` |
-| `dest_port` | `9000` |
-| `destinations` | `[]` |
-| `drop_every_nth_data` | `0` |
-| `drop_rate` | `0.0` |
-| `dry_run` | `false` |
-| `exclude` | `[]` |
-| `feedback` | `null` |
-| `feedback_wait_s` | `2.0` |
-| `include` | `[]` |
-| `initial_pass_repair_max_chunks_per_burst` | `16` |
-| `inter_packet_delay_s` | `0.0` |
-| `json_output` | `false` |
-| `log_level` | `"WARNING"` |
-| `manifest_repeats` | `null` |
-| `max_data_rate_bps` | `0` |
-| `max_feedback_idle_timeouts` | `2` |
-| `max_repair_rounds` | `32` |
-| `midstream_repair_max_chunks_per_poll` | `512` |
-| `midstream_repair_max_rounds_per_poll` | `1` |
-| `open_loop_max_rounds` | `10` |
-| `periodic_metadata_every_n_chunks` | `0` |
-| `periodic_metadata_interval_s` | `10.0` |
-| `primary_feedback_max_rounds` | `64` |
-| `primary_feedback_max_seconds` | `8.0` |
-| `recursive` | `false` |
-| `repair_duplicate_suppression_s` | `0.2` |
-| `repair_queue_max_pending_requests` | `1024` |
-| `repair_worker_max_chunks_per_burst` | `256` |
-| `repair_worker_poll_interval_s` | `0.01` |
-| `revisit_incomplete_passes` | `2` |
-| `revisit_max_rounds_per_pass` | `8` |
-| `skip_unchanged` | `false` |
-| `state_file` | `".ssync-open-loop-state.json"` |
-| `verbose` | `0` |
-
-## [server]
-
-| Option | Default |
-|---|---|
-| `adaptive_leading_hole_boost` | `true` |
-| `beacon_interval_s` | `1.0` |
-| `bind_host` | `"127.0.0.1"` |
-| `bind_port` | `9000` |
-| `feedback` | `true` |
-| `forward_stream_quiet_s` | `0.5` |
-| `incomplete_retention_s` | `86400.0` |
-| `journal_flush_interval_s` | `0.5` |
-| `keep_part_files_on_complete` | `false` |
-| `leading_hole_boost_multiplier` | `4` |
-| `leading_hole_max_repair_chunks_per_request` | `2048` |
-| `leading_hole_min_span_chunks` | `2048` |
-| `leading_hole_start_threshold_chunks` | `512` |
-| `log_level` | `"WARNING"` |
-| `max_active_allocation_bytes` | `34359738368` |
-| `max_active_transfers` | `64` |
-| `max_file_size_bytes` | `8589934592` |
-| `max_repair_chunks_per_request` | `256` |
-| `monitor_ipc_socket` | `null` |
-| `periodic_repair_min_seen_chunks` | `32` |
-| `periodic_repair_request_s` | `0.5` |
-| `pre_metadata_max_pending_bytes` | `8388608` |
-| `pre_metadata_max_pending_bytes_per_transfer` | `524288` |
-| `pre_metadata_max_pending_transfers` | `128` |
-| `pre_metadata_ttl_s` | `30.0` |
-| `repair_request_cooldown_s` | `0.2` |
-| `repair_request_inflight_timeout_s` | `1.5` |
-| `root_dir` | `"received"` |
-| `socket_rcvbuf_bytes` | `8388608` |
-| `status_repeat` | `3` |
-| `transfer_inactivity_timeout_s` | `10.0` |
+See [`ssync.example.toml`](https://github.com/dcajacob/ssync/blob/master/ssync.example.toml)
+for a commented starting point.
 
 ## [node]
 
-Settings for `ssync node run`; client commands use `bind_port` (or
-`control_socket`) to find the node.
+The node, `ssyncd`. Each key is also a command-line option
+(`max_data_rate_bps` is `--max-data-rate-bps`).
 
-| Option | Default |
-|---|---|
-| `peer` | required, `"HOST:PORT"` |
-| `bind_host` | `"0.0.0.0"` |
-| `bind_port` | `9000` |
-| `incoming` | none: the node accepts no files |
-| `export` | none: LIST and GET are refused |
-| `outbox` | none: no standing job |
-| `outbox_prefix` | `""` |
-| `open_loop_passes` | `10` (0: until confirmed) |
-| `max_repair_rounds` | `0` (no limit: repair while the peer asks) |
-| `pass_interval_s` | `30.0` |
-| `max_data_rate_bps` | `0` |
-| `chunk_size` | `1200` |
-| `checksum_type` | `"sha256"` |
-| `hash_first` | `false` |
-| `auto_list` | `true` |
-| `control_socket` | `$XDG_RUNTIME_DIR/ssync/node-PORT.sock` |
+| Key | Default | Meaning |
+|---|---|---|
+| `peer` | none (required) | The node at the other end: `HOST` or `HOST:PORT` |
+| `bind_host` | `"0.0.0.0"` | Address to listen on |
+| `bind_port` | `9000` | UDP port, used in both directions |
+| `root` | `~/ssync`, or `$SSYNC_ROOT` | Directory holding the two below |
+| `inbox` | `ROOT/inbox` | Files from the peer land here; `false` to refuse them |
+| `outbox` | `ROOT/outbox` | Every file here is sent to the peer; `false` for none |
+| `outbox_prefix` | `""` | Directory in the peer's inbox for outbox files |
+| `allow_browse` | `true` | Whether the peer may list the outbox and get files from it |
+| `allow_delete` | `true` | Whether the peer may also delete and take those files |
+| `allow_anywhere` | `false` | Whether absolute paths work; both nodes must allow it |
+| `max_data_rate_bps` | `0` | Cap on file data sent, in bits per second; 0 is no cap |
+| `chunk_size` | `1200` | File bytes per packet |
+| `checksum_type` | `"sha256"` | Or `"crc32"`, `"none"` |
+| `hash_first` | `false` | Hash each file before sending rather than while sending |
+| `open_loop_passes` | `10` | Times to send an outbox file nobody confirms; 0 is until confirmed |
+| `pass_interval_s` | `30.0` | Wait between those passes |
+| `max_repair_rounds` | `0` | Give up repairing a file after this many requests; 0 is never |
+| `auto_list` | `true` | Fetch the peer's listing once the link is two-way |
+| `control_socket` | per user and port | Where the `ssync` client reaches the node |
+| `control_group` | none | Group allowed to use the control socket besides its owner |
 
 ## [monitor]
 
-| Option | Default |
-|---|---|
-| `log_level` | `"WARNING"` |
-| `monitor_ipc_socket` | `null` |
-| `output_dir` | `"received"` |
-| `refresh_interval_s` | `0.5` |
-| `node_port` | `null` |
-| `control_socket` | `null` |
+`ssync monitor`.
 
-Receiver file, active-transfer, allocation, and retention limits must be positive. Sender chunk size is 1–65475 bytes, but must also fit the actual path MTU. Feedback waits and metadata repeats must be positive. A DATA rate cap of zero means unpaced; choose explicit pacing for the link.
+| Key | Default | Meaning |
+|---|---|---|
+| `output_dir` | `~/ssync/inbox` | The node's inbox |
+| `node_port` | `9000` when a node is running there | The node to show and act on the peer's files |
+| `control_socket` | from `node_port` | The node's control socket |
+| `refresh_interval_s` | `0.5` | Refresh interval |
+
+## [global]
+
+| Key | Default | Meaning |
+|---|---|---|
+| `log_level` | `"INFO"` for the node | `CRITICAL`, `ERROR`, `WARNING`, `INFO` or `DEBUG` |
