@@ -43,6 +43,7 @@ local metadata_tags = {
     [7] = "CONTENT_KIND",
     [8] = "BLOCK_CHUNKS",
     [9] = "BLOCK_CRCS",
+    [10] = "DESTINATION",
 }
 local request_ops = {
     [1] = "FILE_INFO",
@@ -130,6 +131,7 @@ local f = {
     md_tag = ProtoField.uint8("ssync.metadata.tag", "Tag", base.DEC, metadata_tags),
     md_mission_tag = ProtoField.bytes("ssync.metadata.mission_tag", "Mission tag"),
     md_user_note = ProtoField.bytes("ssync.metadata.user_note", "User note"),
+    md_destination = ProtoField.string("ssync.metadata.destination", "Destination path"),
     md_mtime_ns = ProtoField.uint64(
         "ssync.metadata.source_mtime_ns", "Source mtime (ns since epoch)", base.DEC
     ),
@@ -343,6 +345,9 @@ local function decode_metadata_tlv(tag, value, len, tree)
             return '"' .. note .. '"'
         end
         return hex(value)
+    elseif tag == 10 then
+        tree:add(f.md_destination, value)
+        return '"' .. value:string() .. '"'
     elseif tag == 3 and len == 8 then
         tree:add(f.md_mtime_ns, value)
         local ns = value:uint64()
