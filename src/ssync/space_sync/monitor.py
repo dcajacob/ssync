@@ -1023,7 +1023,7 @@ class MonitorApp(App[int]):
 
     def action_get_now(self) -> None:
         if self.control_socket is None:
-            self._message("Get needs a node: start the monitor with --node-port", "yellow")
+            self._message("Get needs a running node (ssyncd)", "yellow")
             return
         table = self.query_one("#peer-files", DataTable)
         if not self.peer_files or table.cursor_row < 0:
@@ -1036,7 +1036,7 @@ class MonitorApp(App[int]):
 
     def action_cancel_incoming(self) -> None:
         if self.control_socket is None:
-            self._message("Cancel needs a node: start the monitor with --node-port", "yellow")
+            self._message("Cancel needs a running node (ssyncd)", "yellow")
             return
         if not self.snapshots:
             self._message("No incoming file selected", "yellow")

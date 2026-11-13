@@ -26,7 +26,7 @@ receiver is stopped. No legacy root-level clear marker is consumed.
 
 ## Limits
 
-Only one receiver can own a root. The defaults are:
+Only one node can own an inbox. The defaults are:
 
 | Limit | Default |
 |---|---|
@@ -35,11 +35,8 @@ Only one receiver can own a root. The defaults are:
 | Total active staging | 32 GiB |
 | Incomplete transfer kept without activity | 24 hours |
 
-Set the corresponding `--max-*` and `--incomplete-retention-s` options for your
-contact schedule. Published files are not covered by the staging quotas; you
-manage total disk capacity and retention. `--keep-part-files-on-complete` keeps
-debug hard links and can consume storage; do not modify those files
-independently.
+These are fixed defaults for a node. Published files are not covered by the
+staging quotas; you manage total disk capacity and retention.
 
 ## Clearing the receiver from the monitor
 

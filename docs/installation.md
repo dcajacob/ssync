@@ -9,7 +9,7 @@ python3 -m pip install '.[space]'   # no third-party runtime dependencies
 python3 -m pip install '.[ground]'  # adds Textual for the monitor
 ```
 
-Both profiles include `ssync` and `ssyncd` and can send and receive. A plain
+Both profiles include `ssyncd` (the node) and `ssync` (its client). A plain
 install is minimal, like `space`. Running the monitor without Textual reports how
 to install the ground extra.
 

@@ -2,6 +2,26 @@
 
 ## Unreleased — announcement-readiness candidate
 
+- One command set built on nodes. `ssyncd` is now the node (it replaces the
+  receive-only daemon and `ssync node run`), and `ssync` is its client:
+  `ssync FILE :DIR/` sends, `ssync :PATH DEST` gets, `ssync :PATH` lists,
+  `--remove-source` takes, `--rm` deletes, and `ssync` alone (or `ssync term`)
+  opens an ftp-style prompt; `ssync -c "COMMAND"` runs one prompt command. A
+  leading colon marks the peer's side.
+- A node needs only `--peer`: `inbox/`, `outbox/` and `export/` are created
+  under `~/ssync` (`--root`, `$SSYNC_ROOT`) and all three are on, so one node's
+  outbox flows to the other's inbox. Each can be moved or switched off
+  (`--no-export`). `--incoming` is now `--inbox`, and the peer's port defaults
+  to 9000.
+- DELETE and TAKE requests now work. A take removes the file only after the
+  requester has confirmed its copy and only if the file has not changed. A node
+  refuses both with `--no-allow-delete`.
+- Removed: `ssync send`, `ssync receive`, `ssync server`, the receive-only
+  `ssyncd`, the `ssync SRC host:path` sync and its `[send]`, `[receive]`,
+  `[sync]` and `[server]` config sections, and the fault-injection options
+  (use the lab's netem link). Config files now have `[node]`, `[monitor]` and
+  `[global]`. Scripts that drove the removed commands are gone, as is the
+  traffic-emulation guide the lab replaced.
 - Shorten the README to an overview and move its detail into a documentation
   set under `docs/` (getting started, installation, nodes, sending, outcomes,
   recovery, development). The same pages build as a Sphinx site, with a

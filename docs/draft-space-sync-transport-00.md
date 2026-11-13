@@ -156,15 +156,24 @@ not permission to publish unknown or unverified data.
 | 3 | GET | PATH, SAVE_AS; flag NOW | ACCEPTED, then the file | implemented |
 | 4 | CANCEL | TRANSFER_ID or PATH | STATUS kind 2 | implemented |
 | 5 | QUEUE_INFO | none | ACCEPTED, then a listing transfer | implemented |
-| 6 | DELETE | PATH | NOT_SUPPORTED | reserved |
-| 7 | TAKE | PATH | NOT_SUPPORTED | reserved |
+| 6 | DELETE | PATH | STATUS kind 2 | implemented |
+| 7 | TAKE | PATH, SAVE_AS; flag NOW | ACCEPTED, then the file | implemented |
 
 Field tags: PATH=1 (UTF-8), INCLUDE_CHECKSUM=2 (first byte nonzero means yes),
 RECURSIVE=3, PATTERN=4, SAVE_AS=5, TRANSFER_ID=6.
 
 Every decodable request gets an answer under its token: the operation's
-answer, or a STATUS kind 2 result. Unknown and reserved operations are
-answered NOT_SUPPORTED, so an old peer is distinguishable from a lost request.
+answer, or a STATUS kind 2 result. Unknown operations are answered
+NOT_SUPPORTED, so an old peer is distinguishable from a lost request.
+
+DELETE removes one regular file inside the responder's export; the answer is
+ACCEPTED once it is gone. TAKE is a GET after which the responder removes the
+file, but only once the requester's receiver has confirmed it complete and
+only if the file has not changed meanwhile; an unconfirmed take leaves the file
+in place. A responder configured not to allow removal answers both
+NOT_PERMITTED. Neither operation acts on directories, on paths outside the
+export, or through symbolic links. The protocol has no authentication, so these
+operations rely on the link itself being trusted.
 Undecodable requests are discarded and counted. Answers go to the request's
 source address.
 
@@ -323,8 +332,8 @@ address for the node whichever way a file moves, and a sender on an endpoint
 omits the reply-port TLV. When the node's outgoing DATA to a peer is rate
 capped, each control frame the node sends that peer is charged to the same
 budget: control goes at once, later DATA waits, and the link stays within its
-cap. Standalone senders and receivers, as used by `ssync send` and `ssyncd`
-today, keep separate sockets and the reply-port TLV.
+cap. A sender or receiver used on its own, outside a node, keeps separate
+sockets and the reply-port TLV.
 
 ## Transfer lifecycle and outcomes
 

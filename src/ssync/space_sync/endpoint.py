@@ -52,6 +52,7 @@ class Endpoint:
         peer: tuple[str, int] | None = None,
         peer_lock: bool = True,
         export_dir: Path | None = None,
+        allow_delete: bool = False,
         auto_list: bool = False,
         auto_list_interval_s: float = 60.0,
         on_peer_listing: Callable[[list[dict[str, Any]]], None] | None = None,
@@ -85,6 +86,7 @@ class Endpoint:
         if peer is not None:
             self.set_peer(*peer)
         self.export_dir = export_dir
+        self.allow_delete = allow_delete
         self.requests = RequestClient(self)
         self._server: RequestServer | None = None
         self.auto_list = auto_list
@@ -148,7 +150,7 @@ class Endpoint:
                 self.sender.extra_capabilities |= NodeCapability.SERVES_REQUESTS
                 if self.receiver is not None:
                     self.receiver.extra_capabilities |= NodeCapability.SERVES_REQUESTS
-            self._server = RequestServer(self, self.export_dir)
+            self._server = RequestServer(self, self.export_dir, allow_delete=self.allow_delete)
         except BaseException:
             sock.close()
             raise

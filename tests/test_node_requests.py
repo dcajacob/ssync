@@ -163,11 +163,69 @@ def test_repeated_request_does_no_new_work(link: tuple[Endpoint, Endpoint]) -> N
 
 
 @pytest.mark.parametrize("op", [RequestOp.DELETE, RequestOp.TAKE])
-def test_reserved_operations_are_refused(link: tuple[Endpoint, Endpoint], op: RequestOp) -> None:
+def test_delete_and_take_are_refused_unless_the_node_allows_them(
+    link: tuple[Endpoint, Endpoint], export: Path, op: RequestOp
+) -> None:
     _, ground = link
     with pytest.raises(RequestRefused) as refused:
         ground.requests.ask(op, {int(RequestField.PATH): b"top.bin"})
-    assert refused.value.result == ResultCode.NOT_SUPPORTED
+    assert refused.value.result == ResultCode.NOT_PERMITTED
+    assert (export / "top.bin").exists()
+
+
+@pytest.fixture
+def deleting_link(tmp_path: Path, export: Path) -> Iterator[tuple[Endpoint, Endpoint]]:
+    """As ``link``, with a spacecraft that lets its peer delete and take."""
+    craft = make_node(tmp_path / "craft-in", export=export, max_data_rate_bps=8_000_000)
+    craft.allow_delete = True
+    with craft, make_node(tmp_path / "ground-in") as ground:
+        craft.set_peer("127.0.0.1", ground.bind_port)
+        ground.set_peer("127.0.0.1", craft.bind_port)
+        yield craft, ground
+
+
+def test_delete_removes_one_exported_file(
+    deleting_link: tuple[Endpoint, Endpoint], export: Path, tmp_path: Path
+) -> None:
+    _, ground = deleting_link
+    ground.requests.delete("logs/b.txt")
+    assert not (export / "logs" / "b.txt").exists()
+    assert (export / "logs" / "a.bin").exists()
+    # Nothing outside the export, no directories, and nothing that is not there.
+    for path in ("outside-link", "logs", "../export/top.bin", "missing.bin"):
+        with pytest.raises(RequestRefused) as refused:
+            ground.requests.delete(path)
+        assert refused.value.result in {ResultCode.NOT_FOUND, ResultCode.BAD_REQUEST}
+    assert (export / "logs").is_dir() and (export / "top.bin").exists() and tmp_path.exists()
+
+
+def test_take_removes_the_file_only_after_it_has_arrived(
+    deleting_link: tuple[Endpoint, Endpoint], export: Path
+) -> None:
+    _, ground = deleting_link
+    payload = (export / "logs" / "a.bin").read_bytes()
+    ground.requests.take("logs/a.bin")
+    wait_for(lambda: received(ground, "logs/a.bin").exists())
+    assert received(ground, "logs/a.bin").read_bytes() == payload
+    wait_for(lambda: not (export / "logs" / "a.bin").exists())
+
+
+@pytest.mark.parametrize("case", ["unconfirmed", "changed", "confirmed"])
+def test_a_taken_file_is_removed_only_when_confirmed_and_unchanged(
+    tmp_path: Path, case: str
+) -> None:
+    from types import SimpleNamespace
+
+    from ssync.space_sync.node_requests import RequestServer
+
+    source = tmp_path / "taken.bin"
+    source.write_bytes(b"first")
+    version = os.lstat(source)
+    if case == "changed":
+        source.write_bytes(b"written again while it was being sent")
+    handle = SimpleNamespace(wait=lambda: SimpleNamespace(completed=case != "unconfirmed"))
+    RequestServer._remove_once_confirmed(handle, source, version)
+    assert source.exists() == (case != "confirmed")
 
 
 def test_node_without_export_refuses_list_and_get(tmp_path: Path) -> None:

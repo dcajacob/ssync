@@ -257,7 +257,7 @@ the desktop terminal used when a new window or tabs are needed.
 
 ## Node mode
 
-By default each side of the lab runs as a node, as `ssync node run` would on a
+By default each side of the lab runs as a node, as `ssyncd` would on a
 real link: one UDP port per side for files in both directions, node beacons,
 and requests. The spacecraft (transmit namespace) exports the lab's payload
 cache (`payloads/`) and accepts uplinked files into `uplinked/`; the ground
@@ -454,42 +454,41 @@ Repeat trials and retain actual qdisc conditions alongside any performance resul
 
 ## Repeat on two laptops
 
-Install the same reviewed ssync revision on both computers. Use their normal
-LAN addresses, with the receiver on a private network reachable by the sender.
-The following commands use a 1200-byte chunk and a fixed 4 Mb/s sender cap,
-matching `ssync lab --rate-bps 4000000`. Replace `RECEIVER_LAN_IP` with the
-receiver's actual address.
+Install the same reviewed ssync revision on both computers, on a private
+network where each can reach the other. The commands below use a 1200-byte
+chunk and a 4 Mb/s cap, matching `ssync lab --rate-bps 4000000`. Replace the
+addresses with the laptops' own.
 
-On the receiving laptop:
+On laptop A:
 
 ```bash
-mkdir -m 700 -p laptop-test-received
-ssyncd --bind-host RECEIVER_LAN_IP --bind-port 9000 \
-  --root-dir ./laptop-test-received --log-level INFO
+ssyncd --peer LAPTOP_B_IP --bind-host LAPTOP_A_IP --root ./laptop-test \
+  --chunk-size 1200 --max-data-rate-bps 4000000
 ```
 
-In a second receiver terminal:
+On laptop B:
 
 ```bash
-ssync monitor --output-dir ./laptop-test-received
+ssyncd --peer LAPTOP_A_IP --bind-host LAPTOP_B_IP --root ./laptop-test \
+  --chunk-size 1200 --max-data-rate-bps 4000000
 ```
 
-On the sending laptop, use the same source bytes as a local trial:
+On laptop A, send the same source bytes as a local trial by putting them in the
+outbox:
 
 ```bash
-ssync send ./payload.bin --dest-host RECEIVER_LAN_IP --dest-port 9000 \
-  --feedback --chunk-size 1200 --max-data-rate-bps 4000000 \
-  --feedback-wait-s 3 --max-feedback-idle-timeouts 20 --max-repair-rounds 256 \
-  --json > laptop-sender.json
+cp ./payload.bin laptop-test/outbox/
 sha256sum payload.bin
+ssync -c status
 ```
 
-On the receiver, compare `sha256sum laptop-test-received/payload.bin`. Preserve
-the JSON result, revision, effective configuration, payload size, and network
-connection type for comparison. LAN transfers include the physical network's
-conditions; they do not automatically inherit local netem shaping. Feedback uses
-the sender's advertised ephemeral UDP port, so both directions must be allowed.
-Swapping laptop roles gives a useful check for machine-specific behavior.
+On laptop B, watch with `ssync monitor --output-dir ./laptop-test/inbox`, then
+compare `sha256sum laptop-test/inbox/payload.bin`. Record the revision, the
+effective settings (`ssync config`), payload size and network connection type
+for comparison. LAN transfers include the physical network's conditions; they
+do not inherit local netem shaping. Each node uses UDP port 9000 in both
+directions, so that port must be allowed both ways. Swapping the laptops' roles
+is a useful check for machine-specific behaviour.
 
 The local command automates the one-computer lab. It does not yet deploy to or
 remotely orchestrate the second laptop.

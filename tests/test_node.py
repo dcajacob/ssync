@@ -32,7 +32,7 @@ def make_node(port: int, peer_port: int, root: Path, **extra: object) -> Node:
         "peer": ("127.0.0.1", peer_port),
         "bind_host": "127.0.0.1",
         "bind_port": port,
-        "incoming_dir": root / "in",
+        "inbox_dir": root / "in",
         "outbox_scan_interval_s": 0.2,
         "outbox_settle_s": 0.0,
         "sender": SenderConfig(chunk_size=1000, feedback_wait_s=0.3),
@@ -134,7 +134,7 @@ def test_control_channel_drives_the_node(linked: tuple[Node, Node, Path], tmp_pa
     upload.write_bytes(b"uplink")
     pushed = call(sock, {"op": "push", "source": str(upload), "remote_name": "cmd/x.bin"})
     assert len(pushed["transfer_id"]) == 32
-    wait_for(lambda: (craft.config.incoming_dir / "cmd" / "x.bin").exists())  # type: ignore[operator]
+    wait_for(lambda: (craft.config.inbox_dir / "cmd" / "x.bin").exists())  # type: ignore[operator]
     with pytest.raises(ControlError, match="NOT_FOUND"):
         call(sock, {"op": "get", "path": "missing.bin"})
     with pytest.raises(ControlError, match="unknown operation"):
@@ -168,28 +168,34 @@ def test_stale_control_socket_is_replaced(tmp_path: Path, ports: tuple[int, int]
 
 
 def test_client_reports_a_missing_node(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["node", "status", "--control-socket", str(tmp_path / "none.sock")]) == 1
+    assert cli.main(["-c", "status", "--control-socket", str(tmp_path / "none.sock")]) == 1
     assert "no node is running" in capsys.readouterr().err
 
 
 def test_node_run_needs_a_peer_unless_configured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from ssync.space_sync.node_cli import build_parser
+    from ssync.space_sync import daemon_cli
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit):
-        cli.main(["node", "run"])
+    assert cli.ssyncd_main([]) == 2
     assert "--peer" in capsys.readouterr().err
     (tmp_path / ".ssync.toml").write_text(
-        '[node]\npeer = "10.0.0.2:9000"\nincoming = "in"\nchecksum_type = "crc32"\n'
+        '[node]\npeer = "10.0.0.2"\ninbox = "in"\nexport = false\nchecksum_type = "crc32"\n'
     )
-    from ssync.space_sync.config_file import load_cli_config_defaults
-
-    args = build_parser(load_cli_config_defaults("node")).parse_args(["run"])
-    assert args.peer == ("10.0.0.2", 9000) and args.incoming == Path("in")
+    args = daemon_cli.parse_args([])
+    assert args.peer == ("10.0.0.2", 9000)  # the port defaults
     assert args.checksum_type == "crc32"
+    # A directory is where it was put, under the root by default, or off.
+    args.root = tmp_path / "root"
+    assert daemon_cli.resolve_directories(args) == {
+        "inbox": Path("in"),
+        "outbox": tmp_path / "root" / "outbox",
+        "export": None,
+    }
+    assert (tmp_path / "root" / "outbox").is_dir() and Path("in").is_dir()
+    assert daemon_cli.parse_args(["--no-outbox"]).outbox is False
 
 
 def test_monitor_shows_peer_files_and_gets_one_now(
@@ -258,7 +264,7 @@ def test_explicit_config_file_is_the_only_one_read(
     service.write_text('[node]\npeer = "10.0.0.2:9000"\n[global]\nlog_level = "DEBUG"\n')
     loaded = load_cli_config_defaults("node", explicit=service)
     assert loaded == {"peer": "10.0.0.2:9000", "log_level": "DEBUG"}
-    assert cli.main(["node", "--config", str(tmp_path / "missing.toml"), "status"]) == 2
+    assert cli.ssyncd_main(["--config", str(tmp_path / "missing.toml")]) == 2
     assert "does not exist" in capsys.readouterr().err
 
 
@@ -316,9 +322,10 @@ def test_service_lifecycle_notifies_and_exits_by_cause(tmp_path: Path) -> None:
     command = [
         sys.executable,
         "-c",
-        "import sys; from ssync.space_sync.cli import main; raise SystemExit(main(sys.argv[1:]))",
-        "node",
-        "run",
+        "import sys; from ssync.space_sync.cli import ssyncd_main as main; "
+        "raise SystemExit(main(sys.argv[1:]))",
+        "--root",
+        str(tmp_path / "root"),
         "--peer",
         f"127.0.0.1:{free_port()}",
         "--bind-host",
@@ -363,7 +370,7 @@ def test_packaged_commands_parse(unit: str) -> None:
     import configparser
     import shlex
 
-    from ssync.space_sync.node_cli import build_parser
+    from ssync.space_sync.daemon_cli import build_parser
 
     root = Path(__file__).resolve().parents[1] / "packaging"
     text = (root / "systemd" / unit).read_text()
@@ -372,8 +379,8 @@ def test_packaged_commands_parse(unit: str) -> None:
     supervisor.read(root / "supervisor" / "ssync-node.conf")
     for command in (exec_start.split("=", 1)[1], supervisor["program:ssync-node"]["command"]):
         argv = shlex.split(command)[1:]
-        assert argv[:2] == ["node", "run"] and argv[2] == "--config"
-        build_parser({"peer": "10.0.0.2:9000"}).parse_args(argv[1:2] + argv[4:])
+        assert shlex.split(command)[0].endswith("/ssyncd") and argv[0] == "--config"
+        build_parser({"peer": "10.0.0.2:9000"}).parse_args(argv)
     assert "RestartPreventExitStatus=2" in text
     assert supervisor["program:ssync-node"]["exitcodes"] == "0,2"
 
@@ -608,8 +615,9 @@ def test_node_run_reports_a_peer_name_that_does_not_resolve(
 
     monkeypatch.setattr(socket, "gethostbyname", unresolvable)
     monkeypatch.setattr("signal.signal", lambda *args: None)
-    command = ["node", "run", "--peer", "ground.invalid:9000", "--bind-port", str(free_port())]
-    assert cli.main(command) == 1  # worth a retry: the name may resolve later
+    command = ["--peer", "ground.invalid", "--bind-port", str(free_port())]
+    # Worth a retry: the name may resolve later.
+    assert cli.ssyncd_main([*command, "--root", str(tmp_path)]) == 1
     assert "cannot resolve the peer ground.invalid" in capsys.readouterr().err
 
 
@@ -712,8 +720,8 @@ def test_a_precomputed_digest_of_any_type_is_used(tmp_path: Path) -> None:
 def test_node_run_rejects_a_negative_repair_round_limit(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    command = ["node", "run", "--peer", "127.0.0.1:9", "--max-repair-rounds", "-1"]
-    assert cli.main(command) == 2
+    command = ["--peer", "127.0.0.1:9", "--max-repair-rounds", "-1"]
+    assert cli.ssyncd_main(command) == 2
     assert "--max-repair-rounds" in capsys.readouterr().err
 
 

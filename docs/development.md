@@ -27,8 +27,8 @@ Read the Docs builds it the same way from `.readthedocs.yaml`.
 
 ```bash
 ssync --version
-ssync config send
-ssync config server
+ssync config            # the node's settings after the config files are applied
+ssync -c status         # the running node, its link and its transfers
 ```
 
 Configuration loads from `~/.config/ssync/config.toml`, then `~/.ssync.toml`,
@@ -49,8 +49,8 @@ Check these before changing repair timing:
 
 ## Publishing results
 
-[Traffic emulation](traffic-emulation.md), the [local lab](local-lab.md) and
-[packet capture](tcpdump-debugging.md) support disposable Linux test setups.
+The [local lab](local-lab.md) and [packet capture](tcpdump-debugging.md)
+support disposable Linux test setups.
 They are not evidence of flight performance. For published results, record the
 revision, the link conditions, receiver hashes, repeated trials and resource
 measurements.

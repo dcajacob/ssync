@@ -1,4 +1,4 @@
-"""Verify the installed CLI, including loss repair and startup failure.
+"""Verify an installed ssync: two nodes exchange files, and a bad start fails.
 
 Run with the Python interpreter of a fresh space or ground installation.
 No source-path injection: subprocesses run from a temporary directory.
@@ -6,8 +6,7 @@ No source-path injection: subprocesses run from a temporary directory.
 
 from __future__ import annotations
 
-import hashlib
-import json
+import os
 import socket
 import subprocess
 import sys
@@ -16,79 +15,106 @@ import time
 from pathlib import Path
 
 
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        return int(reserved.getsockname()[1])
+
+
+def wait_for(path: Path, what: str, timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
 def main() -> None:
     binary = Path(sys.executable).parent
+    ssync, ssyncd = str(binary / "ssync"), str(binary / "ssyncd")
     with tempfile.TemporaryDirectory(prefix="ssync-smoke-") as directory:
         root = Path(directory)
-        source = root / "source.bin"
-        source.write_bytes(b"installed-wheel-check" * 8192)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
-            reserved.bind(("127.0.0.1", 0))
-            port = reserved.getsockname()[1]
-        receiver = subprocess.Popen(
-            [
-                str(binary / "ssyncd"),
-                "--bind-port",
-                str(port),
-                "--root-dir",
-                str(root / "rx"),
-            ],
-            cwd=root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            time.sleep(0.4)
-            sent = subprocess.run(
+        craft, ground = root / "craft", root / "ground"
+        ports = {"craft": free_port(), "ground": free_port()}
+        payload = os.urandom(200_000)
+        for name in ("outbox", "export"):
+            (craft / name).mkdir(parents=True)
+        (craft / "outbox" / "pass.bin").write_bytes(payload)
+        (craft / "export" / "stored.bin").write_bytes(b"stored")
+
+        def node(name: str, peer: str) -> subprocess.Popen[str]:
+            return subprocess.Popen(
                 [
-                    str(binary / "ssync"),
-                    "send",
-                    str(source),
-                    "--dest-port",
-                    str(port),
-                    "--feedback",
-                    "--chunk-size",
-                    "1200",
-                    "--inter-packet-delay-s",
-                    ".002",
-                    "--drop-every-nth-data",
-                    "5",
-                    "--json",
+                    ssyncd,
+                    "--peer",
+                    f"127.0.0.1:{ports[peer]}",
+                    "--bind-host",
+                    "127.0.0.1",
+                    "--bind-port",
+                    str(ports[name]),
+                    "--root",
+                    str(root / name),
+                    "--control-socket",
+                    str(root / f"{name}.sock"),
                 ],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+
+        def client(*argv: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [ssync, *argv, "--control-socket", str(root / "ground.sock")],
                 cwd=root,
                 capture_output=True,
                 text=True,
-                timeout=30,
-                check=True,
+                timeout=60,
             )
-            status = json.loads(sent.stdout)
-            assert status["completed"] and status["outcome"] == "verified_complete"
-            assert status["repaired"] > 0
-            assert (
-                hashlib.sha256(source.read_bytes()).digest()
-                == hashlib.sha256((root / "rx" / source.name).read_bytes()).digest()
-            )
+
+        nodes = [node("craft", "ground"), node("ground", "craft")]
+        try:
+            # The outbox flows to the peer's inbox with nothing asked.
+            wait_for(ground / "inbox" / "pass.bin", "the outbox file")
+            assert (ground / "inbox" / "pass.bin").read_bytes() == payload
+            listed = client(":")
+            assert listed.returncode == 0 and "stored.bin" in listed.stdout, listed
+            got = client(":stored.bin", str(root / "copy.bin"))
+            assert got.returncode == 0, got
+            assert (root / "copy.bin").read_bytes() == b"stored"
+            (root / "up.bin").write_bytes(b"uplink")
+            assert client(str(root / "up.bin"), ":cmds/").returncode == 0
+            wait_for(craft / "inbox" / "cmds" / "up.bin", "the pushed file")
+            status = client("-c", "status")
+            assert status.returncode == 0 and "two-way" in status.stdout, status
         finally:
-            receiver.terminate()
-            receiver.communicate(timeout=10)
+            for process in nodes:
+                process.terminate()
+            for process in nodes:
+                process.communicate(timeout=15)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
             occupied.bind(("127.0.0.1", 0))
             failed = subprocess.run(
                 [
-                    str(binary / "ssyncd"),
+                    ssyncd,
+                    "--peer",
+                    "127.0.0.1:9",
+                    "--bind-host",
+                    "127.0.0.1",
                     "--bind-port",
                     str(occupied.getsockname()[1]),
-                    "--root-dir",
+                    "--root",
                     str(root / "busy"),
+                    "--control-socket",
+                    str(root / "busy.sock"),
                 ],
                 cwd=root,
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
             )
-            assert failed.returncode != 0 and "listening" not in failed.stdout
-        print("Installed CLI: verified loss repair and correct startup failure")
+            assert failed.returncode == 1, failed
+        assert client(":").returncode == 1  # no node any more
+        print("Installed ssync: outbox, list, get, push and startup failure verified")
 
 
 if __name__ == "__main__":

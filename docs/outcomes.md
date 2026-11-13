@@ -1,53 +1,41 @@
-# Outcomes and exit codes
+# Transfer outcomes
 
-## Outcomes
-
-`--json` reports an explicit `outcome` for each transfer:
+Every transfer ends with a named outcome. A node logs it, and `ssync -c status`
+shows it for each outbox file.
 
 | Outcome | Meaning |
 |---|---|
 | `verified_complete` | The receiver confirmed the file and its checksum |
-| `sent_unconfirmed` | Open-loop sending finished locally; delivery is unknown |
-| `incomplete` | Feedback timed out or transfer work remains |
+| `sent_unconfirmed` | Sent with nobody confirming; delivery is unknown. An outbox file is sent again until its passes run out |
+| `incomplete` | Feedback stopped or work remains; an outbox file is retried under the same transfer ID |
+| `interrupted` | The node stopped while the file was in flight; it resumes after a restart |
 | `hash_mismatch` | The receiver reported an integrity failure |
-| `refused` | The receiver will not take the file; `reason` says why (`not_permitted`, `too_large`) |
+| `refused` | The receiver will not take the file (`not_permitted`, `too_large`) |
 | `superseded` | A newer version of the same path replaced this transfer on the receiver |
 | `source_changed` | The source file changed or became unreadable during the send |
 | `network_error` | The local socket refused the send (interface down, destination not permitted) |
-| `failed` | A local file operation failed in a sync batch, or the sender stopped on an internal error |
-| `cancelled` | The transfer was interrupted |
+| `cancelled` | Stopped on purpose; the receiver drops what it had |
+| `failed` | A local file operation failed, or the sender stopped on an internal error |
 
-`completed` is true only for `verified_complete`.
+Only `verified_complete` means the peer has the file. Repetition on a one-way
+link improves the chance of delivery but cannot prove it.
 
-## Exit codes
+## What a receiver does with an existing file
 
-| Code | Meaning |
-|---|---|
-| 0 | The requested local operation succeeded. This includes **unconfirmed** open-loop sending and a dry run |
-| 1 | An incomplete or failed batch |
-| 2 | Invalid arguments or configuration, or a command error |
-| 130 | Sending was interrupted |
+An existing destination file is replaced atomically after verification. Two
+transfers cannot own one destination path at once. Different content replaces
+an unfinished transfer when its source time is newer, or once that transfer has
+been idle for the receiver's inactivity timeout (10 s); otherwise it is ignored
+until the active transfer finishes.
 
-A receiver that fails to start returns nonzero.
+Source file symlinks are followed to their contents. The receiver rejects path
+traversal and does not follow symlinks. Do not modify source files while they
+are being sent.
 
-## Reading a batch summary
-
-A batch summary's `success` describes the requested operation, not delivery to
-the receiver. Skipped unchanged and dry-run entries have their own `status`;
-inspect that before inferring delivery. A summary waits for active repair work
-to finish or stop, so queued or running repairs are counted as incomplete rather
-than dropped.
-
-Reaching a repair-round limit stops further repairs but still allows a bounded
-wait for receiver confirmation, within the overall feedback time limit.
-
-## Timestamps and unchanged checks
-
-A receiver reports a file as already complete only from a content hash, or from
-a verified cache entry whose inode, size, mtime and ctime are unchanged.
+## Timestamps
 
 The wire format uses unsigned timestamps. A source mtime outside that range is
 omitted: the file bytes still transfer, but that timestamp is not preserved.
-File-info replies use zero for an unavailable mtime, and timestamp-only
-unchanged checks always resend those files. `--checksum` can still identify
-unchanged content.
+
+For exit codes, see [the node](nodes.md#exit-status) and
+[the client](client.md#exit-status).

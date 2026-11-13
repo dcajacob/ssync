@@ -3,22 +3,53 @@
 Space Sync is an **experimental UDP file-transfer tool for asymmetric and
 intermittent links**, such as one spacecraft and one ground station.
 
-- **Sends with no return path.** Files go out open-loop and can be repeated, so
-  a receiver completes them from several lossy passes.
+- **Sends with no return path.** Files go out open-loop and are repeated, so a
+  receiver completes them from several lossy passes.
 - **Repairs when it can.** With even a slow return path, the receiver asks for
   the chunks it is missing while new data keeps flowing.
 - **Survives outages and restarts.** Transfers resume where they stopped.
 - **Works both ways.** A node on each end sends its outbox, and either side can
-  list, fetch, prioritise or cancel files on the other.
+  list, fetch, prioritise, take or delete files on the other.
 - **No runtime dependencies** for the transport. The optional ground profile
   adds a terminal monitor.
 
 It runs on **Linux with Python 3.13 or 3.14**.
 
 > **Experimental, and not secure on its own.** There is no authentication,
-> encryption, congestion control or FEC. Use it only on a private,
+> encryption, congestion control or FEC. A peer can read a node's export
+> directory and, by default, delete files in it. Use it only on a private,
 > access-controlled network; never expose it to the public Internet. It is not
 > flight-qualified. See [SECURITY.md](SECURITY.md).
+
+## How it works
+
+Run a node, `ssyncd`, at each end of the link:
+
+```bash
+ssyncd --peer ground.example      # on the spacecraft
+ssyncd --peer craft.example       # on the ground
+```
+
+Each node keeps three directories under `~/ssync`:
+
+| Directory | What happens to it |
+|---|---|
+| `outbox/` | Every file here is sent to the peer, with nothing asked |
+| `inbox/` | Files from the peer land here |
+| `export/` | The peer may browse this and fetch from it on request |
+
+So a file dropped in one node's outbox arrives in the other's inbox. The
+`ssync` command does the rest; a leading colon means "on the peer":
+
+```bash
+ssync :                                  # list the peer's files
+ssync :logs/pass-0042.bin .              # get one
+ssync --now :logs/pass-0042.bin .        # ...ahead of everything else
+ssync command.bin :cmds/                 # send a file
+ssync --remove-source :logs/old.bin .    # take: get it, the peer then removes it
+ssync --rm :logs/old.bin                 # delete on the peer
+ssync                                    # an interactive prompt: ls, cd, get, put, ...
+```
 
 ## Try it
 
@@ -27,52 +58,25 @@ From a checkout:
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install '.[ground]'
-mkdir -p demo-output && chmod 700 demo-output
+export PATH="$PWD/.venv/bin:$PATH"
 ```
 
-Start a receiver in one terminal:
+Start two nodes on loopback, each in its own terminal:
 
 ```bash
-.venv/bin/ssyncd --root-dir ./demo-output --bind-port 9000
+ssyncd --peer 127.0.0.1:9001 --bind-host 127.0.0.1 --bind-port 9000 --root ./craft
+ssyncd --peer 127.0.0.1:9000 --bind-host 127.0.0.1 --bind-port 9001 --root ./ground
 ```
 
-Send a file from another, dropping every fifth packet on purpose:
+Then, in a third:
 
 ```bash
-.venv/bin/python -c 'from pathlib import Path; Path("example.bin").write_bytes(b"space-sync-demo" * 8192)'
-.venv/bin/ssync send ./example.bin --dest-host 127.0.0.1 --dest-port 9000 \
-  --feedback --max-data-rate-bps 1000000 --drop-every-nth-data 5 --json
-cmp example.bin demo-output/example.bin
+head -c 2000000 /dev/urandom > craft/outbox/pass-001.bin
+sleep 5
+cmp craft/outbox/pass-001.bin ground/inbox/pass-001.bin && echo delivered
 ```
 
-Expect `"outcome": "verified_complete"`. The
-[getting started guide](docs/getting-started.md) walks through this and the
-monitor.
-
-## Run a node on each end
-
-A node is the always-on side of a link. Each end uses one UDP port for files in
-both directions.
-
-```bash
-# spacecraft: send the outbox, accept uploads, let the ground browse the store
-ssync node run --peer ground.example:9000 --outbox /data/downlink \
-  --incoming /data/uplink --export /data/store
-
-# ground: receive
-ssync node run --peer craft.example:9000 --incoming /data/downlink
-```
-
-Then, from either end:
-
-```bash
-ssync node ls logs                          # list the peer's files
-ssync node get logs/pass-0042.bin --now     # fetch one ahead of the queue
-ssync node push command.bin                 # send a file up
-ssync node cancel logs/pass-0042.bin
-```
-
-See [running nodes](docs/nodes.md).
+The [getting started guide](docs/getting-started.md) continues from here.
 
 ## Test on a simulated link
 
@@ -88,13 +92,13 @@ No sudo is needed on most hosts. See [the local link lab](docs/local-lab.md).
 
 | | |
 |---|---|
-| [Getting started](docs/getting-started.md) | Install and a first verified transfer |
+| [Getting started](docs/getting-started.md) | Two nodes on one machine, step by step |
 | [Installation](docs/installation.md) | Space and ground profiles, building a wheel |
-| [Running nodes](docs/nodes.md) | The always-on mode and its client commands |
-| [Sending files and directories](docs/sending.md) | One-shot commands, open loop, checksums |
-| [Outcomes and exit codes](docs/outcomes.md) | What `--json` and exit codes mean |
+| [The node](docs/nodes.md) | `ssyncd`: directories, the outbox, link settings |
+| [Moving files](docs/client.md) | `ssync`: every form of the command, and the prompt |
+| [Transfer outcomes](docs/outcomes.md) | What each outcome means |
 | [Recovery and limits](docs/recovery.md) | Restart behaviour, quotas, clearing |
-| [Configuration](docs/configuration.md) | Every option and its default |
+| [Configuration](docs/configuration.md) | Every setting and its default |
 | [Deployment](docs/deployment.md) | Running as a service |
 | [Protocol specification](docs/draft-space-sync-transport-00.md) | The version 2 wire format |
 | [Development](docs/development.md) | Running the checks, troubleshooting |

@@ -1,6 +1,6 @@
 """Local control of a running node: a private Unix socket, one JSON line each way.
 
-Clients (``ssync node ...`` and the monitor) send ``{"op": ..., ...}`` and get
+Clients (the ``ssync`` command and the monitor) send ``{"op": ..., ...}`` and get
 ``{"ok": true, ...}`` or ``{"ok": false, "error": ...}``. The socket lives in a
 directory only the node's user can enter, so only that user can drive the node.
 """
@@ -125,6 +125,9 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         directory 0750); otherwise only the node's own user can (0600, 0700)."""
         self.node = node
         self.path = path
+        # Per landing path: transfers already complete when it was asked for.
+        self._marks: dict[str, set[str]] = {}
+        self._marks_lock = threading.Lock()
         gid = _group_id(group) if group else None
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         owner = path.parent.stat().st_uid
@@ -181,12 +184,35 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
                 now=True,  # someone is waiting at a prompt
             )
             return {"files": files}
-        if op == "get":
-            requests.get(
-                str(request["path"]),
-                now=bool(request.get("now", False)),
-                save_as=request.get("save_as") or None,
+        if op in {"get", "take"}:
+            path = str(request["path"])
+            save_as = request.get("save_as") or None
+            landing = "/".join(payload_parts(save_as or path))
+            # What had already arrived, so `arrived` reports only this request's file.
+            receiver = node.endpoint.receiver
+            before = (
+                {info.transfer_id_hex for info in receiver.completed_transfers}
+                if receiver is not None
+                else set()
             )
+            ask = requests.take if op == "take" else requests.get
+            ask(path, now=bool(request.get("now", False)), save_as=save_as)
+            with self._marks_lock:
+                self._marks[landing] = before
+                while len(self._marks) > 256:
+                    self._marks.pop(next(iter(self._marks)))
+            return {"landing": landing}
+        if op == "arrived":
+            landing = "/".join(payload_parts(str(request["path"])))
+            with self._marks_lock:
+                before = self._marks.get(landing, set())
+            receiver = node.endpoint.receiver
+            for info in receiver.completed_transfers if receiver is not None else []:
+                if info.file_name == landing and info.transfer_id_hex not in before:
+                    return {"arrived": True, "verified": info.completed}
+            return {"arrived": False}
+        if op == "rm":
+            requests.delete(str(request["path"]))
             return {}
         if op == "cancel":
             path = "/".join(payload_parts(str(request["path"])))

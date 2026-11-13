@@ -13,7 +13,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from ssync.space_sync import cli
 from ssync.space_sync.frames import (
     decode_frame,
     encode_frame,
@@ -270,37 +269,6 @@ def test_empty_feedback_transfer_does_not_claim_delivery(
     assert result.outcome == "incomplete"
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_permission_error_fails_batch(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    streaming: bool,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    source = tmp_path / "file"
-    source.write_bytes(b"data")
-    from ssync.space_sync.sender_session import SenderSession
-
-    owner = SenderSession if streaming else SpaceSyncSender
-    method = "submit" if streaming else "send_file"
-    monkeypatch.setattr(owner, method, Mock(side_effect=PermissionError("denied")))
-    args = cli._build_rsync_parser().parse_args(
-        [
-            "--streaming-repairs" if streaming else "--no-streaming-repairs",
-            str(source),
-            "127.0.0.1:file",
-            "--no-feedback",
-            "--open-loop-max-rounds",
-            "1",
-            "--json",
-        ]
-    )
-    assert cli._run_sync(args) == 1
-    summary = json.loads(capsys.readouterr().out)["summary"]
-    assert not summary["success"] and summary["incomplete"] == 1
-
-
 def test_port_conflict_and_single_writer_fail_startup(tmp_path: Path, peer: socket.socket) -> None:
     rx = SpaceSyncReceiver("127.0.0.1", peer.getsockname()[1], ReceiverConfig(tmp_path / "rx"))
     with pytest.raises(OSError):
@@ -436,44 +404,6 @@ def test_early_terminal_status_stops_forward_data(tmp_path: Path, state_name: st
     assert result.completed == (state == TransferState.COMPLETE)
     if state == TransferState.HASH_MISMATCH:
         assert result.outcome == "hash_mismatch"
-
-
-def test_cancel_between_files_reports_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import signal
-    from types import SimpleNamespace
-
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first.write_bytes(b"a")
-    second.write_bytes(b"b")
-    handlers = {}
-    calls = []
-    monkeypatch.setattr(
-        cli.signal, "signal", lambda signum, handler: handlers.update({signum: handler})
-    )
-
-    class Sender:
-        def __init__(self, config: object) -> None:
-            pass
-
-        def send_file(self, **kwargs: object) -> SimpleNamespace:
-            calls.append(kwargs["file_path"])
-            handlers[signal.SIGINT](signal.SIGINT, None)
-            return SimpleNamespace(
-                transfer_id_hex="1",
-                total_chunks=1,
-                repaired_chunks=0,
-                repair_rounds=0,
-                completed=True,
-            )
-
-    monkeypatch.setattr(cli, "SpaceSyncSender", Sender)
-    assert cli.main(["send", str(first), str(second), "--dest-host", "127.0.0.1", "--json"]) == 130
-    result = json.loads(capsys.readouterr().out)
-    assert result["summary"]["success"] is False
-    assert calls == [first]
 
 
 def test_repair_budget_limits_empty_source_reads() -> None:

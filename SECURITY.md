@@ -11,6 +11,13 @@ unprivileged user, with a private receiver directory. Untrusted local users must
 not be able to alter or rename receiver directories or internal state. Hashes
 verify content consistency, not sender identity.
 
+A node acts on requests from its configured peer's address with no further
+check. Anything able to send datagrams from that address can list and fetch the
+files in the node's export directory, upload into its inbox, and, unless the
+node runs with `allow_delete = false` (`--no-allow-delete`), delete files in
+the export. Export only what the peer may read, and turn deletion off wherever
+the link itself is not trusted.
+
 ## Reporting a vulnerability
 
 Use GitHub's **Security → Report a vulnerability** on this repository when that

@@ -9,8 +9,8 @@ It is meant for protocol experiments and testing. It is not flight-qualified,
 and it has no built-in authentication or encryption: run it only on a private,
 access-controlled network. See [the security policy](https://github.com/dcajacob/ssync/blob/master/SECURITY.md).
 
-New here? Start with [Getting started](getting-started.md), then
-[run a node on each end of a link](nodes.md).
+New here? Start with [Getting started](getting-started.md), then read about
+[the node](nodes.md) and [moving files with `ssync`](client.md).
 
 ```{toctree}
 :caption: Using ssync
@@ -19,7 +19,7 @@ New here? Start with [Getting started](getting-started.md), then
 getting-started
 installation
 nodes
-sending
+client
 outcomes
 recovery
 configuration
@@ -31,7 +31,6 @@ deployment
 :maxdepth: 1
 
 local-lab
-traffic-emulation
 tcpdump-debugging
 development
 ```

@@ -1,0 +1,99 @@
+# Moving files with `ssync`
+
+The `ssync` command talks to the node running on the same machine
+([`ssyncd`](nodes.md)). There is one peer, so no host is named: **a leading
+colon means "on the peer"**.
+
+## One-off transfers
+
+| Command | Effect |
+|---|---|
+| `ssync report.bin :cmds/` | Send a file into a directory on the peer |
+| `ssync report.bin :cmds/new-name.bin` | Send it under another name |
+| `ssync -r ./payloads :pass-001/` | Send a directory |
+| `ssync :logs/pass-0042.bin .` | Get a file from the peer |
+| `ssync :a.bin :b.bin ./here/` | Get several |
+| `ssync --now :logs/pass-0042.bin .` | Get it ahead of everything else |
+| `ssync --remove-source :logs/old.bin .` | Take: get it, and the peer removes its copy once it has arrived |
+| `ssync :logs` | List one directory level |
+| `ssync -r :logs` | List everything beneath it |
+| `ssync --rm :logs/old.bin` | Delete on the peer |
+
+A local name that could be mistaken for a tool (`lab`, `monitor`, `bench`,
+`config`, `term`) is written `./lab`.
+
+### Where files go
+
+- **Sent files** land in the peer's inbox, under the path you gave.
+- **Fetched files** arrive in this node's inbox, because the node receives
+  them, and are then copied to the destination you named. With `--no-wait` the
+  command returns at once and leaves the file to arrive in the inbox.
+- `--now` pre-empts whatever is being sent. The interrupted file resumes where
+  it stopped.
+- The peer serves `:PATH` from its export directory. It refuses paths outside
+  it, and refuses `--rm` and `--remove-source` if it was started with
+  `--no-allow-delete`.
+
+Sending returns as soon as the node has queued the file; use `ssync -c status`
+to see progress.
+
+## The interactive prompt
+
+`ssync` with no arguments (or `ssync term`) opens a prompt, in the style of an
+ftp client:
+
+```text
+ssync:/> ls
+   3.0 KB  logs/  (2 files)
+     3 B   top.txt
+ssync:/> cd logs
+ssync:/logs> get pass-0042.bin --now
+ssync:/logs> put ~/command.bin
+ssync:/logs> quit
+```
+
+| Command | Effect |
+|---|---|
+| `ls [PATH] [--all]` | List the peer's files; `--all` descends |
+| `cd [PATH]`, `pwd` | Move around the peer's files |
+| `lcd [DIR]`, `lpwd` | Move around local files |
+| `get PATH [--now]` | Fetch a file into the inbox |
+| `take PATH [--now]` | Fetch a file; the peer removes it once it has arrived |
+| `put FILE [NAME] [--now]` | Send a local file |
+| `rm PATH` | Delete a file on the peer |
+| `queue [--local]` | Files the peer is sending, or this node is sending |
+| `cancel PATH [--local]` | Stop a file in flight; the receiver drops what it had |
+| `status` | The node, its link and its transfers |
+| `quit` | Leave |
+
+Tab completes names on the peer. In the prompt, `get` and `take` return at once
+and the file arrives in the inbox.
+
+`ssync -c "COMMAND"` runs one prompt command and exits, which suits scripts:
+
+```bash
+ssync -c status
+ssync -c "queue --local"
+ssync -c "cancel logs/pass-0042.bin"
+```
+
+## Finding the node
+
+`ssync` finds the local node by its port, 9000 unless `--port N` says
+otherwise, or by `--control-socket PATH`. Only the node's own user can use it,
+unless the node was started with `--control-group`.
+
+## Exit status
+
+| Code | Meaning |
+|---|---|
+| 0 | Done, or queued |
+| 1 | The node or the peer refused, or no node is running |
+| 2 | The arguments do not describe a transfer |
+| 130 | Interrupted |
+
+## Other tools
+
+`ssync monitor` (the dashboard), [`ssync lab`](local-lab.md) (a simulated link),
+`ssync bench` (hashing and packet speed on this machine) and `ssync config`
+(the node's effective settings).

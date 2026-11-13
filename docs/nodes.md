@@ -1,31 +1,52 @@
-# Run a node on each end of a link
+# The node: `ssyncd`
 
-A node is the always-on side of a direct link: one spacecraft and one ground
-station, each running `ssync node run` with the other as its peer. Each uses one
-UDP port for files in both directions.
-
-On the spacecraft:
+A node is the always-on end of a direct link: one spacecraft and one ground
+station, each running `ssyncd` with the other as its peer. Each uses one UDP
+port for files in both directions.
 
 ```bash
-ssync node run --peer ground.example:9000 --incoming /data/uplink --export /data/store --outbox /data/downlink --max-data-rate-bps 200000000
+ssyncd --peer ground.example
 ```
 
-On the ground:
+That is a complete setup. The peer's port defaults to 9000.
+
+## The three directories
+
+With nothing else configured, a node keeps three directories under its root
+(`~/ssync`, or `--root DIR`, or `$SSYNC_ROOT`):
+
+| Directory | What happens to it |
+|---|---|
+| `outbox/` | Every file here is sent to the peer, oldest first. Needs no client and no return path. |
+| `inbox/` | Files from the peer land here. |
+| `export/` | Nothing is sent from here unprompted. The peer may list it, and get, take and delete files in it. |
+
+So by default, whatever is put in one node's outbox arrives in the other's
+inbox.
+
+Each directory can be put somewhere else or switched off:
 
 ```bash
-ssync node run --peer craft.example:9000 --incoming /data/downlink
+ssyncd --peer ground.example --outbox /data/downlink --export /data/store --no-inbox
 ```
-
-## What each option does
 
 | Option | Effect |
 |---|---|
-| `--outbox DIR` | Send everything in `DIR` to the peer, oldest first. Needs no client and no return path. |
-| `--incoming DIR` | Accept files from the peer. Without it the node only sends. |
-| `--export DIR` | Let the peer list and fetch files under `DIR`. Without it those requests are refused. |
-| `--peer HOST:PORT` | The one peer this node talks to. Datagrams from anyone else are ignored. |
+| `--inbox DIR`, `--outbox DIR`, `--export DIR` | Use this directory instead of the one under the root |
+| `--no-inbox` | Send only; files from the peer are refused |
+| `--no-outbox` | Send nothing unprompted |
+| `--no-export` | Refuse the peer's list, get, take and delete requests |
+| `--no-allow-delete` | Let the peer list and get, but refuse delete and take |
+| `--outbox-prefix DIR` | Put outbox files under this directory in the peer's inbox |
 
-Once the link is two-way, a node fetches its peer's file listing automatically.
+```{warning}
+There is no authentication. Anything that can send datagrams from the peer's
+address can read the export and, unless `--no-allow-delete` is set, delete
+files in it. Run nodes only on a private, access-controlled link.
+```
+
+Only the configured peer is listened to. Once the link is two-way, a node
+fetches its peer's file listing automatically.
 
 ## How the outbox behaves
 
@@ -39,41 +60,38 @@ Once the link is two-way, a node fetches its peer's file listing automatically.
   the peer keeps what it has. While the peer is answering, a retry sends only
   what it asks for.
 - **Long outages:** a node keeps repairing a file for as long as the peer asks
-  for chunks (`--max-repair-rounds`, default 0: no limit), so an outage in the
-  middle of a file is recovered in one go.
+  for chunks (`--max-repair-rounds`, default 0: no limit).
 - **Peer goes quiet:** a file that has never been sent goes ahead of repeat
   passes of earlier files.
+- **Files still being written:** a file is sent once it has been unchanged for
+  two seconds. Names starting with a dot are never sent, so a writer can use a
+  dot-name and rename when done.
 
-## Talk to the local node
+## Link settings
 
-From either end:
+| Option | Default | Effect |
+|---|---|---|
+| `--max-data-rate-bps N` | 0 (no cap) | Cap on file data sent to the peer, counting repairs. Set it for a real link. |
+| `--chunk-size N` | 1200 | File bytes per packet. The packet must fit the path MTU. |
+| `--checksum-type` | `sha256` | `crc32` is cheaper; `none` trusts the link's own integrity |
+| `--hash-first` | off | Hash before sending instead of while sending: the first byte waits, but a peer that already has the file confirms it before any data moves |
 
-```bash
-ssync node status
-ssync node ls logs
-ssync node get logs/pass-0042.bin --now
-ssync node push command.bin --as cmds/command.bin
-ssync node queue
-ssync node cancel logs/pass-0042.bin
-```
+A file over 4 MiB also carries per-block CRCs, so a failed check resends only
+the damaged blocks. Run `ssync bench` on the target machine to see how fast it
+hashes and moves packets at your chunk size.
 
-- `get --now` pre-empts whatever the peer is sending. The interrupted file
-  resumes where it stopped.
-- `cancel` stops a file the peer is sending; the receiver drops what it had.
-- `queue` shows what the peer has in flight.
+## Settings in a file
 
-On the ground, the monitor can show the peer's files as well:
-
-```bash
-ssync monitor --output-dir /data/downlink --node-port 9000
-```
-
-Press `g` to get the selected file now and `c` to cancel the selected incoming
-file.
-
-Settings can also go in a `[node]` section of the
+Every option can go in a `[node]` section of a
 [configuration file](configuration.md). To run a node under systemd or
 supervisord, see [Running a node as a service](deployment.md#running-a-node-as-a-service).
 
-The one-shot `send`, `receive`, `ssyncd` and sync commands work without a node;
-see [Send files and directories](sending.md).
+## Exit status
+
+| Code | Meaning |
+|---|---|
+| 0 | Stopped on request |
+| 1 | Failed; worth restarting (port in use, peer name not resolving yet) |
+| 2 | Misconfigured; restarting will not help |
+
+To move files by hand, see [Moving files with ssync](client.md).

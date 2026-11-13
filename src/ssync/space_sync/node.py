@@ -2,7 +2,7 @@
 
 A node runs an endpoint to its single peer and, optionally:
 
-- accepts incoming files into ``incoming_dir``;
+- accepts incoming files into ``inbox_dir``;
 - serves LIST and GET from ``export_dir``;
 - keeps sending everything in ``outbox_dir`` to the peer (the standing job),
   with no client attached and no return path needed;
@@ -43,7 +43,7 @@ class NodeConfig:
     peer: tuple[str, int]
     bind_host: str = "0.0.0.0"
     bind_port: int = 9000
-    incoming_dir: Path | None = None
+    inbox_dir: Path | None = None
     export_dir: Path | None = None
     outbox_dir: Path | None = None
     # Where outbox files land on the peer, relative to its incoming directory.
@@ -66,6 +66,8 @@ class NodeConfig:
     # room and can go ahead of the queue. The outbox also uses at most half of
     # the session's byte allowance.
     outbox_max_in_flight: int = 16
+    # Whether the peer may delete and take files in the export.
+    allow_delete: bool = True
     auto_list: bool = True
     auto_list_interval_s: float = 60.0
     idle_beacon_interval_s: float = 2.0
@@ -89,11 +91,11 @@ class Node:
     def __init__(self, config: NodeConfig) -> None:
         self.config = config
         receiver = config.receiver
-        if receiver is None and config.incoming_dir is not None:
+        if receiver is None and config.inbox_dir is not None:
             receiver = ReceiverConfig(
-                config.incoming_dir,
+                config.inbox_dir,
                 enable_feedback=True,
-                monitor_ipc_socket=config.incoming_dir / ".ssync-monitor.sock",
+                monitor_ipc_socket=config.inbox_dir / ".ssync-monitor.sock",
             )
         self.endpoint = Endpoint(
             config.bind_host,
@@ -102,6 +104,7 @@ class Node:
             receiver_config=receiver,
             peer=config.peer,
             export_dir=config.export_dir,
+            allow_delete=config.allow_delete,
             auto_list=config.auto_list and receiver is not None,
             auto_list_interval_s=config.auto_list_interval_s,
             idle_beacon_interval_s=config.idle_beacon_interval_s,
@@ -119,7 +122,7 @@ class Node:
 
     @property
     def state_dir(self) -> Path | None:
-        incoming = self.config.incoming_dir
+        incoming = self.config.inbox_dir
         return incoming / STATE_DIR if incoming is not None else None
 
     def start(self) -> None:
@@ -134,7 +137,7 @@ class Node:
             "node start port=%d peer=%s:%d incoming=%s export=%s outbox=%s",
             self.endpoint.bind_port,
             *self.config.peer,
-            self.config.incoming_dir,
+            self.config.inbox_dir,
             self.config.export_dir,
             self.config.outbox_dir,
         )
@@ -505,7 +508,7 @@ class Node:
             "link": endpoint.link_state(),
             "sending": sending,
             "receiving": receiver.active_transfer_count() if receiver is not None else 0,
-            "incoming_dir": str(self.config.incoming_dir) if self.config.incoming_dir else None,
+            "inbox_dir": str(self.config.inbox_dir) if self.config.inbox_dir else None,
             "export_dir": str(self.config.export_dir) if self.config.export_dir else None,
             "outbox_dir": str(self.config.outbox_dir) if self.config.outbox_dir else None,
             "outbox": self.outbox_status() if self.config.outbox_dir else [],

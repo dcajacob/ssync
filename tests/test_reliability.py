@@ -13,7 +13,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from ssync.space_sync import cli
 from ssync.space_sync.frames import (
     TransferStatus,
     decode_data_chunk,
@@ -30,7 +29,6 @@ from ssync.space_sync.types import (
     MetadataType,
     ReceiverConfig,
     SenderConfig,
-    SendResult,
     StatusKind,
     TransferState,
 )
@@ -43,56 +41,6 @@ def wait_for(predicate: Any, timeout: float = 3) -> None:
     while not predicate():
         assert time.monotonic() < deadline
         time.sleep(0.01)
-
-
-def test_batch_waits_for_inflight_revisit_before_reporting(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    for name in ("a", "b"):
-        (source / name).write_bytes(b"data")
-    entered = threading.Event()
-
-    def send(
-        self: SpaceSyncSender,
-        file_path: Path,
-        *args: Any,
-        send_initial_data: bool = True,
-        **kwargs: Any,
-    ) -> SendResult:
-        tid = ("11" if file_path.name == "a" else "22") * 16
-        if send_initial_data:
-            if file_path.name == "a":
-                return SendResult(tid, 1, completed=False)
-            assert entered.wait(2)
-            return SendResult(tid, 1)
-        if threading.current_thread().name == "ssync-sync-revisit-worker":
-            entered.set()
-            time.sleep(1.15)  # Outlast the old timed join, simulating a delayed send.
-            return SendResult(tid, 1, completed=False, outcome="failed")
-        return SendResult(tid, 1, completed=False)
-
-    monkeypatch.setattr(SpaceSyncSender, "send_file", send)
-    args = cli._build_rsync_parser().parse_args(
-        [
-            "--no-streaming-repairs",
-            "-r",
-            str(source),
-            "127.0.0.1:out/",
-            "--feedback",
-            "--json",
-            "--state-file",
-            str(tmp_path / "state"),
-        ]
-    )
-    assert cli._run_sync(args) == 1
-    summary = json.loads(capsys.readouterr().out)["summary"]
-    assert not summary["success"] and summary["incomplete"] == 1
-    assert summary["sent"] == 1
-    assert not any(t.name == "ssync-sync-revisit-worker" for t in threading.enumerate())
 
 
 @pytest.mark.parametrize("stage", ["flush", "journal"])
@@ -500,57 +448,3 @@ def test_cleanup_failure_does_not_undo_committed_completion(
         assert json.loads(receiver._journal_path().read_text())["transfers"] == []
     finally:
         receiver.stop()
-
-
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_batch_stops_active_worker_on_exception_or_interrupt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    interrupt: bool,
-) -> None:
-    import signal
-
-    source = tmp_path / "source"
-    source.mkdir()
-    for name in ("a", "b"):
-        (source / name).write_bytes(b"data")
-    entered = threading.Event()
-
-    def send(
-        self: SpaceSyncSender,
-        file_path: Path,
-        *args: Any,
-        send_initial_data: bool = True,
-        **kwargs: Any,
-    ) -> SendResult:
-        tid = ("11" if file_path.name == "a" else "22") * 16
-        if send_initial_data:
-            if file_path.name == "a":
-                return SendResult(tid, 1, completed=False)
-            assert entered.wait(2)
-            if not interrupt:
-                raise RuntimeError("unexpected primary failure")
-            signal.raise_signal(signal.SIGINT)
-            return SendResult(tid, 1, completed=False, outcome="cancelled")
-        entered.set()
-        wait_for(kwargs["stop_requested"])
-        return SendResult(tid, 1, completed=False, outcome="cancelled")
-
-    monkeypatch.setattr(SpaceSyncSender, "send_file", send)
-    args = cli._build_rsync_parser().parse_args(
-        [
-            "--no-streaming-repairs",
-            "-r",
-            str(source),
-            "127.0.0.1:out/",
-            "--feedback",
-            "--state-file",
-            str(tmp_path / "state"),
-        ]
-    )
-    if interrupt:
-        assert cli._run_sync(args) == 130
-    else:
-        with pytest.raises(RuntimeError, match="unexpected primary failure"):
-            cli._run_sync(args)
-    assert not any(t.name.startswith("ssync-sync-") for t in threading.enumerate())

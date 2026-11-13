@@ -57,7 +57,8 @@ class RequestOp(IntEnum):
     GET = 3
     CANCEL = 4
     QUEUE_INFO = 5
-    # Reserved: decoded, always answered NOT_SUPPORTED until authentication exists.
+    # Remove a file from the export; TAKE sends it first and removes it once the
+    # requester has confirmed it. A node may refuse both (NOT_PERMITTED).
     DELETE = 6
     TAKE = 7
 

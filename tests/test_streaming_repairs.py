@@ -644,45 +644,6 @@ def test_source_replacement_cancels_deferred_reads(tmp_path: Path) -> None:
         assert not handle.primary_done.is_set()
 
 
-def test_limit_provenance_and_explicit_revisit_resolution() -> None:
-    from ssync.space_sync.cli import _build_rsync_parser, _resolve_sender_limits
-
-    parser = _build_rsync_parser()
-    for flags, expected in [
-        (["--streaming-repairs"], (0, 0.0, 0, 8)),
-        (["--no-streaming-repairs"], (64, 8.0, 2, 8)),
-        (["--streaming-repairs", "--revisit-max-rounds-per-pass", "5"], (0, 0.0, 2, 5)),
-        (
-            [
-                "--streaming-repairs",
-                "--revisit-max-rounds-per-pass",
-                "5",
-                "--revisit-incomplete-passes",
-                "0",
-            ],
-            (0, 0.0, 0, 5),
-        ),
-        (
-            [
-                "--streaming-repairs",
-                "--primary-feedback-max-seconds",
-                "7",
-                "--primary-feedback-max-rounds",
-                "11",
-            ],
-            (11, 7.0, 0, 8),
-        ),
-    ]:
-        args = parser.parse_args([*flags, "source", "127.0.0.1:target"])
-        _resolve_sender_limits(args, sync=True)
-        assert (
-            args.primary_feedback_max_rounds,
-            args.primary_feedback_max_seconds,
-            args.revisit_incomplete_passes,
-            args.revisit_max_rounds_per_pass,
-        ) == expected
-
-
 def test_lost_eof_metadata_and_final_data_recover_without_other_file_traffic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -787,65 +748,6 @@ def test_streaming_terminal_error_and_empty_files_release_admission(tmp_path: Pa
             session.submit(source)
 
 
-def test_cli_batch_uses_one_session_and_waits_for_terminal_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import json
-
-    from ssync.space_sync import cli
-
-    source = tmp_path / "source"
-    source.mkdir()
-    for name in ("a", "b"):
-        (source / name).write_bytes(bytes(range(256)) * 1024)
-    receiver = SpaceSyncReceiver(
-        "127.0.0.1",
-        0,
-        ReceiverConfig(
-            tmp_path / "rx",
-            enable_feedback=True,
-            streaming_repairs=True,
-            periodic_repair_request_s=0.05,
-        ),
-    )
-    calls = []
-    original = SpaceSyncSender.open_session
-
-    def session(self: SpaceSyncSender, *args: Any, **kwargs: Any) -> Any:
-        calls.append(args)
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(SpaceSyncSender, "open_session", session)
-    receiver.start()
-    try:
-        args = cli._build_rsync_parser().parse_args(
-            [
-                "--streaming-repairs",
-                "--feedback",
-                "--json",
-                "--drop-every-nth-data",
-                "13",
-                "--max-data-rate-bps",
-                "1000000",
-                "--dest-port",
-                str(receiver.bind_port),
-                "-r",
-                str(source),
-                "127.0.0.1:target/",
-            ]
-        )
-        assert cli._run_sync(args) == 0
-        output = json.loads(capsys.readouterr().out)
-        assert output["summary"]["sent"] == 2 and output["summary"]["success"] is True
-        assert all(
-            entry["completed"] and entry["outcome"] == "verified_complete"
-            for entry in output["results"]
-        )
-        assert len(calls) == 1
-    finally:
-        receiver.stop()
-
-
 def test_forced_open_loop_ignores_feedback_and_reaping_keeps_totals(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.write_bytes(b"abc" * 1000)
@@ -947,58 +849,6 @@ def test_metadata_socket_backpressure_does_not_block_feedback_pump(
             finally:
                 release.set()
             assert handle.wait(3).completed
-
-
-def test_open_loop_batch_reaps_terminal_contexts_between_passes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import json
-
-    from ssync.space_sync import cli
-    from ssync.space_sync.sender_session import SenderSession
-
-    source = tmp_path / "source"
-    source.mkdir()
-    for name in ("a", "b"):
-        (source / name).write_bytes(b"payload")
-    receiver = SpaceSyncReceiver(
-        "127.0.0.1",
-        0,
-        ReceiverConfig(tmp_path / "rx", enable_feedback=True, streaming_repairs=True),
-    )
-    sizes = []
-    reap = SenderSession.reap
-
-    def track(self: SenderSession) -> None:
-        reap(self)
-        sizes.append(len(self.handles))
-
-    monkeypatch.setattr(SenderSession, "reap", track)
-    receiver.start()
-    try:
-        args = cli._build_rsync_parser().parse_args(
-            [
-                "--streaming-repairs",
-                "--no-feedback",
-                "--open-loop-max-rounds",
-                "3",
-                "--json",
-                "--state-file",
-                str(tmp_path / "state"),
-                "--dest-port",
-                str(receiver.bind_port),
-                "-r",
-                str(source),
-                "127.0.0.1:target/",
-            ]
-        )
-        assert cli._run_sync(args) == 0
-        output = json.loads(capsys.readouterr().out)
-        assert output["summary"]["sent"] == 6
-        assert all(r["outcome"] == "sent_unconfirmed" for r in output["results"])
-        assert sizes and max(sizes) < 4
-    finally:
-        receiver.stop()
 
 
 def test_streaming_keeps_pre_epoch_mtime_and_checksum_override_compatibility(

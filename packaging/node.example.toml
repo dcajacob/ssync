@@ -1,4 +1,4 @@
-# /etc/ssync/node.toml for `ssync node run --config /etc/ssync/node.toml`.
+# /etc/ssync/node.toml for `ssyncd --config /etc/ssync/node.toml`.
 # One end of a direct link; the other end names this node as its peer.
 
 [node]
@@ -6,12 +6,16 @@ peer = "192.0.2.10:9000"
 bind_host = "0.0.0.0"
 bind_port = 9000
 
-# Accept files from the peer here.
-incoming = "/var/lib/ssync/incoming"
-# Keep sending everything in here to the peer (the default downlink).
-outbox = "/var/lib/ssync/outbox"
-# Let the peer list and fetch these files on request.
-# export = "/var/lib/ssync/store"
+# The node's three directories default to inbox/, outbox/ and export/ under the
+# root. Each can be put elsewhere, or set to false to run without it.
+root = "/var/lib/ssync"
+# inbox = "/var/lib/ssync/inbox"      # files from the peer land here
+# outbox = "/var/lib/ssync/outbox"    # everything here is sent to the peer
+# export = "/var/lib/ssync/export"    # the peer may list, get, take and delete here
+
+# The peer may delete and take files in the export. There is no authentication,
+# so set this to false unless the link itself is trusted.
+allow_delete = true
 
 # Pace DATA to the link; 0 sends as fast as the host can.
 max_data_rate_bps = 0
@@ -19,7 +23,7 @@ max_data_rate_bps = 0
 chunk_size = 1200
 checksum_type = "sha256"
 
-# Let members of this group use `ssync node status`, `ls`, `get`, ...
+# Let members of this group use `ssync` against this node.
 control_group = "ssync"
 
 [global]
