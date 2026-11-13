@@ -22,7 +22,8 @@ from .output_dir import (
     clear_request_path,
     write_clear_request,
 )
-from .storage import STATE_DIR, payload_parts
+from .storage import STATE_DIR, payload_parts, unix_socket_path_problem
+from .types import ContentKind, MetadataType
 
 _RATE_WINDOW_S = 3.0
 _DETAIL_MAP_WIDTH = 96
@@ -33,6 +34,7 @@ _MODE_FEEDBACK_STICKY_S = 30.0
 _BEACON_LINK_STATE_FEEDBACK_THRESHOLD_MS = 5000
 _MODE_MIN_SWITCH_DWELL_S = 2.0
 _BEACON_FLASH_WINDOW_S = 0.6
+_IPC_RETRY_INTERVAL_S = 2.0
 _IPC_MAX_EVENTS_PER_REFRESH = 512
 _REPLAY_CURSOR_IDLE_S = 1.0
 _MANUAL_SELECTION_HOLD_S = 10.0
@@ -45,6 +47,8 @@ _CLEAR_CONFIRM_KEY = "x"
 _CLEAR_CONFIRM_WINDOW_S = 3.0
 _STATUS_MESSAGE_TTL_S = 3.0
 _NODE_POLL_INTERVAL_S = 2.0
+_FINISHED_LIMIT = 50
+_FINISHED_ROWS = 5
 _CHUNK_MAP_CSS = """
     #chunk-map-controls { height: 1; margin-top: 1; }
     #chunk-map-controls Button { height: 1; min-height: 1; min-width: 9;
@@ -85,6 +89,83 @@ class TransferSnapshot:
         if self.total_chunks <= 0:
             return 0.0
         return min(1.0, self.received_chunks / float(self.total_chunks))
+
+
+@dataclass(slots=True)
+class FinishedTransfer:
+    """An incoming file that reached a terminal state while the monitor ran."""
+
+    transfer_id_hex: str
+    file_name: str
+    file_size: int
+    state: str
+    finished_s: float
+    elapsed_s: float | None = None
+    new_bytes: int = 0
+    missing_chunks: int = 0
+
+    @property
+    def average_bps(self) -> float | None:
+        if self.elapsed_s is None or self.elapsed_s <= 0 or self.new_bytes <= 0:
+            return None
+        return self.new_bytes * 8 / self.elapsed_s
+
+
+def _finished_transfer_from_event(event: dict[str, object]) -> FinishedTransfer | None:
+    """Read a terminal event; one without a file name (an older receiver) or
+    for a listing reply is not a delivered file and gives nothing."""
+    transfer_id = str(event.get("transfer_id_hex", ""))
+    file_name = event.get("file_name")
+    if (
+        event.get("type") != "transfer_terminal"
+        or not transfer_id
+        or not isinstance(file_name, str)
+        or not file_name
+        or event.get("reply") is True
+    ):
+        return None
+    file_size = max(0, _safe_int(event.get("file_size", 0)))
+    missing = 0
+    ranges = event.get("missing_ranges", [])
+    for item in ranges if isinstance(ranges, list) else []:
+        if isinstance(item, list) and len(item) == 2:
+            missing += max(0, _safe_int(item[1]) - _safe_int(item[0]))
+    return FinishedTransfer(
+        transfer_id_hex=transfer_id,
+        file_name=file_name,
+        file_size=file_size,
+        state=str(event.get("state", "")),
+        finished_s=_safe_float(event.get("ts_s", 0.0)),
+        elapsed_s=_safe_float(event["elapsed_s"]) if "elapsed_s" in event else None,
+        new_bytes=min(
+            file_size,
+            max(0, _safe_int(event.get("new_chunks", 0)) * _safe_int(event.get("chunk_size", 0))),
+        ),
+        missing_chunks=missing,
+    )
+
+
+def _record_finished_transfer(finished: deque[FinishedTransfer], entry: FinishedTransfer) -> None:
+    """Put ``entry`` first. A transfer has one row: a later ending replaces
+    its earlier one (a retry reuses the ID), and a repeated notice changes nothing."""
+    for existing in finished:
+        if existing.transfer_id_hex == entry.transfer_id_hex:
+            if existing.finished_s >= entry.finished_s:
+                return
+            finished.remove(existing)
+            break
+    finished.appendleft(entry)
+
+
+def _outgoing_rate_bps(
+    previous: tuple[float, dict[str, int]] | None, current: tuple[float, dict[str, int]]
+) -> float | None:
+    """DATA rate this node is sending at, from two polls of its per-file byte
+    counters; None until there are two polls to compare."""
+    if previous is None or current[0] <= previous[0]:
+        return None
+    sent = sum(max(0, total - previous[1].get(key, 0)) for key, total in current[1].items())
+    return sent * 8 / (current[0] - previous[0])
 
 
 def _estimate_transfer_mode(snapshot: TransferSnapshot) -> tuple[str, str]:
@@ -166,6 +247,20 @@ def _safe_float(value: object, default: float = 0.0) -> float:
     return default
 
 
+def _is_listing_reply(manifest: dict[str, object]) -> bool:
+    """Whether a journalled transfer is a listing that answers one of this
+    node's requests, which the receiver keeps privately, not a delivered file."""
+    metadata = manifest.get("metadata")
+    kind = metadata.get(str(int(MetadataType.CONTENT_KIND))) if isinstance(metadata, dict) else None
+    if not isinstance(kind, str):
+        return False
+    try:
+        raw = bytes.fromhex(kind)
+    except ValueError:
+        return False
+    return bool(raw) and raw[0] != int(ContentKind.FILE)
+
+
 def _read_transfer_snapshots(output_dir: Path) -> list[TransferSnapshot]:
     journal_path = output_dir / STATE_DIR / "journal.json"
     if not journal_path.exists():
@@ -186,7 +281,7 @@ def _read_transfer_snapshots(output_dir: Path) -> list[TransferSnapshot]:
         if not isinstance(transfer, dict) or transfer.get("finalizing"):
             continue
         manifest = transfer.get("manifest", {})
-        if not isinstance(manifest, dict):
+        if not isinstance(manifest, dict) or _is_listing_reply(manifest):
             continue
         received_ranges_raw = transfer.get("received_ranges", [])
         if not isinstance(received_ranges_raw, list):
@@ -302,7 +397,7 @@ def _merge_monitor_ipc_events(
             else:
                 current.last_beacon_rx_s = max(current.last_beacon_rx_s, ts_s)
             continue
-        if event_type != "transfer_update":
+        if event_type != "transfer_update" or event.get("reply") is True:
             continue
         if current is None:
             current = TransferSnapshot(
@@ -452,6 +547,70 @@ def _format_bps(rate_bps: float) -> str:
     return f"{rate_bps:.0f} bps"
 
 
+def _format_duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f} s"
+    minutes, rest = divmod(int(seconds), 60)
+    if minutes < 60:
+        return f"{minutes}m {rest:02d}s"
+    return f"{minutes // 60}h {minutes % 60:02d}m"
+
+
+def _format_age(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 60:
+        return f"{seconds:.0f} s ago"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} min ago"
+    return f"{seconds / 3600:.1f} h ago"
+
+
+def _finished_result(entry: FinishedTransfer) -> tuple[str, str]:
+    if entry.state == "COMPLETE":
+        return ("verified", "green")
+    if entry.state == "HASH_MISMATCH":
+        return ("hash mismatch", "bold red")
+    if entry.state == "INCOMPLETE" and entry.missing_chunks:
+        return (f"incomplete, {entry.missing_chunks:,} missing", "yellow")
+    return (entry.state.lower().replace("_", " ") or "ended", "yellow")
+
+
+_FINISHED_COLUMNS = (("File", 40), ("Size", 12), ("Result", 28), ("Took", 10), ("Avg rate", 14))
+
+
+def _finished_transfers_text(
+    finished: deque[FinishedTransfer], *, now_s: float, rows: int = _FINISHED_ROWS
+) -> Text:
+    if not finished:
+        return Text("Nothing has finished since this monitor started.", style="grey62")
+    text = Text(no_wrap=True)
+    for label, width in _FINISHED_COLUMNS:
+        text.append(f"{label:<{width}}", style="bold grey70")
+    text.append("Finished", style="bold grey70")
+    for entry in list(finished)[: max(1, rows)]:
+        name_width = _FINISHED_COLUMNS[0][1] - 2
+        name = entry.file_name
+        if len(name) > name_width:
+            name = "…" + name[-(name_width - 1) :]  # the end tells files apart
+        result, style = _finished_result(entry)
+        rate = entry.average_bps
+        text.append("\n")
+        for (_label, width), (value, value_style) in zip(
+            _FINISHED_COLUMNS,
+            [
+                (name, ""),
+                (_format_bytes(entry.file_size), ""),
+                (result, style),
+                ("—" if entry.elapsed_s is None else _format_duration(entry.elapsed_s), ""),
+                ("—" if rate is None else _format_bps(rate), "cyan"),
+            ],
+            strict=True,
+        ):
+            text.append(f"{value:<{width}}", style=value_style)
+        text.append(_format_age(now_s - entry.finished_s), style="grey62")
+    return text
+
+
 def _progress_bar(width: int, ratio: float) -> Text:
     width = max(8, width)
     clamped = max(0.0, min(1.0, ratio))
@@ -561,19 +720,41 @@ def _format_transfer_file_name(
     return Text(visible, no_wrap=True)
 
 
-def _open_monitor_ipc_socket(path: Path | None) -> socket.socket | None:
+def _socket_is_abandoned(path: Path) -> bool:
+    """Whether a socket file is one a monitor left behind when it died."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            probe.connect(str(path))
+    except ConnectionRefusedError:
+        return True  # a socket nobody holds open
+    except OSError:
+        return False
+    return False
+
+
+def _open_monitor_ipc_socket(path: Path | None) -> tuple[socket.socket | None, str | None]:
+    """The socket live updates arrive on, or why there is none."""
     if path is None:
-        return None
+        return None, None
+    problem = unix_socket_path_problem(path)
+    if problem is not None:
+        return None, f"the monitor's {problem}; use a shorter directory"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_socket() and _socket_is_abandoned(path):
+            path.unlink(missing_ok=True)
         if path.exists() or path.is_symlink():
-            return None
+            return None, f"another monitor is open on this directory ({path.name} is in use)"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        sock.bind(str(path))
-        sock.setblocking(False)
-        return sock
-    except OSError:
-        return None
+        try:
+            sock.bind(str(path))
+            sock.setblocking(False)
+        except OSError:
+            sock.close()
+            raise
+        return sock, None
+    except OSError as exc:
+        return None, f"{path.name} could not be opened ({exc.strerror or exc})"
 
 
 class MonitorApp(App[int]):
@@ -581,6 +762,8 @@ class MonitorApp(App[int]):
 
     TITLE = "Space Sync Receiver Monitor"
     ENABLE_COMMAND_PALETTE = False
+    # Rows the widgets around the chunk bitmap take, so it fills what is left.
+    DETAIL_CHROME_ROWS = 32
     CSS = (
         _CHUNK_MAP_CSS
         + """
@@ -589,6 +772,7 @@ class MonitorApp(App[int]):
     #summary { height: auto; border: round $primary; padding: 0 1; }
     #transfers { height: 9; border: round $secondary; }
     #detail { height: auto; min-height: 7; border: round $accent; padding: 0 1; }
+    #finished { height: 8; border: round $warning; padding: 0 1; }
     #status { height: auto; padding: 0 1; }
     #peer-files { height: 10; border: round $success; }
     """
@@ -620,8 +804,17 @@ class MonitorApp(App[int]):
         self.refresh_interval_s = max(0.1, refresh_interval_s)
         self.monitor_ipc_socket = monitor_ipc_socket
         self.ipc_sock: socket.socket | None = None
+        # Why live updates are not arriving, when they are not.
+        self.ipc_problem: str | None = None
+        self._ipc_retry_s = 0.0
+        # Beacons on the link itself, whether or not a file is moving.
+        self.link_beacon_tx_s = 0.0
+        self.link_beacon_rx_s = 0.0
         self.transfer_history: dict[str, deque[tuple[float, int]]] = {}
         self.throughput_bps: dict[str, float] = {}
+        self.finished: deque[FinishedTransfer] = deque(maxlen=_FINISHED_LIMIT)
+        self.outgoing_bps: float | None = None
+        self._outgoing_sample: tuple[float, dict[str, int]] | None = None
         self.completed_count = 0
         self.completed_size = 0
         self.last_completed_scan_s = 0.0
@@ -659,6 +852,7 @@ class MonitorApp(App[int]):
             yield DataTable(id="transfers", cursor_type="row", zebra_stripes=True)
             yield self.chunk_map_controls()
             yield Static(id="detail", markup=False)
+            yield Static(id="finished", markup=False)
             if self.control_socket is not None:
                 yield DataTable(id="peer-files", cursor_type="row", zebra_stripes=True)
         yield Static(id="status", markup=False)
@@ -666,7 +860,7 @@ class MonitorApp(App[int]):
 
     def on_mount(self) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.ipc_sock = _open_monitor_ipc_socket(self.monitor_ipc_socket)
+        self._open_ipc()
         table = self.query_one(DataTable)
         table.border_title = "Transfers (Up/Down or j/k to select)"
         for label, width in [
@@ -679,6 +873,9 @@ class MonitorApp(App[int]):
         ]:
             table.add_column(label, key=label, width=width)
         self.query_one("#detail", Static).border_title = "Chunk bitmap · one pixel per chunk"
+        # A dashboard built on this one (the lab) may lay out no such panel.
+        for panel in self.query("#finished"):
+            panel.border_title = "Recently finished · newest first"
         if self.control_socket is not None:
             peer_table = self.query_one("#peer-files", DataTable)
             peer_table.border_title = "Peer files (Tab to select · g: get now)"
@@ -692,6 +889,10 @@ class MonitorApp(App[int]):
 
     def on_unmount(self) -> None:
         self.close_ipc()
+
+    def _open_ipc(self) -> None:
+        self.ipc_sock, self.ipc_problem = _open_monitor_ipc_socket(self.monitor_ipc_socket)
+        self._ipc_retry_s = time.monotonic() + _IPC_RETRY_INTERVAL_S
 
     def close_ipc(self) -> None:
         if self.ipc_sock is not None:
@@ -710,7 +911,18 @@ class MonitorApp(App[int]):
         selected_id = (
             self.snapshots[self.selected_index].transfer_id_hex if self.snapshots else None
         )
+        if self.ipc_sock is None and self.ipc_problem is not None and now >= self._ipc_retry_s:
+            self._open_ipc()  # e.g. the other monitor has closed since
         events = _drain_monitor_ipc_events(self.ipc_sock)
+        for event in events:
+            if event.get("type") == "beacon_tx":
+                self.link_beacon_tx_s = max(
+                    self.link_beacon_tx_s, _safe_float(event.get("ts_s", 0.0))
+                )
+            elif event.get("type") == "beacon_rx":
+                self.link_beacon_rx_s = max(
+                    self.link_beacon_rx_s, _safe_float(event.get("ts_s", 0.0))
+                )
         acknowledged_at = clear_acknowledged_at(self.output_dir)
         if (
             not self._last_clear_ack_s
@@ -753,6 +965,9 @@ class MonitorApp(App[int]):
         for event in events:
             if event.get("type") == "transfer_terminal" and event.get("state") == "COMPLETE":
                 self.last_completed_scan_s = 0
+            finished = _finished_transfer_from_event(event)
+            if finished is not None:
+                _record_finished_transfer(self.finished, finished)
             transfer_id = str(event.get("transfer_id_hex", ""))
             if (
                 event.get("type") != "transfer_terminal"
@@ -981,6 +1196,7 @@ class MonitorApp(App[int]):
         self, status: dict[str, object] | None, files: list[dict[str, object]], error: str | None
     ) -> None:
         self.node_status = status
+        self._update_outgoing_rate(status)
         table = self.query_one("#peer-files", DataTable)
         if error is not None:
             table.border_subtitle = f"node unreachable: {error}"
@@ -1004,6 +1220,23 @@ class MonitorApp(App[int]):
             )
         if files:
             table.move_cursor(row=min(row, len(files) - 1))
+
+    def _update_outgoing_rate(self, status: dict[str, object] | None) -> None:
+        sending = status.get("sending") if status is not None else None
+        totals: dict[str, int] = {}
+        for item in sending if isinstance(sending, list) else []:
+            if not isinstance(item, dict) or "sent_data_bytes" not in item:
+                sending = None  # a node from before it reported byte counters
+                break
+            key = str(item.get("transfer_id") or item.get("path", ""))
+            totals[key] = max(0, _safe_int(item["sent_data_bytes"]))
+        if not isinstance(sending, list):
+            self._outgoing_sample = None
+            self.outgoing_bps = None
+            return
+        sample = (time.monotonic(), totals)
+        self.outgoing_bps = _outgoing_rate_bps(self._outgoing_sample, sample)
+        self._outgoing_sample = sample
 
     def _node_action(self, request: dict[str, object], done: str) -> None:
         from .node_control import ControlError, call
@@ -1076,6 +1309,7 @@ class MonitorApp(App[int]):
     def _reset_transfer_metrics(self, *, preserve_pending_clear_events: bool = False) -> None:
         self.transfer_history.clear()
         self.throughput_bps.clear()
+        self.finished.clear()
         self.snapshots = []
         self._completed_replays.clear()
         self.previous_active_ids.clear()
@@ -1096,6 +1330,28 @@ class MonitorApp(App[int]):
     @property
     def active_count(self) -> int:
         return sum(not snapshot.completed_replay for snapshot in self.snapshots)
+
+    @property
+    def incoming_bps(self) -> float:
+        """New file data arriving now, over every active transfer."""
+        return sum(
+            self.throughput_bps.get(snapshot.transfer_id_hex, 0.0)
+            for snapshot in self.snapshots
+            if not snapshot.completed_replay
+        )
+
+    def _rate_summary(self) -> Text:
+        incoming = self.incoming_bps
+        text = Text("rate: ", style="grey62")
+        text.append("in ", style="grey62")
+        text.append(_format_bps(incoming), style="bold cyan" if incoming > 0 else "grey50")
+        if self.outgoing_bps is not None:
+            text.append("   out ", style="grey62")
+            text.append(
+                _format_bps(self.outgoing_bps),
+                style="bold green" if self.outgoing_bps > 0 else "grey50",
+            )
+        return text
 
     def update_dashboard(self) -> None:
         summary = Text()
@@ -1121,14 +1377,12 @@ class MonitorApp(App[int]):
         summary.append(self.displayed_mode[0], style=self.displayed_mode[1])
         now_s = time.monotonic()
         beacon_rx_active = any(
-            snapshot.last_beacon_rx_s > 0
-            and (now_s - snapshot.last_beacon_rx_s) <= _BEACON_FLASH_WINDOW_S
-            for snapshot in self.snapshots
+            heard > 0 and (now_s - heard) <= _BEACON_FLASH_WINDOW_S
+            for heard in (self.link_beacon_rx_s, *(s.last_beacon_rx_s for s in self.snapshots))
         )
         beacon_tx_active = any(
-            snapshot.last_beacon_tx_s > 0
-            and (now_s - snapshot.last_beacon_tx_s) <= _BEACON_FLASH_WINDOW_S
-            for snapshot in self.snapshots
+            sent > 0 and (now_s - sent) <= _BEACON_FLASH_WINDOW_S
+            for sent in (self.link_beacon_tx_s, *(s.last_beacon_tx_s for s in self.snapshots))
         )
         beacon_summary = Text("beacons: ", style="grey62")
         beacon_summary.append("S->R ", style="grey62")
@@ -1141,7 +1395,15 @@ class MonitorApp(App[int]):
         header.append(f"output_dir={self.output_dir}\n", style="grey70")
         header.append(summary)
         header.append("\n")
+        header.append(self._rate_summary())
+        header.append("\n")
         header.append(beacon_summary)
+        if self.ipc_problem is not None:
+            header.append(
+                f"\nlive updates off: {self.ipc_problem}. Progress comes from the "
+                "journal only: no beacon lights, no finished list.",
+                style="bold yellow",
+            )
         if self.snapshots:
             selected = self.snapshots[self.selected_index]
             if selected.repair_window_chunks:
@@ -1149,6 +1411,11 @@ class MonitorApp(App[int]):
         self.query_one("#summary", Static).update(header)
         message, style = self.status_message or ("", "")
         self.query_one("#status", Static).update(Text(message, style=style))
+        for panel in self.query("#finished").results(Static):
+            panel.update(_finished_transfers_text(self.finished, now_s=now_s))
+            panel.border_subtitle = (
+                f"{len(self.finished)} since monitor start" if self.finished else ""
+            )
 
         table = self.query_one(DataTable)
         ids = [snapshot.transfer_id_hex for snapshot in self.snapshots]
@@ -1244,7 +1511,8 @@ class MonitorApp(App[int]):
             self.chunk_map_anchor = 0
             self.chunk_map_follow = True
         width = max(1, detail.content_size.width or _DETAIL_MAP_WIDTH)
-        height = max(4, min(_DETAIL_MAP_HEIGHT, self.size.height - 23))
+        chrome = self.DETAIL_CHROME_ROWS + (2 if self.ipc_problem is not None else 0)
+        height = max(4, min(_DETAIL_MAP_HEIGHT, self.size.height - chrome))
         cursor = (
             selected.arrival_cursor_chunk
             if selected.arrival_cursor_chunk >= 0

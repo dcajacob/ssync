@@ -462,6 +462,52 @@ def test_idle_credit_is_limited_to_one_chunk(monkeypatch: pytest.MonkeyPatch) ->
     assert now[0] == pytest.approx(110.2)
 
 
+def test_late_wakeups_do_not_lower_the_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    sender = SpaceSyncSender(
+        SenderConfig(streaming_repairs=False, chunk_size=100, max_data_rate_bps=8000)
+    )
+    now = [10.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    # Every sleep ends 2 ms late, as real ones do.
+    monkeypatch.setattr(
+        sender._pacing._condition, "wait", lambda delay: now.__setitem__(0, now[0] + delay + 0.002)
+    )
+    for _ in range(50):
+        assert sender._pace_data(ADDR, 100)
+    # One chunk every 0.1 s: 5 s in all, not the 5.1 s of fifty late starts.
+    assert now[0] == pytest.approx(15.0, abs=0.003)
+
+
+def test_a_long_stall_is_made_up_only_in_part(monkeypatch: pytest.MonkeyPatch) -> None:
+    sender = SpaceSyncSender(
+        SenderConfig(streaming_repairs=False, chunk_size=100, max_data_rate_bps=800_000)
+    )
+    now = [10.0]
+    stalls = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        sender._pacing._condition,
+        "wait",
+        lambda delay: now.__setitem__(0, now[0] + delay + (stalls.pop() if stalls else 0.0)),
+    )
+    assert sender._pace_data(ADDR, 100)  # woken a second late
+    woken = now[0]
+    for _ in range(10):  # 10 ms of the lost second is owed: ten chunks at 1 ms each
+        assert sender._pace_data(ADDR, 100)
+    assert now[0] == woken
+    assert sender._pace_data(ADDR, 100)
+    assert now[0] == pytest.approx(woken + 0.001)
+    # Credit owed for a stall is not kept through a pause in sending.
+    stalls.append(1.0)
+    assert sender._pace_data(ADDR, 100)
+    now[0] += 5
+    resumed = now[0]
+    assert sender._pace_data(ADDR, 100)
+    assert now[0] == resumed
+    assert sender._pace_data(ADDR, 100)
+    assert now[0] == pytest.approx(resumed + 0.001)
+
+
 def test_paced_repair_deadline_prevents_a_late_datagram() -> None:
     sender = SpaceSyncSender(SenderConfig(streaming_repairs=False, max_data_rate_bps=1))
     sock = Mock(spec=socket.socket)

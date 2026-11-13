@@ -152,6 +152,17 @@ def test_a_second_node_cannot_take_a_live_control_socket(
     assert oct(sock.stat().st_mode & 0o777) == "0o600"
 
 
+def test_a_control_socket_path_too_long_is_explained(
+    tmp_path: Path, ports: tuple[int, int]
+) -> None:
+    deep = tmp_path / ("d" * 110) / "node.sock"
+    with make_node(ports[0], ports[1], tmp_path / "n") as node:
+        with pytest.raises(ValueError, match="--control-socket") as refused:
+            ControlServer(node, deep)
+    assert "limit for Unix sockets" in str(refused.value)
+    assert not deep.parent.exists()
+
+
 def test_stale_control_socket_is_replaced(tmp_path: Path, ports: tuple[int, int]) -> None:
     stale = tmp_path / "stale.sock"
     leftover = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -675,6 +686,10 @@ def test_stopping_the_node_does_not_mark_its_outbox_cancelled(
     with craft:
         wait_for(lambda: outbox_states(craft).get("slow.bin") == "sending")
         transfer_id = craft.session().live_handles()[0].manifest.transfer_id
+        # The monitor's outgoing rate comes from this per-file byte counter.
+        wait_for(lambda: craft.status()["sending"][0]["sent_data_bytes"] >= 2000)
+        row = craft.status()["sending"][0]
+        assert row["transfer_id"] == transfer_id.hex() and row["sent_data_bytes"] % 1000 == 0
     state = json.loads((tmp_path / "craft" / "in" / ".ssync-state" / "outbox.json").read_text())
     assert state["slow.bin"]["outcome"] == "interrupted"
     assert state["slow.bin"]["transfer_id"] == transfer_id.hex()

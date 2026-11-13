@@ -49,7 +49,7 @@ from .output_dir import (
 from .ranges import ChunkTracker, limit_ranges_to_chunk_budget, summarize_ranges
 from .repair_pipeline import MAX_BATCH_CHUNKS, MAX_REPAIR_STATUS_BYTES, RepairPipeline
 from .repair_window import RepairLink
-from .storage import STATE_DIR, ReceiverStorage, payload_parts
+from .storage import STATE_DIR, ReceiverStorage, payload_parts, unix_socket_path_problem
 from .streaming_frontier import PrimaryFrontier
 from .types import (
     CHECKSUM_DIGEST_SIZES,
@@ -124,6 +124,11 @@ class _TransferStateData:
     finalization_retry_after_s: float = 0.0
     cancelled: bool = False
     cancellation_retry_after_s: float = 0.0
+    # When this process took the transfer up, and how many chunks it already
+    # held then (a transfer restored after a restart), for the monitor's
+    # duration and average rate of a finished file.
+    started_s: float = 0.0
+    received_at_start: int = 0
 
 
 @dataclass(slots=True)
@@ -227,6 +232,7 @@ class SpaceSyncReceiver:
         self._pending_pre_metadata: dict[bytes, _PendingPreMetadata] = {}
         self._pending_pre_metadata_total_bytes = 0
         self._monitor_ipc_send_sock: socket.socket | None = None
+        self._monitor_ipc_unusable = False
         self._clear_pending = False
         self._clear_generation: str | None = None
         self._clear_physically_completed = False
@@ -332,6 +338,42 @@ class SpaceSyncReceiver:
         )
         return True
 
+    def discard_reply(self, token: bytes) -> int:
+        """The request this listing answers is no longer waiting: drop it."""
+        key = int(MetadataType.IN_REPLY_TO)
+        with self._lock:
+            if self._stop_event.is_set():
+                return 0  # stopped: what was journalled is dropped at the next start
+            abandoned = [
+                (tid, transfer)
+                for tid, transfer in self._transfers.items()
+                if self._reply_destination(transfer.manifest) is not None
+                and transfer.manifest.metadata.get(key) == token
+            ]
+            return sum(self._drop_reply_locked(tid, transfer) for tid, transfer in abandoned)
+
+    def _drop_reply_locked(self, transfer_id: bytes, transfer: _TransferStateData) -> bool:
+        """Stop collecting a listing nobody is waiting for, and tell its sender."""
+        if transfer.cancelled or (transfer.finalized and not transfer.repair_suspended):
+            return False  # already going, or being verified: let that finish
+        transfer.cancelled = True
+        self._remember_cancelled_id(transfer_id)
+        transfer.finalized = True
+        transfer.repair_suspended = True
+        transfer.repair_pipeline.batches.clear()
+        self._mark_journal_dirty_locked()
+        self._retry_cancelled_transfers_locked()
+        sock = self._rx_sock
+        if sock is not None and self.config.enable_feedback:
+            self._sendto_best_effort(
+                sock,
+                encode_request_result(transfer_id, ResultCode.NOT_PERMITTED),
+                self._effective_reply_addr(transfer),
+                reason="reply_abandoned",
+            )
+        LOGGER.debug("transfer_id=%s listing reply abandoned", transfer_id.hex())
+        return True
+
     def _retry_cancelled_transfers_locked(self) -> None:
         now = time.monotonic()
         pending = [
@@ -365,6 +407,7 @@ class SpaceSyncReceiver:
                 state="CANCELLED",
                 missing_ranges=[],
                 backfill_chunks=transfer.backfill_chunks,
+                transfer=transfer,
             )
 
     def _supersedes_locked(self, holder: _TransferStateData, manifest: TransferManifest) -> bool:
@@ -458,6 +501,15 @@ class SpaceSyncReceiver:
             self.bind_port = self._rx_sock.getsockname()[1]
             self.node_id = self._load_node_id()
             self._load_journal()
+            ipc_path = self._monitor_ipc_socket_path()
+            problem = unix_socket_path_problem(ipc_path) if ipc_path is not None else None
+            self._monitor_ipc_unusable = problem is not None
+            if problem is not None:
+                LOGGER.warning(
+                    "a monitor will get no live updates: its %s (%s); use a shorter directory",
+                    problem,
+                    ipc_path,
+                )
         except BaseException:
             if self._rx_sock is not None and self._shared_socket is None:
                 self._rx_sock.close()
@@ -771,6 +823,7 @@ class SpaceSyncReceiver:
         """A node beacon keeps every unfinished transfer from that host alive."""
         now = time.monotonic()
         with self._lock:
+            self.note_beacon("rx", now)
             self._peer_heard_s[source_addr[0]] = now
             for transfer in self._transfers.values():
                 if transfer.finalized or transfer.source_addr[0] != source_addr[0]:
@@ -836,6 +889,15 @@ class SpaceSyncReceiver:
                         sock,
                         manifest.transfer_id,
                         ResultCode.SUPERSEDED,
+                        self._reply_addr_for(manifest, source_addr),
+                    )
+                elif self._reply_destination(manifest) is not None:
+                    # A listing given up on here. Its sender may have missed the
+                    # notice and still be offering it: say again that it can stop.
+                    self._refuse_transfer_locked(
+                        sock,
+                        manifest.transfer_id,
+                        ResultCode.NOT_PERMITTED,
                         self._reply_addr_for(manifest, source_addr),
                     )
                 return
@@ -924,12 +986,16 @@ class SpaceSyncReceiver:
         reply_destination = self._reply_destination(manifest)
         if reply_destination is not None:
             token = manifest.metadata.get(int(MetadataType.IN_REPLY_TO), b"")
-            if not (
+            # One already delivered is answered below like any finished transfer.
+            if manifest.transfer_id not in self._completed and not (
                 self.reply_expected is not None
                 and len(token) == TRANSFER_ID_SIZE
                 and self.reply_expected(token, self._content_kind(manifest))
             ):
-                # Nobody here asked for this listing.
+                # Nobody here asked for this listing, or whoever did has given up.
+                held = self._transfers.get(manifest.transfer_id)
+                if held is not None:
+                    self._drop_reply_locked(manifest.transfer_id, held)
                 self._refuse_transfer_locked(
                     sock, manifest.transfer_id, ResultCode.NOT_PERMITTED, reply_addr
                 )
@@ -1090,6 +1156,7 @@ class SpaceSyncReceiver:
                 reply_addr=reply,
                 last_activity_s=time.monotonic(),
                 last_activity_wall_s=time.time(),
+                started_s=time.monotonic(),
             )
             self._transfer_ids_by_signature[self._manifest_signature(manifest)] = (
                 manifest.transfer_id
@@ -2180,6 +2247,7 @@ class SpaceSyncReceiver:
             state=state.name,
             missing_ranges=missing_ranges,
             backfill_chunks=transfer.backfill_chunks,
+            transfer=transfer,
         )
         if self.config.enable_feedback:
             for _ in range(self.config.status_repeat):
@@ -2394,7 +2462,7 @@ class SpaceSyncReceiver:
 
     def _publish_monitor_event(self, payload: dict[str, object]) -> None:
         ipc_path = self._monitor_ipc_socket_path()
-        if ipc_path is None:
+        if ipc_path is None or self._monitor_ipc_unusable:
             return
         sock = self._ensure_monitor_ipc_sender()
         if sock is None:
@@ -2463,6 +2531,8 @@ class SpaceSyncReceiver:
                 "adaptive_repair_window": self.config.adaptive_repair_window,
                 "repair_retry_timeout_s": self._repair_response_timeout(transfer),
                 "adaptive_repair_timeout": self.config.adaptive_repair_timeout,
+                # A listing answers a request; the monitor shows delivered files.
+                "reply": self._reply_destination(transfer.manifest) is not None,
                 "ts_s": now,
             }
         )
@@ -2500,6 +2570,14 @@ class SpaceSyncReceiver:
             }
         )
 
+    def note_beacon(self, direction: str, timestamp_s: float | None = None) -> None:
+        """Tell a monitor the link carried a beacon, whether or not a file is moving."""
+        if direction not in {"tx", "rx"}:
+            return
+        now = time.monotonic() if timestamp_s is None else timestamp_s
+        with self._lock:
+            self._publish_monitor_event({"type": f"beacon_{direction}", "ts_s": now})
+
     def _publish_beacon_event_locked(
         self,
         transfer: _TransferStateData,
@@ -2529,17 +2607,33 @@ class SpaceSyncReceiver:
         state: str,
         missing_ranges: list[tuple[int, int]],
         backfill_chunks: int,
+        transfer: _TransferStateData | None = None,
     ) -> None:
-        self._publish_monitor_event(
-            {
-                "type": "transfer_terminal",
-                "transfer_id_hex": transfer_id_hex,
-                "state": state,
-                "missing_ranges": [list(item) for item in missing_ranges],
-                "backfill_chunks": backfill_chunks,
-                "ts_s": time.monotonic(),
-            }
-        )
+        now = time.monotonic()
+        payload: dict[str, object] = {
+            "type": "transfer_terminal",
+            "transfer_id_hex": transfer_id_hex,
+            "state": state,
+            "missing_ranges": [list(item) for item in missing_ranges],
+            "backfill_chunks": backfill_chunks,
+            "ts_s": now,
+        }
+        if transfer is not None:
+            manifest = transfer.manifest
+            received = transfer.tracker.received_count()
+            payload.update(
+                file_name=manifest.file_name,
+                file_size=manifest.file_size,
+                chunk_size=manifest.chunk_size,
+                total_chunks=manifest.total_chunks,
+                received_chunks=received,
+                new_chunks=max(0, received - transfer.received_at_start),
+                # A listing answers a request and is not a delivered file.
+                reply=self._reply_destination(manifest) is not None,
+            )
+            if transfer.started_s > 0:
+                payload["elapsed_s"] = max(0.0, now - transfer.started_s)
+        self._publish_monitor_event(payload)
 
     def _maybe_handle_clear_request(self) -> None:
         with self._lock:
@@ -2908,6 +3002,14 @@ class SpaceSyncReceiver:
             part_relative = Path(migrated)
         elif part_relative.parent != Path(STATE_DIR):
             return None
+        if self._reply_destination(manifest) is not None:
+            # A listing answers a request made by a process that has since
+            # stopped, so nobody is waiting for it: its partial copy goes too.
+            try:
+                self._storage.unlink(str(part_relative))
+            except (OSError, ValueError):
+                LOGGER.debug("stale listing reply not removed", exc_info=True)
+            return None
         part_path = self.config.output_dir / part_relative
         final_path = self._safe_destination_path(manifest.file_name)
         if final_path is None:
@@ -2931,6 +3033,8 @@ class SpaceSyncReceiver:
             cancelled=cancelled,
             finalized=cancelled,
             repair_suspended=cancelled,
+            started_s=time.monotonic(),
+            received_at_start=tracker.received_count(),
             last_activity_s=time.monotonic(),
             last_activity_wall_s=self._coerce_optional_float(
                 raw.get("last_activity_wall_s"), time.time()

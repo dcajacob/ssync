@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -286,3 +289,113 @@ def test_an_empty_file_is_not_held_back_by_a_higher_priority_one(tmp_path: Path)
         assert nothing.wait_primary(2)  # the slow file would take 200 s
         assert not slow.primary_done.is_set()
         session.cancel_transfer(slow)
+
+
+def test_a_background_listing_is_not_held_up_by_a_file_being_sent(
+    link: tuple[Endpoint, Endpoint], tmp_path: Path
+) -> None:
+    craft, ground = link
+    big = tmp_path / "big.bin"
+    big.write_bytes(os.urandom(2_000_000))  # about 2 s at 8 Mbit/s
+    session = craft.session_for(("127.0.0.1", ground.bind_port))
+    streaming = session.submit(big, remote_name="big.bin")
+    wait_for(lambda: streaming.cursor > 200, timeout=5)
+    # Asked for as an automatic refresh is: without "now".
+    listing = ground.requests.list_files(timeout=5)
+    assert not streaming.primary_done.is_set()  # it did not wait for the file
+    assert {entry["path"] for entry in listing} >= {"logs/a.bin", "top.bin"}
+    assert streaming.wait(20).outcome == "verified_complete"
+    assert received(ground, "big.bin").read_bytes() == big.read_bytes()
+
+
+@contextlib.contextmanager
+def slow_link(tmp_path: Path, **craft_sender: object) -> Iterator[tuple[Endpoint, Endpoint]]:
+    """A link on which the craft's listing takes many seconds to send."""
+    export = tmp_path / "wide-export"
+    export.mkdir()
+    for index in range(200):
+        (export / f"file-{index:03}.bin").write_bytes(b"x")
+    with (
+        # One chunk a second.
+        make_node(
+            tmp_path / "craft-in", export=export, max_data_rate_bps=8_000, **craft_sender
+        ) as craft,
+        make_node(tmp_path / "ground-in") as ground,
+    ):
+        craft.set_peer("127.0.0.1", ground.bind_port)
+        ground.set_peer("127.0.0.1", craft.bind_port)
+        yield craft, ground
+
+
+def _reply_parts(ground: Endpoint) -> list[Path]:
+    return list((received(ground, "") / ".ssync-state").glob(".*.part"))
+
+
+def _replies_being_sent(craft: Endpoint, ground: Endpoint) -> list[str]:
+    session = craft.session_if_open(("127.0.0.1", ground.bind_port))
+    return [h.manifest.file_name for h in session.live_handles()] if session else []
+
+
+def test_a_listing_given_up_on_is_dropped_at_both_ends(tmp_path: Path) -> None:
+    # The craft repeats its offer only every 10 s, so it is the ground's own
+    # notice that ends this within the time allowed.
+    with slow_link(tmp_path) as (craft, ground):
+        receiver = ground.receiver
+        assert receiver is not None
+        with pytest.raises(TimeoutError, match="did not arrive"):
+            ground.requests.list_files(timeout=1.5)
+        # The ground keeps nothing of it, and the craft stops sending it.
+        wait_for(lambda: receiver.active_transfer_count() == 0, timeout=3)
+        wait_for(lambda: not _reply_parts(ground), timeout=3)
+        wait_for(lambda: not _replies_being_sent(craft, ground), timeout=3)
+        session = craft.session_if_open(("127.0.0.1", ground.bind_port))
+        assert session is not None
+        assert [h.wait(1).outcome for h in session.handles] == ["refused"]
+
+
+def test_a_listing_still_offered_after_its_request_ended_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The requester's own notice is best effort; a repeat of the offer settles it."""
+    with slow_link(tmp_path, periodic_metadata_interval_s=0.2) as (craft, ground):
+        receiver = ground.receiver
+        assert receiver is not None
+        monkeypatch.setattr(receiver, "discard_reply", lambda token: 0)
+        with pytest.raises(TimeoutError, match="did not arrive"):
+            ground.requests.list_files(timeout=1.5)
+        wait_for(lambda: receiver.active_transfer_count() == 0, timeout=3)
+        wait_for(lambda: not _reply_parts(ground), timeout=3)
+        wait_for(lambda: not _replies_being_sent(craft, ground), timeout=3)
+
+
+def test_a_partly_received_listing_is_not_kept_across_a_restart(tmp_path: Path) -> None:
+    with slow_link(tmp_path) as (_, ground):
+        _check_listing_dropped_at_restart(ground, tmp_path)
+
+
+def _check_listing_dropped_at_restart(ground: Endpoint, tmp_path: Path) -> None:
+    assert ground.receiver is not None
+    outcome: list[BaseException] = []
+
+    def ask() -> None:
+        try:
+            ground.requests.list_files(timeout=4)
+        except TimeoutError as exc:
+            outcome.append(exc)
+
+    asking = threading.Thread(target=ask)
+    asking.start()
+    try:
+        wait_for(lambda: bool(_reply_parts(ground)), timeout=3)
+        ground.stop()
+        journal = tmp_path / "ground-in" / ".ssync-state" / "journal.json"
+        held = json.loads(journal.read_text())["transfers"]
+        assert [entry["manifest"]["file_name"].startswith("reply-") for entry in held] == [True]
+        with make_node(tmp_path / "ground-in") as restarted:
+            assert restarted.receiver is not None
+            assert restarted.receiver.active_transfer_count() == 0
+            assert not _reply_parts(restarted)
+            assert json.loads(journal.read_text())["transfers"] == []
+    finally:
+        asking.join(10)
+    assert len(outcome) == 1

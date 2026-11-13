@@ -195,6 +195,12 @@ accepts such a transfer only while a request with that token is waiting for it,
 keeps it out of its published files, and refuses any other with NOT_PERMITTED.
 A GET answer is the file itself, with IN_REPLY_TO set, published normally.
 
+A listing requested with NOW also goes ahead of other listings. A requester
+that stops waiting drops what it holds of the listing and answers
+its transfer ID with NOT_PERMITTED, as it does any later METADATA for it, so
+the responder stops sending. A partly received listing is not kept across a
+restart of the requester.
+
 GET without NOW queues the file behind the node's current work. With NOW it
 pre-empts the file in progress, which keeps its position and resumes
 afterwards; a later NOW goes ahead of an earlier one. A GET for a file already

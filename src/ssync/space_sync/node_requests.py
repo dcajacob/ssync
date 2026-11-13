@@ -58,9 +58,11 @@ _REPLY_KINDS = {
 }
 _LISTING_LIMIT = 200_000
 _SERVED_TOKEN_LIMIT = 1024
-# A listing asked for "now" (someone is waiting) goes ahead of any file; a
-# background refresh queues behind the files already going down.
+# A listing goes ahead of any file: it is small, and one left to queue behind
+# bulk data is given up on by its requester long before it is sent. One asked
+# for "now" (someone is waiting) also goes ahead of a background refresh.
 _REPLY_PRIORITY = 1 << 40
+_BACKGROUND_REPLY_PRIORITY = _REPLY_PRIORITY - 1
 
 
 class RequestRefused(Exception):
@@ -159,6 +161,11 @@ class RequestClient:
         finally:
             with self._lock:
                 self._pending.pop(token, None)
+            receiver = self.endpoint.receiver
+            if op in _REPLY_KINDS and not pending.delivered.is_set() and receiver is not None:
+                # Given up on: drop whatever of the answer has arrived, and say so,
+                # so neither end keeps a listing nobody will read.
+                receiver.discard_reply(token)
 
     def list_files(
         self,
@@ -169,8 +176,9 @@ class RequestClient:
         now: bool = False,
         timeout: float = 30.0,
     ) -> list[dict[str, Any]]:
-        """The peer's export listing. ``now`` sends it ahead of the peer's files;
-        without it, it waits its turn (as an automatic refresh should)."""
+        """The peer's export listing. It is sent ahead of the peer's files;
+        ``now`` also puts it ahead of listings asked for without it (as an
+        automatic refresh is)."""
         fields = {int(RequestField.RECURSIVE): b"\x01" if recursive else b"\x00"}
         if path:
             fields[int(RequestField.PATH)] = path.encode("utf-8")
@@ -399,7 +407,7 @@ class RequestServer:
                 spooled,
                 remote_name=f"reply-{token.hex()}.jsonl",
                 metadata=_reply_metadata(token, kind),
-                priority=_REPLY_PRIORITY if now else 0,
+                priority=_REPLY_PRIORITY if now else _BACKGROUND_REPLY_PRIORITY,
             )
         except BaseException:
             spooled.unlink(missing_ok=True)

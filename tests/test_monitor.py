@@ -7,22 +7,28 @@ import socket
 import time
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 import pytest
 from textual.widgets import Button, DataTable, Static
 
 from ssync.space_sync.monitor import (
     _FILE_COLUMN_WIDTH,
+    FinishedTransfer,
     MonitorApp,
     TransferSnapshot,
     _autoselect_active_transfer_index,
     _autoselect_new_transfer_index,
     _estimate_overall_mode,
     _estimate_transfer_mode,
+    _finished_transfer_from_event,
+    _finished_transfers_text,
     _format_transfer_file_name,
     _merge_monitor_ipc_events,
+    _outgoing_rate_bps,
     _position_meter,
     _read_transfer_snapshots,
+    _record_finished_transfer,
     _repair_window_label,
     _stabilize_overall_mode,
 )
@@ -1471,3 +1477,314 @@ def test_position_meter_marks_the_visible_slice_of_the_file() -> None:
     # A page much smaller than one cell still shows, and the whole file fills the bar.
     assert _position_meter(999_990, 1_000_000, 1_000_000, width=10).plain.count("█") == 1
     assert _position_meter(0, 5, 5, width=10).plain == "[██████████] 100% of file"
+
+
+def _terminal_event(transfer_id: str = "id0", **fields: object) -> dict[str, object]:
+    return {
+        "type": "transfer_terminal",
+        "transfer_id_hex": transfer_id,
+        "state": "COMPLETE",
+        "missing_ranges": [],
+        "backfill_chunks": 0,
+        "ts_s": 100.0,
+        "file_name": "pass.bin",
+        "file_size": 1_000_000,
+        "chunk_size": 1000,
+        "total_chunks": 1000,
+        "received_chunks": 1000,
+        "new_chunks": 1000,
+        "reply": False,
+        "elapsed_s": 4.0,
+        **fields,
+    }
+
+
+def test_finished_transfer_reads_name_duration_and_average_rate() -> None:
+    done = _finished_transfer_from_event(_terminal_event())
+    assert done is not None
+    assert (done.file_name, done.file_size, done.state) == ("pass.bin", 1_000_000, "COMPLETE")
+    assert done.elapsed_s == 4.0 and done.average_bps == 2_000_000
+
+    # Resumed after a restart: only the chunks received since then are timed.
+    resumed = _finished_transfer_from_event(_terminal_event(new_chunks=250, elapsed_s=1.0))
+    assert resumed is not None and resumed.average_bps == 2_000_000
+
+    partial = _finished_transfer_from_event(
+        _terminal_event(state="INCOMPLETE", missing_ranges=[[10, 14], [20, 21]])
+    )
+    assert partial is not None and partial.missing_chunks == 5
+
+    # Already on disk: nothing new arrived, so there is no rate to show.
+    existing = _finished_transfer_from_event(_terminal_event(new_chunks=0))
+    assert existing is not None and existing.average_bps is None
+
+
+def test_finished_transfer_skips_listings_and_events_without_a_file_name() -> None:
+    assert _finished_transfer_from_event(_terminal_event(reply=True)) is None
+    old_receiver = {"type": "transfer_terminal", "transfer_id_hex": "id0", "backfill_chunks": 9}
+    assert _finished_transfer_from_event(old_receiver) is None
+    assert _finished_transfer_from_event({**_terminal_event(), "type": "transfer_update"}) is None
+
+
+def test_finished_list_keeps_one_row_per_transfer_newest_first() -> None:
+    finished: deque[FinishedTransfer] = deque(maxlen=2)
+
+    def record(**fields: object) -> None:
+        entry = _finished_transfer_from_event(_terminal_event(**fields))
+        assert entry is not None
+        _record_finished_transfer(finished, entry)
+
+    record(transfer_id="a", state="INCOMPLETE", ts_s=10.0)
+    record(transfer_id="b", ts_s=20.0)
+    record(transfer_id="a", state="INCOMPLETE", ts_s=10.0)  # the same notice again
+    assert [(f.transfer_id_hex, f.state) for f in finished] == [
+        ("b", "COMPLETE"),
+        ("a", "INCOMPLETE"),
+    ]
+    record(transfer_id="a", ts_s=30.0)  # the retry finished under the same ID
+    assert [(f.transfer_id_hex, f.state) for f in finished] == [
+        ("a", "COMPLETE"),
+        ("b", "COMPLETE"),
+    ]
+    record(transfer_id="c", ts_s=40.0)
+    assert [f.transfer_id_hex for f in finished] == ["c", "a"]
+
+
+def test_finished_text_shows_result_duration_rate_and_age() -> None:
+    finished: deque[FinishedTransfer] = deque()
+    assert "Nothing has finished" in _finished_transfers_text(finished, now_s=0).plain
+    for event in (
+        _terminal_event(transfer_id="a", ts_s=10.0),
+        _terminal_event(
+            transfer_id="b",
+            ts_s=95.0,
+            state="INCOMPLETE",
+            missing_ranges=[[0, 3]],
+            file_name="logs/" + "x" * 60 + "-tail.bin",
+            elapsed_s=125.0,
+        ),
+    ):
+        entry = _finished_transfer_from_event(event)
+        assert entry is not None
+        _record_finished_transfer(finished, entry)
+    header, newest, oldest = _finished_transfers_text(finished, now_s=100.0).plain.split("\n")
+    assert header.split() == ["File", "Size", "Result", "Took", "Avg", "rate", "Finished"]
+    assert "…" in newest and "-tail.bin" in newest and "logs/" not in newest
+    assert "incomplete, 3 missing" in newest and "2m 05s" in newest and "5 s ago" in newest
+    assert "pass.bin" in oldest and "verified" in oldest
+    assert "4.0 s" in oldest and "2.00 Mbps" in oldest and "2 min ago" in oldest
+    assert len(_finished_transfers_text(finished, now_s=100.0, rows=1).plain.split("\n")) == 2
+
+
+def test_outgoing_rate_compares_two_polls_of_the_nodes_byte_counters() -> None:
+    assert _outgoing_rate_bps(None, (10.0, {"a": 500})) is None
+    assert _outgoing_rate_bps((10.0, {"a": 500}), (10.0, {"a": 900})) is None
+    # A file that started since the last poll counts in full; a finished one drops out.
+    assert _outgoing_rate_bps((10.0, {"a": 500, "b": 100}), (12.0, {"a": 1500, "c": 1000})) == 8000
+    # A counter that went backwards (the node restarted) is not a negative rate.
+    assert _outgoing_rate_bps((10.0, {"a": 500}), (12.0, {"a": 100})) == 0
+
+
+def test_textual_monitor_shows_rates_and_recently_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[dict[str, object]] = []
+
+    def drain(_sock: socket.socket | None) -> list[dict[str, object]]:
+        batch = list(events)
+        events.clear()
+        return batch
+
+    monkeypatch.setattr("ssync.space_sync.monitor._drain_monitor_ipc_events", drain)
+
+    def shown(app: MonitorApp, selector: str) -> str:
+        return str(app.query_one(selector, Static).render())
+
+    async def scenario() -> None:
+        _write_monitor_journal(tmp_path, [1, 1])
+        app = MonitorApp(tmp_path, refresh_interval_s=60)
+        async with app.run_test(size=(140, 50)):
+            assert "rate: in 0 bps" in shown(app, "#summary")
+            assert "out" not in shown(app, "#summary").split("rate:")[1].split("\n")[0]
+            assert "Nothing has finished" in shown(app, "#finished")
+
+            await asyncio.sleep(0.02)
+            _write_monitor_journal(tmp_path, [3, 5])
+            app.refresh_transfers()
+            assert app.incoming_bps == sum(app.throughput_bps.values()) > 0
+            assert "rate: in 0 bps" not in shown(app, "#summary")
+
+            # The file finishes: its row leaves the table and stays on record.
+            _write_monitor_journal(tmp_path, [3])
+            now = time.monotonic()
+            events.append(_terminal_event(transfer_id="id1", file_name="file-1.bin", ts_s=now))
+            app.refresh_transfers()
+            assert [s.transfer_id_hex for s in app.snapshots] == ["id0"]
+            assert [f.file_name for f in app.finished] == ["file-1.bin"]
+            panel = app.query_one("#finished", Static)
+            assert "file-1.bin" in shown(app, "#finished") and "verified" in shown(app, "#finished")
+            assert panel.border_subtitle == "1 since monitor start"
+
+            # A node reports what it is sending; two polls give a rate.
+            app._update_outgoing_rate({"sending": [{"path": "a", "sent_chunks": 3}]})
+            assert app.outgoing_bps is None  # a node without byte counters
+            app._update_outgoing_rate({"sending": [{"transfer_id": "t", "sent_data_bytes": 0}]})
+            assert app.outgoing_bps is None
+            await asyncio.sleep(0.02)
+            app._update_outgoing_rate({"sending": [{"transfer_id": "t", "sent_data_bytes": 4000}]})
+            assert app.outgoing_bps is not None and app.outgoing_bps > 0
+            app.update_dashboard()
+            assert "   out " in shown(app, "#summary")
+            app._update_outgoing_rate(None)  # the node went away
+            assert app.outgoing_bps is None
+
+            # Clearing the received directory starts the record over.
+            app._reset_transfer_metrics()
+            app.update_dashboard()
+            assert not app.finished and "Nothing has finished" in shown(app, "#finished")
+
+    asyncio.run(scenario())
+
+
+def test_receiver_reports_finished_files_to_the_monitor(tmp_path: Path) -> None:
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.types import ReceiverConfig
+
+    output = tmp_path / "received"
+    ipc = tmp_path / "monitor.sock"
+    app = MonitorApp(output, refresh_interval_s=60, monitor_ipc_socket=ipc)
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1", 0, ReceiverConfig(output, enable_feedback=False, monitor_ipc_socket=ipc)
+    )
+    payload = os.urandom(4000)
+    manifest = TransferManifest.from_bytes(raw=payload, file_name="logs/pass.bin", chunk_size=1000)
+    peer = ("127.0.0.1", 9001)
+
+    async def scenario() -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            async with app.run_test(size=(120, 50)):
+                receiver._prepare_transfer(sock, manifest, peer)
+                await asyncio.sleep(0.02)
+                for index in range(4):
+                    chunk = payload[index * 1000 : (index + 1) * 1000]
+                    receiver._accept_data(sock, manifest.transfer_id, index, chunk, peer)
+                # Finished between two refreshes: the monitor never saw it active.
+                app.refresh_transfers()
+                assert not app.snapshots
+                [done] = app.finished
+                assert (done.file_name, done.file_size, done.state) == (
+                    "logs/pass.bin",
+                    4000,
+                    "COMPLETE",
+                )
+                assert done.transfer_id_hex == manifest.transfer_id.hex()
+                assert done.elapsed_s is not None and done.elapsed_s >= 0.02
+                assert done.new_bytes == 4000 and done.average_bps is not None
+                assert "logs/pass.bin" in str(app.query_one("#finished", Static).render())
+                assert (output / "logs" / "pass.bin").read_bytes() == payload
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        receiver.stop()
+        app.close_ipc()
+
+
+def test_monitor_hides_listing_replies(tmp_path: Path) -> None:
+    """A listing that answers this node's request is not a file being delivered."""
+    _write_monitor_journal(tmp_path, [1, 0])
+    journal = tmp_path / ".ssync-journal.json"
+    raw = json.loads(journal.read_text())
+    # METADATA type 7 is the content kind: 0 a file, 1 a directory listing.
+    raw["transfers"][0]["manifest"]["metadata"] = {"7": "00", "3": "18e78912d664b708"}
+    raw["transfers"][1]["manifest"]["metadata"] = {"7": "01", "6": "09f55c09"}
+    journal.write_text(json.dumps(raw))
+    snapshots = _read_transfer_snapshots(tmp_path)
+    assert [s.transfer_id_hex for s in snapshots] == ["id0"]
+
+    update = {"type": "transfer_update", "transfer_id_hex": "id9", "file_name": "reply-9.jsonl"}
+    assert len(_merge_monitor_ipc_events(snapshots, [{**update, "reply": True}])) == 1
+    assert len(_merge_monitor_ipc_events(snapshots, [{**update, "reply": False}])) == 2
+
+
+def test_monitor_says_why_live_updates_are_off(tmp_path: Path) -> None:
+    from ssync.space_sync.storage import UNIX_SOCKET_PATH_MAX
+
+    deep = tmp_path / ("d" * (UNIX_SOCKET_PATH_MAX + 1))
+
+    async def scenario() -> None:
+        app = MonitorApp(deep, refresh_interval_s=60, monitor_ipc_socket=deep / "m.sock")
+        async with app.run_test(size=(140, 50)):
+            assert app.ipc_sock is None
+            shown = str(app.query_one("#summary", Static).render())
+            assert "live updates off" in shown
+            assert f"over the {UNIX_SOCKET_PATH_MAX}-byte limit" in shown
+            assert "use a shorter directory" in shown
+        # With a usable path there is nothing to say.
+        fine = MonitorApp(tmp_path, refresh_interval_s=60, monitor_ipc_socket=tmp_path / "m.sock")
+        async with fine.run_test(size=(140, 50)):
+            assert fine.ipc_sock is not None and fine.ipc_problem is None
+            assert "live updates off" not in str(fine.query_one("#summary", Static).render())
+
+    asyncio.run(scenario())
+
+
+def test_monitor_gets_live_updates_once_the_socket_is_free(tmp_path: Path) -> None:
+    path = tmp_path / "monitor.sock"
+
+    async def scenario() -> None:
+        # A monitor that died left its socket file behind: the next one takes it.
+        leftover = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        leftover.bind(str(path))
+        leftover.close()
+        first = MonitorApp(tmp_path, refresh_interval_s=60, monitor_ipc_socket=path)
+        async with first.run_test():
+            assert first.ipc_sock is not None and first.ipc_problem is None
+            # A second monitor is told why it has none, and gets them when the first closes.
+            second = MonitorApp(tmp_path, refresh_interval_s=60, monitor_ipc_socket=path)
+            async with second.run_test():
+                assert second.ipc_sock is None
+                assert "another monitor is open" in (second.ipc_problem or "")
+                first.close_ipc()
+                second._ipc_retry_s = 0.0
+                second.refresh_transfers()
+                assert second.ipc_sock is not None and second.ipc_problem is None
+
+    asyncio.run(scenario())
+
+
+def test_beacon_lights_follow_the_link_with_no_file_moving(tmp_path: Path) -> None:
+    path = tmp_path / "monitor.sock"
+
+    def lights(app: MonitorApp) -> dict[str, bool]:
+        text: Any = app.query_one("#summary", Static).render()
+        lit = {}
+        for label in ("S->R ", "R->S "):
+            dot = text.plain.index(label) + len(label)
+            styles = [span.style for span in text.spans if span.start <= dot < span.end]
+            lit[label.strip()] = any(getattr(style, "bold", False) for style in styles)
+        return lit
+
+    async def scenario() -> None:
+        app = MonitorApp(tmp_path, refresh_interval_s=60, monitor_ipc_socket=path)
+        async with app.run_test(size=(140, 50)):
+            assert lights(app) == {"S->R": False, "R->S": False}
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as node:
+                event = {"type": "beacon_rx", "ts_s": time.monotonic()}
+                node.sendto(json.dumps(event).encode(), str(path))
+            app.refresh_transfers()
+            assert not app.snapshots
+            assert lights(app) == {"S->R": True, "R->S": False}
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as node:
+                event = {"type": "beacon_tx", "ts_s": time.monotonic()}
+                node.sendto(json.dumps(event).encode(), str(path))
+            app.refresh_transfers()
+            assert lights(app) == {"S->R": True, "R->S": True}
+            # A light goes out again shortly after its beacon.
+            app.link_beacon_rx_s -= 5
+            app.link_beacon_tx_s -= 5
+            app.update_dashboard()
+            assert lights(app) == {"S->R": False, "R->S": False}
+
+    asyncio.run(scenario())

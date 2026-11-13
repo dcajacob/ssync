@@ -377,6 +377,8 @@ class Endpoint:
             return
         self._next_idle_beacon_s = now + self.idle_beacon_interval_s
         self.send_control(self.node_beacon(peer), peer)
+        if self.receiver is not None:
+            self.receiver.note_beacon("tx", now)
 
     def _heard_beacon(self, payload: bytes, addr: tuple[str, int]) -> None:
         """Answer a beacon at once while the link is coming up, then maybe list.

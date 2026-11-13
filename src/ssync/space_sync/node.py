@@ -489,6 +489,10 @@ class Node:
             {
                 "path": h.manifest.file_name,
                 "size": h.manifest.file_size,
+                "transfer_id": h.manifest.transfer_id.hex(),
+                # Every DATA chunk put on the link: first pass, repairs, repeats.
+                "sent_data_bytes": (h.primary_chunks + h.repaired_chunks + h.repeated_chunks)
+                * h.manifest.chunk_size,
                 "sent_chunks": h.cursor,
                 "chunks": h.manifest.total_chunks,
                 "first_pass_done": h.primary_done.is_set(),

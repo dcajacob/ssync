@@ -56,6 +56,10 @@ repair counters, x twice within three seconds to request a receiver clear, and
 q to quit. The transfer table scrolls, and the chunk bitmap adapts to the terminal.
 Each pixel represents one DATA chunk; Earlier/Later page through large files,
 and Follow latest returns to the most recent arrival.
+The header shows the current data rate: new file data arriving, and DATA going
+out when the monitor is attached to a node. Files that end while the monitor is
+open stay in the Recently finished panel with their result, duration, and
+average rate.
 
 On a second host, explicitly bind the receiver to an address on the controlled
 network and use that address as `--dest-host`. UDP return traffic uses the sender's
@@ -287,7 +291,8 @@ repairs cannot silently disappear from incomplete counts.
 `--max-data-rate-bps` caps aggregate DATA payload bits sent to each destination
 by the command, including simultaneous forward traffic and repairs. It excludes
 protocol/network headers and control packets. Idle credit is limited to one
-DATA chunk. Reaching a repair-round limit stops further repairs but still allows
+DATA chunk; time a sender loses to a late wake-up is made up, to at most 10 ms
+of data at once. Reaching a repair-round limit stops further repairs but still allows
 a bounded wait for receiver confirmation, subject to the overall feedback time limit.
 
 Each file is checked end to end with SHA-256 by default. `--checksum-type crc32`

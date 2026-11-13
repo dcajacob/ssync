@@ -81,6 +81,7 @@ def _form_values(options: list[str]) -> tuple[str, str, str, str, str, str]:
 
 class LabApp(MonitorApp, inherit_bindings=False):
     TITLE = "Space Sync · Link Lab"
+    DETAIL_CHROME_ROWS = 23  # no finished panel or rate line here
     BINDINGS = [
         Binding("f5", "send_trial", "Send trial", priority=True),
         Binding("f4", "focus_link", "Link controls", priority=True),

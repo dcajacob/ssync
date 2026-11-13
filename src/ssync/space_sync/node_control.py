@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .node_requests import RequestRefused
-from .storage import payload_parts
+from .storage import payload_parts, unix_socket_path_problem
 
 if TYPE_CHECKING:
     from .node import Node
@@ -125,6 +125,11 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         directory 0750); otherwise only the node's own user can (0600, 0700)."""
         self.node = node
         self.path = path
+        problem = unix_socket_path_problem(path)
+        if problem is not None:
+            raise ValueError(
+                f"control {problem}: {path}; choose a shorter one with --control-socket"
+            )
         gid = _group_id(group) if group else None
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         owner = path.parent.stat().st_uid

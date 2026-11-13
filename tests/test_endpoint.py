@@ -282,3 +282,59 @@ def test_a_file_cancelled_before_any_data_is_dropped_by_the_receiver(tmp_path: P
             assert time.monotonic() < deadline, "receiver kept the cancelled transfer"
             time.sleep(0.05)
         session.cancel_transfer(session.live_handles()[0])
+
+
+def test_idle_beacons_reach_the_monitor_with_no_file_moving(tmp_path: Path) -> None:
+    import json
+
+    ipc = tmp_path / "m.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as monitor:
+        monitor.bind(str(ipc))
+        monitor.settimeout(5)
+        ground = Endpoint(
+            "127.0.0.1",
+            0,
+            sender=SpaceSyncSender(SenderConfig(chunk_size=1000)),
+            receiver_config=ReceiverConfig(
+                tmp_path / "ground", enable_feedback=True, monitor_ipc_socket=ipc
+            ),
+            idle_beacon_interval_s=0.2,
+        )
+        craft = Endpoint(
+            "127.0.0.1",
+            0,
+            sender=SpaceSyncSender(SenderConfig(chunk_size=1000)),
+            receiver_config=ReceiverConfig(tmp_path / "craft", enable_feedback=True),
+            idle_beacon_interval_s=0.2,
+        )
+        with ground, craft:
+            ground.set_peer("127.0.0.1", craft.bind_port)
+            craft.set_peer("127.0.0.1", ground.bind_port)
+            seen: set[str] = set()
+            deadline = time.monotonic() + 5
+            while seen != {"beacon_tx", "beacon_rx"} and time.monotonic() < deadline:
+                event = json.loads(monitor.recv(4096))
+                assert "transfer_id_hex" not in event and event["ts_s"] > 0
+                seen.add(event["type"])
+    assert seen == {"beacon_tx", "beacon_rx"}
+
+
+def test_receiver_warns_once_when_the_monitor_socket_path_is_too_long(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from ssync.space_sync.receiver import SpaceSyncReceiver
+    from ssync.space_sync.storage import UNIX_SOCKET_PATH_MAX
+
+    ipc = tmp_path / ("d" * (UNIX_SOCKET_PATH_MAX + 1)) / "m.sock"
+    receiver = SpaceSyncReceiver(
+        "127.0.0.1", 0, ReceiverConfig(tmp_path / "rx", monitor_ipc_socket=ipc)
+    )
+    with caplog.at_level("WARNING"):
+        receiver.start()
+    try:
+        warnings = [r.getMessage() for r in caplog.records if "no live updates" in r.getMessage()]
+        assert len(warnings) == 1 and "use a shorter directory" in warnings[0]
+        receiver.note_beacon("rx")  # nothing is attempted on a path that cannot work
+        assert receiver._monitor_ipc_send_sock is None
+    finally:
+        receiver.stop()

@@ -22,6 +22,26 @@
   files at a time and takes `--scratch-dir`; a node refuses a control-socket
   directory owned by another user; an unresolvable peer name is a plain error
   (exit 1) instead of a traceback.
+- Monitor: the header shows the current data rate (new file data arriving,
+  and DATA going out when attached to a node with `--node-port`), and a
+  "Recently finished" panel keeps each file that ended while the monitor was
+  open with its result, duration and average rate. Listing replies, which
+  answer this node's own requests, are no longer shown as transfers. The beacon
+  lights now follow the link's own beacons, so they blink on an idle link too.
+  When the monitor's live-update socket cannot be opened it says why in the
+  header, takes over a socket a dead monitor left behind, and picks the socket
+  up when another monitor closes. A socket path too long for a Unix socket is
+  named as such by the monitor, the receiver's log and `ssync node run`.
+- Listings no longer starve behind file data. A listing reply always goes ahead
+  of files (one asked for "now" also goes ahead of an automatic refresh), where
+  an automatic refresh used to queue behind every file already being sent and
+  time out. A listing its requester gave up on is dropped at both ends, and one
+  left partly received is dropped at restart, instead of staying counted as an
+  incoming transfer for a day.
+- `max_data_rate_bps` is now met: a sender held back by the pacer is credited
+  for late wake-ups (up to 10 ms), which used to be discarded and left the
+  rate about 12 % under a 20 Mbit/s cap and 36 % under a 100 Mbit/s one. Credit
+  saved while nothing is being sent is still limited to one chunk.
 - Fix problems found running two nodes over the netem lab link: after a 20 s
   outage mid-file, a 40 MiB outbox file never completed (each retry hit the
   64-round repair limit and started again from nothing under a new transfer

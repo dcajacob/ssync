@@ -10,14 +10,28 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, cast
 
 STATE_DIR = ".ssync-state"
+# sockaddr_un holds the path and its terminator: 108 bytes on Linux, 104 on BSDs.
+UNIX_SOCKET_PATH_MAX = 107 if sys.platform.startswith("linux") else 103
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _STAGING_NAME = re.compile(r"\.[0-9a-f]{32}\.(?:part|tmp)$")
+
+
+def unix_socket_path_problem(path: Path) -> str | None:
+    """Why a Unix socket cannot live at this path, if it is too long to."""
+    length = len(os.fsencode(str(path)))
+    if length <= UNIX_SOCKET_PATH_MAX:
+        return None
+    return (
+        f"socket path is {length} bytes, over the {UNIX_SOCKET_PATH_MAX}-byte limit "
+        "for Unix sockets"
+    )
 
 
 def payload_parts(name: str) -> tuple[str, ...]:
