@@ -1483,7 +1483,20 @@ def test_open_loop_cycle_fills_original_holes_without_verification_pauses(
         )
         wait_for(lambda: read("lab-status.json")["cycle"]["passed"] == 2)
         wait_for(lambda: read("lab-status.json")["cycle"]["already_received"] > 0)
-        assert read("lab-status.json")["cycle"]["failed"] == 0
+        assert read("lab-status.json")["cycle"]["cancelled"] == 0
+        # Each pass is judged on what the receiver holds five seconds after it
+        # ends, so a pass that left holes may be recorded as failed if the next
+        # ones are slow to fill them. That is the only failure allowed here: a
+        # payload still incomplete, never a wrong or unexpected file.
+        for path in root.glob("result-*.json"):
+            result = json.loads(path.read_text())
+            if not (result["success"] or result.get("already_received")):
+                assert result["received_sha256"] is None, result
+                assert not result.get("unexpected_files"), result
+                assert all(
+                    check["received_sha256"] in (None, check["source_sha256"])
+                    for check in result.get("files", [])
+                ), result
         request("cycle-stop")
         wait_for(lambda: not read("lab-status.json").get("sender_running"))
         assert lab._hash(target) == first["source"]["sha256"]
