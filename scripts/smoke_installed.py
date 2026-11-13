@@ -36,10 +36,9 @@ def main() -> None:
         craft, ground = root / "craft", root / "ground"
         ports = {"craft": free_port(), "ground": free_port()}
         payload = os.urandom(200_000)
-        for name in ("outbox", "export"):
-            (craft / name).mkdir(parents=True)
+        (craft / "outbox" / "archive").mkdir(parents=True)
         (craft / "outbox" / "pass.bin").write_bytes(payload)
-        (craft / "export" / "stored.bin").write_bytes(b"stored")
+        (craft / "outbox" / "archive" / "stored.bin").write_bytes(b"stored")
 
         def node(name: str, peer: str) -> subprocess.Popen[str]:
             return subprocess.Popen(
@@ -76,9 +75,10 @@ def main() -> None:
             # The outbox flows to the peer's inbox with nothing asked.
             wait_for(ground / "inbox" / "pass.bin", "the outbox file")
             assert (ground / "inbox" / "pass.bin").read_bytes() == payload
-            listed = client(":")
-            assert listed.returncode == 0 and "stored.bin" in listed.stdout, listed
-            got = client(":stored.bin", str(root / "copy.bin"))
+            # The peer's outbox can be browsed and fetched from.
+            listed = client("-r", ":")
+            assert listed.returncode == 0 and "archive/stored.bin" in listed.stdout, listed
+            got = client(":archive/stored.bin", str(root / "copy.bin"))
             assert got.returncode == 0, got
             assert (root / "copy.bin").read_bytes() == b"stored"
             (root / "up.bin").write_bytes(b"uplink")

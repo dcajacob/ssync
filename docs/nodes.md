@@ -10,39 +10,53 @@ ssyncd --peer ground.example
 
 That is a complete setup. The peer's port defaults to 9000.
 
-## The three directories
+## The two directories
 
-With nothing else configured, a node keeps three directories under its root
+With nothing else configured, a node keeps two directories under its root
 (`~/ssync`, or `--root DIR`, or `$SSYNC_ROOT`):
 
 | Directory | What happens to it |
 |---|---|
 | `outbox/` | Every file here is sent to the peer, oldest first. Needs no client and no return path. |
 | `inbox/` | Files from the peer land here. |
-| `export/` | Nothing is sent from here unprompted. The peer may list it, and get, take and delete files in it. |
 
 So by default, whatever is put in one node's outbox arrives in the other's
-inbox.
-
-Each directory can be put somewhere else or switched off:
+inbox. Each directory can be put somewhere else or switched off:
 
 ```bash
-ssyncd --peer ground.example --outbox /data/downlink --export /data/store --no-inbox
+ssyncd --peer ground.example --outbox /data/downlink --no-inbox
 ```
 
 | Option | Effect |
 |---|---|
-| `--inbox DIR`, `--outbox DIR`, `--export DIR` | Use this directory instead of the one under the root |
+| `--inbox DIR`, `--outbox DIR` | Use this directory instead of the one under the root |
 | `--no-inbox` | Send only; files from the peer are refused |
 | `--no-outbox` | Send nothing unprompted |
-| `--no-export` | Refuse the peer's list, get, take and delete requests |
-| `--no-allow-delete` | Let the peer list and get, but refuse delete and take |
 | `--outbox-prefix DIR` | Put outbox files under this directory in the peer's inbox |
+
+## What the peer may do
+
+The outbox is also what the peer sees when it browses this node with
+[`ssync`](client.md).
+
+| Option | Default | The peer may |
+|---|---|---|
+| `--allow-browse` | on | List the outbox and get files from it, including ones already sent |
+| `--allow-delete` | on | Delete and take outbox files. A deleted file also leaves the send queue |
+| `--allow-anywhere` | **off** | Use absolute paths: read any file this node's user can read, and have files it sends placed anywhere that user can write |
+
+Turn the first two off with `--no-allow-browse` and `--no-allow-delete`.
+
+`--allow-anywhere` only works when **both** nodes have it: a node refuses to
+ask for an absolute path unless it allows them itself, and refuses to serve one
+unless it allows them. Deleting through an absolute path also needs
+`--allow-delete`.
 
 ```{warning}
 There is no authentication. Anything that can send datagrams from the peer's
-address can read the export and, unless `--no-allow-delete` is set, delete
-files in it. Run nodes only on a private, access-controlled link.
+address has whatever the peer is allowed. With `--allow-anywhere` that is the
+reach of a shell as the node's user: enable it only on a link you trust that
+far, and run the node as an unprivileged user.
 ```
 
 Only the configured peer is listened to. Once the link is two-way, a node

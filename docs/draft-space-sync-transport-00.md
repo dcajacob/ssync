@@ -188,11 +188,25 @@ FILE_INFO obeys the same payload path boundary as writes; a path outside it is
 reported as not existing. A checksum query runs on a bounded worker so hashing
 does not block DATA reception; when that queue is full the answer is BUSY.
 
-LIST and GET are served only from a node's export directory, which is off by
-default; without one they are answered NOT_SUPPORTED. Paths are relative to it,
-`..` and `.ssync` names are rejected, and no path component may be a symbolic
-link; anything else is NOT_FOUND. A GET for a file over the sender's limits is
-TOO_LARGE.
+LIST, GET, TAKE and DELETE are served from a node's export directory (in the
+reference node, its outbox); a node without one answers NOT_SUPPORTED. Paths
+are relative to it, `..` and `.ssync` names are rejected, and no path component
+may be a symbolic link; anything else is NOT_FOUND. A GET for a file over the
+sender's limits is TOO_LARGE.
+
+A PATH beginning with `/` is absolute on the responder instead. A responder
+that does not permit absolute paths answers NOT_PERMITTED; one that does
+serves any regular file or directory it can read, and lists such a directory
+with full paths. A GET or TAKE of an absolute path is saved under the file's
+own name unless SAVE_AS says otherwise.
+
+A sender may ask for a file to be placed at an absolute path on the receiver
+with the METADATA field DESTINATION (type 10, UTF-8; a trailing `/` means "in
+this directory, under the file's own name"). A receiver that does not permit
+that answers the transfer with a STATUS kind 2 result NOT_PERMITTED and ignores
+it. One that does receives and verifies the file as usual, then moves it to
+the destination, creating missing directories. The reference node requires its
+own permission before asking for either, so both ends must enable it.
 
 A listing is JSON lines, one object per regular file, sorted by path:
 `{"path": ..., "size": ..., "mtime_ns": ...}`. A queue listing has one object

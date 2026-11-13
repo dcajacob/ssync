@@ -13,6 +13,8 @@
     ssync -c "COMMAND"            run one prompt command and exit
 
 A leading colon marks the peer's side; there is one peer, so no host is named.
+:PATH is below the peer's outbox (for sending: its inbox). :/PATH is absolute,
+anywhere on the peer, and needs --allow-anywhere on both nodes.
 Everything goes through the local node (`ssyncd`), which must be running.
 Files from the peer arrive in the node's inbox and are then copied to DEST.
 """
@@ -69,6 +71,13 @@ def remote_join(base: str, path: str) -> str:
     return "" if joined == "." else joined
 
 
+def remote_path(text: str) -> str:
+    """What follows the colon: below the peer's outbox, or absolute with a slash."""
+    if text.startswith("/"):
+        return posixpath.normpath(text)
+    return remote_join("", text)
+
+
 class Client:
     """One connection's worth of requests to the local node."""
 
@@ -85,7 +94,9 @@ class Client:
         return files
 
     def push(self, source: Path, remote: str, *, now: bool = False) -> str:
-        answer = self.call("push", source=str(source.resolve()), remote_name=remote, now=now)
+        """Send a file: into the peer's inbox, or to an absolute path on the peer."""
+        where = {"destination": remote} if remote.startswith("/") else {"remote_name": remote}
+        answer = self.call("push", source=str(source.resolve()), now=now, **where)
         return str(answer["transfer_id"])
 
     def fetch(self, path: str, *, now: bool = False, take: bool = False) -> str:
@@ -147,8 +158,11 @@ def print_status(status: dict[str, Any]) -> None:
         f"peer {status['peer']}: {status['link']}"
         + (f", heard {heard:.1f} s ago" if heard is not None else ", never heard")
     )
-    for name in ("inbox", "outbox", "export"):
+    for name in ("inbox", "outbox"):
         print(f"{name}: {status.get(f'{name}_dir') or 'off'}")
+    browsing = status.get("export_dir")
+    if browsing != status.get("outbox_dir"):
+        print(f"the peer may browse: {browsing or 'nothing'}")
     print(f"sending {len(status['sending'])} file(s), receiving {status['receiving']}")
     for item in status["sending"]:
         done = item["sent_chunks"] * 100 // max(1, item["chunks"])
@@ -231,7 +245,10 @@ def push_sources(
     items = [item for source in sources for item in local_files(source, recursive, select)]
     as_directory = remote == "" or remote.endswith("/") or len(items) > 1
     for full, relative in items:
-        name = remote_join(remote, relative) if as_directory else remote_join("", remote)
+        if remote.startswith("/"):
+            name = posixpath.join(remote, relative) if as_directory else remote
+        else:
+            name = remote_join(remote, relative) if as_directory else remote_join("", remote)
         if select.dry_run:
             print(f"would send {full} -> :{name}")
             continue
@@ -248,7 +265,7 @@ def remote_files(
     Without ``-r`` the source is one file. With it, a directory is fetched
     whole: ``:dir`` as ``dir/...`` and ``:dir/`` as its contents.
     """
-    path = remote_join("", source_text)
+    path = remote_path(source_text)
     if recursive:
         try:
             listed = client.listing(path)
@@ -257,7 +274,7 @@ def remote_files(
         if listed is not None:
             name = posixpath.basename(path)
             prefix = "" if source_text.endswith("/") or not name else f"{name}/"
-            base = f"{path}/" if path else ""
+            base = path if path.endswith("/") or not path else f"{path}/"
             found = []
             for item in listed:
                 below = str(item["path"])[len(base) :]
@@ -574,13 +591,13 @@ def _run(args: argparse.Namespace, client: Client) -> int:
             if args.dry_run:
                 print(f"would delete {path}")
                 continue
-            client.call("rm", path=remote_join("", path[1:]))
+            client.call("rm", path=remote_path(path[1:]))
             print(f"deleted {path}")
         return 0
     if len(paths) == 1:
         if not remote[0]:
             raise UsageError("name a destination, such as :DIR/ (or :PATH to list)")
-        base = remote_join("", paths[0][1:])
+        base = remote_path(paths[0][1:])
         files = client.listing(base)
         if args.json_output:
             print(json.dumps(files))

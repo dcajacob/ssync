@@ -198,6 +198,8 @@ class SpaceSyncReceiver:
         # awaited for a request token, and where to hand it once verified.
         self.reply_expected: Callable[[bytes, int], bool] | None = None
         self.reply_received: Callable[[bytes, int, bytes], None] | None = None
+        # Called with each verified file once it is in place in the output directory.
+        self.placed: Callable[[TransferManifest, Path], None] | None = None
         self._transfer_ids_by_signature: dict[tuple[int, int, int, bytes, str], bytes] = {}
         self._completed: dict[bytes, _TerminalTransfer] = {}
         self._thread: threading.Thread | None = None
@@ -2168,6 +2170,11 @@ class SpaceSyncReceiver:
                 LOGGER.warning("committed transfer retained staging link", exc_info=True)
         if state == TransferState.COMPLETE and not verified_existing:
             self._deliver_reply(manifest)
+        if state == TransferState.COMPLETE and self.placed is not None:
+            try:
+                self.placed(manifest, final_path)
+            except Exception:  # The file is safe where it is; only the move failed.
+                LOGGER.exception("could not place %s", final_path)
         LOGGER.info(
             "transfer finalize transfer_id=%s state=%s missing=%s hash_mismatch=%s",
             transfer_id_hex,

@@ -27,9 +27,10 @@ _NODE_KEYS: Final[dict[str, object]] = {
     "root": Path(),
     "inbox": Path(),
     "outbox": Path(),
-    "export": Path(),
     "outbox_prefix": "",
+    "allow_browse": True,
     "allow_delete": True,
+    "allow_anywhere": False,
     "open_loop_passes": 0,
     "pass_interval_s": 0.0,
     "max_repair_rounds": 0,
@@ -57,7 +58,7 @@ _SECTIONS: Final[dict[str, dict[str, object]]] = {
 }
 
 # Directories the node can run without.
-_OPTIONAL_DIRECTORIES: Final[frozenset[str]] = frozenset({"inbox", "outbox", "export"})
+_OPTIONAL_DIRECTORIES: Final[frozenset[str]] = frozenset({"inbox", "outbox"})
 
 
 def _config_file_paths() -> list[Path]:

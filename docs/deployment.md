@@ -4,8 +4,8 @@ Run the node as an unprivileged dedicated user, with a root directory owned by
 that user and mode 0700. Other local users must not be able to replace or rename
 directories in that tree. Use an access-controlled network or authenticated
 encapsulation; source-address matching and transfer IDs are not authentication.
-The peer can read the export and, unless `allow_delete = false`, delete files in
-it.
+The peer can read the outbox and, unless `allow_delete = false`, delete files in
+it. Leave `allow_anywhere` off unless the link is trusted as far as a shell.
 
 `ssyncd` binds every interface by default; set `--bind-host` to the intended
 private interface. A node uses one UDP port (9000 by default) for both
@@ -94,7 +94,7 @@ What the units do:
   program uses the same codes (`exitcodes=0,2`, `autorestart=unexpected`).
 - **Where it can write:** `ProtectSystem=strict` leaves only `/var/lib/ssync`
   (`StateDirectory=`) and `/run/ssync` writable. The example config sets
-  `root = "/var/lib/ssync"`, which puts `inbox`, `outbox` and `export` there, or add `ReadWritePaths=` for each directory
+  `root = "/var/lib/ssync"`, which puts `inbox` and `outbox` there, or add `ReadWritePaths=` for each directory
   elsewhere.
 - **Logs:** the node logs to standard error, which goes to the journal
   (`journalctl -u ssync-node`) or supervisord's log file.

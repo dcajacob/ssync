@@ -23,12 +23,13 @@ The node, `ssyncd`. Each key is also a command-line option
 | `peer` | none (required) | The node at the other end: `HOST` or `HOST:PORT` |
 | `bind_host` | `"0.0.0.0"` | Address to listen on |
 | `bind_port` | `9000` | UDP port, used in both directions |
-| `root` | `~/ssync`, or `$SSYNC_ROOT` | Directory holding the three below |
+| `root` | `~/ssync`, or `$SSYNC_ROOT` | Directory holding the two below |
 | `inbox` | `ROOT/inbox` | Files from the peer land here; `false` to refuse them |
 | `outbox` | `ROOT/outbox` | Every file here is sent to the peer; `false` for none |
-| `export` | `ROOT/export` | The peer may list, get, take and delete here; `false` to refuse |
 | `outbox_prefix` | `""` | Directory in the peer's inbox for outbox files |
-| `allow_delete` | `true` | Whether the peer may delete and take files in the export |
+| `allow_browse` | `true` | Whether the peer may list the outbox and get files from it |
+| `allow_delete` | `true` | Whether the peer may also delete and take those files |
+| `allow_anywhere` | `false` | Whether absolute paths work; both nodes must allow it |
 | `max_data_rate_bps` | `0` | Cap on file data sent, in bits per second; 0 is no cap |
 | `chunk_size` | `1200` | File bytes per packet |
 | `checksum_type` | `"sha256"` | Or `"crc32"`, `"none"` |

@@ -2,12 +2,12 @@
 
     ssyncd --peer HOST[:PORT] [--root DIR]
 
-With nothing but a peer, the node uses three directories under its root
+With nothing but a peer, the node uses two directories under its root
 (``~/ssync`` unless ``--root`` or ``$SSYNC_ROOT`` says otherwise):
 
-    outbox/   every file here is sent to the peer, with no client needed
+    outbox/   every file here is sent to the peer, with no client needed;
+              the peer may also list it, and get, take and delete files in it
     inbox/    files from the peer land here
-    export/   the peer may list, get, take and delete files here
 
 Each can be put elsewhere (``--inbox DIR``) or switched off (``--no-inbox``).
 The ``ssync`` command talks to a running node through its control socket.
@@ -31,7 +31,7 @@ from .node_control import ControlServer, default_control_socket
 from .types import DEFAULT_CHUNK_SIZE, SenderConfig
 
 DEFAULT_PORT = 9000
-DIRECTORIES = ("inbox", "outbox", "export")
+DIRECTORIES = ("inbox", "outbox")
 
 
 def default_root() -> Path:
@@ -51,7 +51,7 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
     d = defaults or {}
     parser = argparse.ArgumentParser(
         prog="ssyncd",
-        description="Run the ssync node: send the outbox, fill the inbox, serve the export.",
+        description="Run the ssync node: send the outbox, fill the inbox, answer the peer.",
     )
     parser.add_argument("--version", action="store_true", help="Print the version and exit")
     parser.add_argument(
@@ -72,12 +72,11 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         "--root",
         type=Path,
         default=d.get("root"),
-        help="Directory holding inbox/, outbox/ and export/ (default: $SSYNC_ROOT or ~/ssync)",
+        help="Directory holding inbox/ and outbox/ (default: $SSYNC_ROOT or ~/ssync)",
     )
     purposes = {
         "inbox": "Files from the peer land here",
-        "outbox": "Every file here is sent to the peer",
-        "export": "The peer may list, get, take and delete files here",
+        "outbox": "Every file here is sent to the peer, which may also browse it",
     }
     for name in DIRECTORIES:
         group = parser.add_mutually_exclusive_group()
@@ -100,10 +99,25 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         help="Directory in the peer's inbox that outbox files land in",
     )
     parser.add_argument(
+        "--allow-browse",
+        action=argparse.BooleanOptionalAction,
+        default=d.get("allow_browse", True),
+        help="Let the peer list the outbox and get files from it (default: allowed)",
+    )
+    parser.add_argument(
         "--allow-delete",
         action=argparse.BooleanOptionalAction,
         default=d.get("allow_delete", True),
-        help="Let the peer delete and take files in the export (default: allowed)",
+        help="Let the peer also delete and take outbox files (default: allowed)",
+    )
+    parser.add_argument(
+        "--allow-anywhere",
+        action=argparse.BooleanOptionalAction,
+        default=d.get("allow_anywhere", False),
+        help=(
+            "Let absolute paths (ssync :/any/path) reach any file this node can read "
+            "or write. Both nodes must allow it (default: not allowed)"
+        ),
     )
     parser.add_argument(
         "--open-loop-passes",
@@ -240,13 +254,14 @@ def run(args: argparse.Namespace) -> int:
             bind_host=args.bind_host,
             bind_port=args.bind_port,
             inbox_dir=directories["inbox"],
-            export_dir=directories["export"],
             outbox_dir=directories["outbox"],
+            allow_browse=args.allow_browse,
             outbox_remote_prefix=args.outbox_prefix,
             outbox_open_loop_passes=args.open_loop_passes,
             outbox_pass_interval_s=args.pass_interval_s,
             auto_list=args.auto_list,
             allow_delete=args.allow_delete,
+            allow_anywhere=args.allow_anywhere,
             sender=SenderConfig(
                 chunk_size=args.chunk_size,
                 max_data_rate_bps=args.max_data_rate_bps,

@@ -182,7 +182,7 @@ def test_node_run_needs_a_peer_unless_configured(
     assert cli.ssyncd_main([]) == 2
     assert "--peer" in capsys.readouterr().err
     (tmp_path / ".ssync.toml").write_text(
-        '[node]\npeer = "10.0.0.2"\ninbox = "in"\nexport = false\nchecksum_type = "crc32"\n'
+        '[node]\npeer = "10.0.0.2"\ninbox = "in"\nchecksum_type = "crc32"\n'
     )
     args = daemon_cli.parse_args([])
     assert args.peer == ("10.0.0.2", 9000)  # the port defaults
@@ -192,10 +192,14 @@ def test_node_run_needs_a_peer_unless_configured(
     assert daemon_cli.resolve_directories(args) == {
         "inbox": Path("in"),
         "outbox": tmp_path / "root" / "outbox",
-        "export": None,
     }
     assert (tmp_path / "root" / "outbox").is_dir() and Path("in").is_dir()
     assert daemon_cli.parse_args(["--no-outbox"]).outbox is False
+    (tmp_path / ".ssync.toml").write_text('[node]\npeer = "10.0.0.2"\noutbox = false\n')
+    assert daemon_cli.resolve_directories(daemon_cli.parse_args(["--root", "r"])) == {
+        "inbox": Path("r/inbox"),
+        "outbox": None,
+    }
 
 
 def test_monitor_shows_peer_files_and_gets_one_now(
@@ -771,3 +775,24 @@ def test_outbox_keeps_moving_when_the_peer_goes_quiet(
             (outbox / f"f{index}.bin").write_bytes(os.urandom(20_000))
         # Files held for a later replay must not keep the rest from going out.
         wait_for(lambda: len(list(incoming.glob("f?.bin"))) == 6, 12)
+
+
+def test_the_peer_browses_the_outbox_unless_told_otherwise(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "queued.bin").write_bytes(b"queued")
+    craft = make_node(ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox)
+    closed = make_node(
+        free_port(), ports[1], tmp_path / "closed", outbox_dir=outbox, allow_browse=False
+    )
+    assert craft.config.export_dir == outbox and closed.config.export_dir is None
+    with craft, make_node(ports[1], ports[0], tmp_path / "ground") as ground:
+        wait_for(lambda: (tmp_path / "ground" / "in" / "queued.bin").exists())
+        listed = ground.endpoint.requests.list_files()
+        assert [item["path"] for item in listed] == ["queued.bin"]
+        # Deleting it there also takes it out of the queue.
+        ground.endpoint.requests.delete("queued.bin")
+        assert not (outbox / "queued.bin").exists()
+        wait_for(lambda: craft.outbox_status() == [], 10)

@@ -13,11 +13,13 @@ import os
 import socket
 import socketserver
 import threading
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .node_requests import RequestRefused
 from .storage import payload_parts
+from .types import MetadataType
 
 if TYPE_CHECKING:
     from .node import Node
@@ -168,6 +170,16 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         self.server_close()
         self.path.unlink(missing_ok=True)
 
+    def _check_anywhere(self, path: str) -> bool:
+        """Whether ``path`` is absolute on the peer; refused unless allowed here too."""
+        if not path.startswith("/"):
+            return False
+        if not self.node.config.allow_anywhere:
+            raise ValueError(
+                "absolute paths on the peer need --allow-anywhere on this node and on the peer"
+            )
+        return True
+
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         node = self.node
         requests = node.endpoint.requests
@@ -177,6 +189,7 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         if op == "ls":
             if request.get("cached"):
                 return {"files": node.endpoint.peer_listing or []}
+            self._check_anywhere(str(request.get("path", "")))
             files = requests.list_files(
                 str(request.get("path", "")),
                 recursive=bool(request.get("recursive", True)),
@@ -187,6 +200,8 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         if op in {"get", "take"}:
             path = str(request["path"])
             save_as = request.get("save_as") or None
+            if self._check_anywhere(path) and not save_as:
+                save_as = path.rstrip("/").rpartition("/")[2]  # lands in the inbox by name
             landing = "/".join(payload_parts(save_as or path))
             # What had already arrived, so `arrived` reports only this request's file.
             receiver = node.endpoint.receiver
@@ -212,6 +227,7 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
                     return {"arrived": True, "verified": info.completed}
             return {"arrived": False}
         if op == "rm":
+            self._check_anywhere(str(request["path"]))
             requests.delete(str(request["path"]))
             return {}
         if op == "cancel":
@@ -235,6 +251,14 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
                 raise ValueError("push needs an absolute source path")
             remote = request.get("remote_name") or source.name
             priority = 1 << 20 if request.get("now") else 0
-            handle = node.session().submit(source, remote_name=remote, priority=priority)
+            metadata: dict[int, bytes] = {}
+            destination = str(request.get("destination") or "")
+            if self._check_anywhere(destination):
+                # It arrives in a holding directory and the peer moves it into place.
+                metadata[int(MetadataType.DESTINATION)] = destination.encode("utf-8")
+                remote = f".anywhere-{uuid.uuid4().hex[:12]}/{source.name}"
+            handle = node.session().submit(
+                source, remote_name=remote, priority=priority, metadata=metadata or None
+            )
             return {"transfer_id": handle.manifest.transfer_id.hex()}
         raise ValueError(f"unknown operation {op!r}")

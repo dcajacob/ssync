@@ -251,12 +251,19 @@ class RequestServer:
     """Answers the peer's LIST, GET, CANCEL and QUEUE_INFO requests."""
 
     def __init__(
-        self, endpoint: Endpoint, export_dir: Path | None, *, allow_delete: bool = False
+        self,
+        endpoint: Endpoint,
+        export_dir: Path | None,
+        *,
+        allow_delete: bool = False,
+        allow_anywhere: bool = False,
     ) -> None:
         self.endpoint = endpoint
         self.export_dir = export_dir.resolve() if export_dir is not None else None
         # Whether the peer may remove files from the export (DELETE and TAKE).
         self.allow_delete = allow_delete
+        # Whether a path starting with a slash may name any file on this machine.
+        self.allow_anywhere = allow_anywhere
         self._served: OrderedDict[bytes, ResultCode] = OrderedDict()
         self._lock = threading.Lock()
         self._now_priority = itertools.count(1)
@@ -308,7 +315,10 @@ class RequestServer:
             return ResultCode.ACCEPTED, lambda: self._send_queue_info(
                 request.token, addr, _now(request)
             )
-        if self.export_dir is None:
+        absolute = _text(request, RequestField.PATH).startswith("/")
+        if absolute and not self.allow_anywhere:
+            return ResultCode.NOT_PERMITTED, None
+        if self.export_dir is None and not absolute:
             return ResultCode.NOT_SUPPORTED, None
         if op == RequestOp.LIST:
             target = self._export_path(_text(request, RequestField.PATH), directory=True)
@@ -338,7 +348,11 @@ class RequestServer:
                 return ResultCode.NOT_PERMITTED, None
             LOGGER.info("deleted %s at the peer's request", source)
             return ResultCode.ACCEPTED, None
-        remote = "/".join(payload_parts(_text(request, RequestField.SAVE_AS) or path))
+        remote = "/".join(
+            payload_parts(
+                _text(request, RequestField.SAVE_AS) or (source.name if absolute else path)
+            )
+        )
         if source.stat().st_size > self.endpoint.sender.config.max_live_bytes:
             return ResultCode.TOO_LARGE, None
         now = bool(request.flags & RequestFlag.NOW)
@@ -348,7 +362,18 @@ class RequestServer:
         )
 
     def _export_path(self, relative: str, *, directory: bool) -> Path | None:
-        """A path inside the export directory, reached without following links."""
+        """A path inside the export directory, reached without following links.
+
+        A path starting with a slash is anywhere on this machine instead; the
+        caller has checked that this node allows that.
+        """
+        if relative.startswith("/"):
+            anywhere = Path(os.path.normpath(relative))
+            try:
+                mode = os.lstat(anywhere).st_mode
+            except OSError:
+                return None
+            return anywhere if (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)) else None
         assert self.export_dir is not None
         try:
             parts = payload_parts(relative) if relative else ()
@@ -370,7 +395,8 @@ class RequestServer:
         return current if (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)) else None
 
     def _listing(self, target: Path, recursive: bool, pattern: str | None) -> bytes:
-        assert self.export_dir is not None
+        # Paths outside the export are listed in full, with their leading slash.
+        inside = self.export_dir is not None and target.is_relative_to(self.export_dir)
         lines: list[str] = []
         for root, dirs, files in os.walk(target, followlinks=False):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".ssync"))
@@ -384,7 +410,11 @@ class RequestServer:
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     continue
-                relative = full.relative_to(self.export_dir).as_posix()
+                relative = (
+                    full.relative_to(self.export_dir).as_posix()  # type: ignore[arg-type]
+                    if inside
+                    else full.as_posix()
+                )
                 if pattern and not fnmatch.fnmatch(relative, pattern):
                     continue
                 entry = {"path": relative, "size": info.st_size, "mtime_ns": info.st_mtime_ns}

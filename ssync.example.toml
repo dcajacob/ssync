@@ -13,17 +13,17 @@ peer = "192.0.2.10"
 # bind_host = "0.0.0.0"
 # bind_port = 9000
 
-# The node's three directories default to inbox/, outbox/ and export/ under the
-# root (~/ssync, or $SSYNC_ROOT). Each can be put elsewhere, or set to false.
+# The node's two directories default to inbox/ and outbox/ under the root
+# (~/ssync, or $SSYNC_ROOT). Each can be put elsewhere, or set to false.
 # root = "/var/lib/ssync"
 # inbox = "/data/uplink"       # files from the peer land here
 # outbox = "/data/downlink"    # everything here is sent to the peer
-# export = "/data/store"       # the peer may list, get, take and delete here
 # outbox_prefix = ""           # directory in the peer's inbox for outbox files
 
-# The peer may delete and take files in the export. There is no authentication:
-# set this to false unless the link itself is trusted.
-# allow_delete = true
+# What the peer may do. There is no authentication, so these trust the link.
+# allow_browse = true          # list the outbox and get files from it
+# allow_delete = true          # also delete and take those files
+# allow_anywhere = false       # absolute paths anywhere; both nodes must allow it
 
 # Pace file data to the link, in bits per second; 0 sends as fast as possible.
 # max_data_rate_bps = 0

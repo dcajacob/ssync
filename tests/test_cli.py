@@ -31,7 +31,7 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def node(port: int, peer_port: int, root: Path) -> Node:
+def node(port: int, peer_port: int, root: Path, allow_anywhere: bool = False) -> Node:
     for name in ("inbox", "outbox", "export"):
         (root / name).mkdir(parents=True, exist_ok=True)
     return Node(
@@ -45,6 +45,7 @@ def node(port: int, peer_port: int, root: Path) -> Node:
             outbox_scan_interval_s=0.2,
             outbox_settle_s=0.0,
             sender=SenderConfig(chunk_size=1000, feedback_wait_s=0.3),
+            allow_anywhere=allow_anywhere,
         )
     )
 
@@ -60,7 +61,10 @@ class Link:
 
 
 @pytest.fixture
-def link(tmp_path: Path) -> Iterator[Link]:
+def link(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Link]:
+    """``@pytest.mark.parametrize("link", [(craft, ground)], indirect=True)`` sets
+    whether each node allows absolute paths; neither does by default."""
+    anywhere: tuple[bool, bool] = getattr(request, "param", (False, False))
     craft_root, ground_root = tmp_path / "craft", tmp_path / "ground"
     export = craft_root / "export"
     (export / "logs" / "old").mkdir(parents=True)
@@ -68,7 +72,10 @@ def link(tmp_path: Path) -> Iterator[Link]:
     (export / "logs" / "old" / "c.bin").write_bytes(b"c" * 10)
     (export / "top.txt").write_bytes(b"top")
     ports = free_port(), free_port()
-    with node(ports[0], ports[1], craft_root), node(ports[1], ports[0], ground_root) as ground:
+    with (
+        node(ports[0], ports[1], craft_root, allow_anywhere=anywhere[0]),
+        node(ports[1], ports[0], ground_root, allow_anywhere=anywhere[1]) as ground,
+    ):
         control = ControlServer(ground, tmp_path / "ground.sock")
         control.start()
         try:
@@ -306,3 +313,55 @@ def test_dry_run_deletes_and_takes_nothing(
     assert "would take :top.txt" in capsys.readouterr().out
     time.sleep(0.5)
     assert (link.craft / "export/top.txt").exists() and not (tmp_path / "top.txt").exists()
+
+
+@pytest.mark.parametrize("link", [(True, True)], indirect=True)
+def test_absolute_paths_reach_anywhere_when_both_nodes_allow_it(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    elsewhere = tmp_path / "elsewhere"  # on the "craft", outside its outbox and export
+    (elsewhere / "sub").mkdir(parents=True)
+    (elsewhere / "report.txt").write_bytes(b"report")
+    (elsewhere / "sub" / "deep.bin").write_bytes(b"deep")
+    assert link.run(f":{elsewhere}") == 0
+    out = capsys.readouterr().out
+    assert "report.txt" in out and "sub/  (1 file)" in out
+    here = tmp_path / "here"
+    here.mkdir()
+    assert link.run(f":{elsewhere}/report.txt", str(here)) == 0
+    assert (here / "report.txt").read_bytes() == b"report"
+    assert link.run("-r", f":{elsewhere}/", str(here / "all")) == 0
+    assert (here / "all" / "sub" / "deep.bin").read_bytes() == b"deep"
+    # Sending: to a named file, and into a directory that does not exist yet.
+    (tmp_path / "up.bin").write_bytes(b"uplink")
+    assert link.run(str(tmp_path / "up.bin"), f":{elsewhere}/placed.bin") == 0
+    assert link.run(str(tmp_path / "up.bin"), f":{elsewhere}/new/dir/") == 0
+    wait_for((elsewhere / "placed.bin").exists)
+    wait_for((elsewhere / "new" / "dir" / "up.bin").exists)
+    assert (elsewhere / "placed.bin").read_bytes() == b"uplink"
+    # Nothing is left behind in the inbox.
+    wait_for(
+        lambda: not any(p.name.startswith(".anywhere") for p in (link.craft / "inbox").iterdir())
+    )
+    assert link.run("--rm", f":{elsewhere}/report.txt") == 0
+    assert not (elsewhere / "report.txt").exists()
+
+
+@pytest.mark.parametrize("link", [(True, False), (False, True)], indirect=True)
+def test_absolute_paths_need_the_permission_on_both_nodes(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"secret")
+    here = tmp_path / "here"
+    here.mkdir()
+    for argv in ([f":{tmp_path}"], [f":{secret}", str(here)], ["--rm", f":{secret}"]):
+        assert link.run(*argv) == 1
+        refusal = capsys.readouterr().err
+        assert "--allow-anywhere" in refusal or "NOT_PERMITTED" in refusal
+    (tmp_path / "up.bin").write_bytes(b"uplink")
+    link.run(str(tmp_path / "up.bin"), f":{tmp_path}/placed.bin")
+    time.sleep(1.5)
+    assert secret.read_bytes() == b"secret" and not (here / "secret.txt").exists()
+    assert not (tmp_path / "placed.bin").exists()
+    assert not any(p.name.startswith(".anywhere") for p in (link.craft / "inbox").iterdir())

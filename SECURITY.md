@@ -13,10 +13,16 @@ verify content consistency, not sender identity.
 
 A node acts on requests from its configured peer's address with no further
 check. Anything able to send datagrams from that address can list and fetch the
-files in the node's export directory, upload into its inbox, and, unless the
-node runs with `allow_delete = false` (`--no-allow-delete`), delete files in
-the export. Export only what the peer may read, and turn deletion off wherever
-the link itself is not trusted.
+files in the node's outbox, upload into its inbox, and, unless the node runs
+with `allow_delete = false` (`--no-allow-delete`), delete outbox files.
+`allow_browse = false` refuses listing and fetching altogether. Turn these off
+wherever the link itself is not trusted.
+
+`allow_anywhere` (`--allow-anywhere`) is off by default and goes much further:
+the peer can then read any file the node's user can read, write or replace any
+file that user can write, and delete with `allow_delete`. Enable it only on a
+link you would trust with a shell as that user, and run the node as an
+unprivileged user.
 
 ## Reporting a vulnerability
 

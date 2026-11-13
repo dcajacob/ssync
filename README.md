@@ -16,8 +16,8 @@ intermittent links**, such as one spacecraft and one ground station.
 It runs on **Linux with Python 3.13 or 3.14**.
 
 > **Experimental, and not secure on its own.** There is no authentication,
-> encryption, congestion control or FEC. A peer can read a node's export
-> directory and, by default, delete files in it. Use it only on a private,
+> encryption, congestion control or FEC. A peer can read a node's outbox and,
+> by default, delete files in it. Use it only on a private,
 > access-controlled network; never expose it to the public Internet. It is not
 > flight-qualified. See [SECURITY.md](SECURITY.md).
 
@@ -30,16 +30,17 @@ ssyncd --peer ground.example      # on the spacecraft
 ssyncd --peer craft.example       # on the ground
 ```
 
-Each node keeps three directories under `~/ssync`:
+Each node keeps two directories under `~/ssync`:
 
 | Directory | What happens to it |
 |---|---|
 | `outbox/` | Every file here is sent to the peer, with nothing asked |
 | `inbox/` | Files from the peer land here |
-| `export/` | The peer may browse this and fetch from it on request |
 
 So a file dropped in one node's outbox arrives in the other's inbox. The
-`ssync` command does the rest; a leading colon means "on the peer":
+`ssync` command does the rest, in the style of rsync. A leading colon means "on
+the peer": `:path` is in the peer's outbox when fetching and its inbox when
+sending.
 
 ```bash
 ssync :                                  # list the peer's files
@@ -51,6 +52,9 @@ ssync --rm :logs/old.bin                 # delete on the peer
 ssync -n -r --exclude '*.tmp' ./d :up/   # dry run of a filtered directory send
 ssync                                    # an interactive prompt: ls, cd, get, put, ...
 ```
+
+With `--allow-anywhere` on **both** nodes, an absolute path reaches any file on
+the peer: `ssync :/var/log/syslog .` or `ssync patch.bin :/opt/app/`.
 
 ## Try it
 

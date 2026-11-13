@@ -34,8 +34,8 @@ In a second terminal, the "ground station":
 ssyncd --peer 127.0.0.1:9000 --bind-host 127.0.0.1 --bind-port 9001 --root ./ground
 ```
 
-Each node creates `inbox/`, `outbox/` and `export/` under its root and prints
-where they are.
+Each node creates `inbox/` and `outbox/` under its root and prints where they
+are.
 
 ## Let the outbox flow
 
@@ -56,9 +56,8 @@ The `ssync` command talks to a local node. A leading colon means "on the peer".
 These talk to the ground node, on port 9001:
 
 ```bash
-echo stored > craft/export/notes.txt
-ssync --port 9001 :                     # list what the peer exports
-ssync --port 9001 :notes.txt .          # get a file
+ssync --port 9001 :                     # list the peer's outbox
+ssync --port 9001 :pass-001.bin ./again.bin   # get a file from it again
 echo hello > command.txt
 ssync --port 9001 command.txt :cmds/    # send a file up
 ls craft/inbox/cmds
@@ -72,7 +71,7 @@ ssync --port 9001
 
 ```text
 ssync:/> ls
-ssync:/> get notes.txt
+ssync:/> get pass-001.bin
 ssync:/> status
 ssync:/> quit
 ```

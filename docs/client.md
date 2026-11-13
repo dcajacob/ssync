@@ -4,6 +4,12 @@ The `ssync` command talks to the node running on the same machine
 ([`ssyncd`](nodes.md)). There is one peer, so no host is named: **a leading
 colon means "on the peer"**.
 
+| Written as | Means |
+|---|---|
+| `:logs/a.bin` as a source | `logs/a.bin` in the peer's outbox |
+| `:cmds/` as a destination | `cmds/` in the peer's inbox |
+| `:/var/log/syslog` | That absolute path on the peer. Needs `--allow-anywhere` on both nodes |
+
 ## One-off transfers
 
 | Command | Effect |
@@ -53,9 +59,27 @@ A local name that could be mistaken for a tool (`lab`, `monitor`, `bench`,
   command returns at once and leaves the file to arrive in the inbox.
 - `--now` pre-empts whatever is being sent. The interrupted file resumes where
   it stopped.
-- The peer serves `:PATH` from its export directory. It refuses paths outside
-  it, and refuses `--rm` and `--remove-source` if it was started with
-  `--no-allow-delete`.
+- The peer serves a relative `:PATH` from its outbox and refuses anything that
+  would leave it. It refuses `--rm` and `--remove-source` if it was started
+  with `--no-allow-delete`, and everything here if started with
+  `--no-allow-browse`.
+
+### Anywhere on the peer
+
+With `--allow-anywhere` on both nodes, a path starting with a slash names any
+file on the peer:
+
+```bash
+ssync :/var/log/syslog .              # get a file from anywhere
+ssync -r :/data/archive/2026/ ./old/  # or a directory
+ssync patch.bin :/opt/app/            # put a file anywhere
+ssync --rm :/tmp/scratch.bin
+```
+
+A file sent to an absolute path arrives in the peer's inbox first and is moved
+into place once it has been verified, so a partial file never appears at the
+destination. Missing directories are created. The interactive prompt works
+within the outbox only.
 
 Sending returns as soon as the node has queued the file; use `ssync -c status`
 to see progress.

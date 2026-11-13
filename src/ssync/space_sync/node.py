@@ -44,8 +44,11 @@ class NodeConfig:
     bind_host: str = "0.0.0.0"
     bind_port: int = 9000
     inbox_dir: Path | None = None
-    export_dir: Path | None = None
     outbox_dir: Path | None = None
+    # Whether the peer may list the outbox and get files from it.
+    allow_browse: bool = True
+    # What the peer browses, when it is not the outbox itself.
+    export_dir: Path | None = None
     # Where outbox files land on the peer, relative to its incoming directory.
     outbox_remote_prefix: str = ""
     outbox_scan_interval_s: float = 5.0
@@ -66,8 +69,12 @@ class NodeConfig:
     # room and can go ahead of the queue. The outbox also uses at most half of
     # the session's byte allowance.
     outbox_max_in_flight: int = 16
-    # Whether the peer may delete and take files in the export.
+    # Whether the peer may also delete and take the files it can browse.
     allow_delete: bool = True
+    # Whether absolute paths work: the peer may then read any file this node
+    # can, and have what it sends moved anywhere this node can write. Both
+    # nodes must allow it for either to use it.
+    allow_anywhere: bool = False
     auto_list: bool = True
     auto_list_interval_s: float = 60.0
     idle_beacon_interval_s: float = 2.0
@@ -90,6 +97,8 @@ class _OutboxEntry:
 class Node:
     def __init__(self, config: NodeConfig) -> None:
         self.config = config
+        if config.export_dir is None and config.allow_browse:
+            config.export_dir = config.outbox_dir
         receiver = config.receiver
         if receiver is None and config.inbox_dir is not None:
             receiver = ReceiverConfig(
@@ -105,6 +114,7 @@ class Node:
             peer=config.peer,
             export_dir=config.export_dir,
             allow_delete=config.allow_delete,
+            allow_anywhere=config.allow_anywhere,
             auto_list=config.auto_list and receiver is not None,
             auto_list_interval_s=config.auto_list_interval_s,
             idle_beacon_interval_s=config.idle_beacon_interval_s,

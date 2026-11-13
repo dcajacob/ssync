@@ -134,7 +134,7 @@ def _print_config(argv: list[str]) -> int:
     }
     root = values["root"] or default_root()
     values["root"] = root
-    for name in ("inbox", "outbox", "export"):
+    for name in ("inbox", "outbox"):
         if values[name] is None:
             values[name] = Path(root) / name
     print(json.dumps(values, default=str, indent=2, sort_keys=True))

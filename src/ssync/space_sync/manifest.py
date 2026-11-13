@@ -72,4 +72,3 @@ class RepairRequest:
 
 # Naming alias: METADATA terminology for the same model.
 TransferMetadata = TransferManifest
-

@@ -11,11 +11,16 @@
 - `ssync` transfers take `--include` and `--exclude` patterns and `-n`
   (`--dry-run`), and `-r` gets a directory from the peer as well as sending
   one. A trailing slash on a source directory means its contents, as in rsync.
-- A node needs only `--peer`: `inbox/`, `outbox/` and `export/` are created
-  under `~/ssync` (`--root`, `$SSYNC_ROOT`) and all three are on, so one node's
-  outbox flows to the other's inbox. Each can be moved or switched off
-  (`--no-export`). `--incoming` is now `--inbox`, and the peer's port defaults
-  to 9000.
+- A node needs only `--peer`: `inbox/` and `outbox/` are created under
+  `~/ssync` (`--root`, `$SSYNC_ROOT`), so one node's outbox flows to the other's
+  inbox. The outbox is also what the peer browses: `--allow-browse` and
+  `--allow-delete` (both on) say what it may do there. `--incoming` is now
+  `--inbox`, and the peer's port defaults to 9000. There is no separate export
+  directory.
+- `--allow-anywhere` (off by default) makes absolute paths work, as in
+  `ssync :/var/log/syslog .` and `ssync patch.bin :/opt/app/`, reaching any
+  file the peer's node can read or write. Both nodes must allow it. A file
+  sent to an absolute path is verified in the inbox and then moved into place.
 - DELETE and TAKE requests now work. A take removes the file only after the
   requester has confirmed its copy and only if the file has not changed. A node
   refuses both with `--no-allow-delete`.

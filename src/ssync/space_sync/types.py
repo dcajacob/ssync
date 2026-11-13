@@ -121,6 +121,9 @@ class MetadataType(IntEnum):
     # check fails can find and re-request just the damaged blocks.
     BLOCK_CHUNKS = 8  # 4 bytes: chunks per block
     BLOCK_CRCS = 9  # 4-byte first block index, then one 4-byte CRC-32 per block
+    # An absolute path on the receiver to move the finished file to. A receiver
+    # that does not allow that refuses the transfer.
+    DESTINATION = 10
 
 
 Range = tuple[int, int]

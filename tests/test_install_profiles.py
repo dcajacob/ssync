@@ -58,10 +58,11 @@ def test_node_settings_print_without_third_party_packages(tmp_path: Path) -> Non
     result = _run_without_site_packages(tmp_path, "main", ["config"])
     assert result.returncode == 0, result.stderr
     settings = json.loads(result.stdout)
-    # With nothing configured: all three directories, under the default root.
-    for name in ("inbox", "outbox", "export"):
+    # With nothing configured: both directories, under the default root, and
+    # the peer may browse the outbox.
+    for name in ("inbox", "outbox"):
         assert settings[name] == str(tmp_path / "ssync" / name)
-    assert settings["allow_delete"] is True
+    assert settings["allow_browse"] is True and settings["allow_delete"] is True
 
 
 def test_monitor_without_textual_reports_ground_extra(tmp_path: Path) -> None:

@@ -1,2 +1,1 @@
 """Space Sync package namespace."""
-
