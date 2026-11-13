@@ -32,6 +32,7 @@ deployment
 
 local-lab
 tcpdump-debugging
+wireshark
 development
 ```
 
