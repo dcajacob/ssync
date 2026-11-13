@@ -8,6 +8,9 @@
   `--remove-source` takes, `--rm` deletes, and `ssync` alone (or `ssync term`)
   opens an ftp-style prompt; `ssync -c "COMMAND"` runs one prompt command. A
   leading colon marks the peer's side.
+- `ssync` transfers take `--include` and `--exclude` patterns and `-n`
+  (`--dry-run`), and `-r` gets a directory from the peer as well as sending
+  one. A trailing slash on a source directory means its contents, as in rsync.
 - A node needs only `--peer`: `inbox/`, `outbox/` and `export/` are created
   under `~/ssync` (`--root`, `$SSYNC_ROOT`) and all three are on, so one node's
   outbox flows to the other's inbox. Each can be moved or switched off

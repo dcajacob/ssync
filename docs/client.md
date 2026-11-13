@@ -10,14 +10,37 @@ colon means "on the peer"**.
 |---|---|
 | `ssync report.bin :cmds/` | Send a file into a directory on the peer |
 | `ssync report.bin :cmds/new-name.bin` | Send it under another name |
-| `ssync -r ./payloads :pass-001/` | Send a directory |
+| `ssync -r ./payloads :pass-001/` | Send a directory, as `pass-001/payloads/...` |
+| `ssync -r ./payloads/ :pass-001/` | Send what is in it, as `pass-001/...` |
 | `ssync :logs/pass-0042.bin .` | Get a file from the peer |
 | `ssync :a.bin :b.bin ./here/` | Get several |
+| `ssync -r :logs ./here/` | Get a directory, as `here/logs/...` (`:logs/` for its contents) |
 | `ssync --now :logs/pass-0042.bin .` | Get it ahead of everything else |
 | `ssync --remove-source :logs/old.bin .` | Take: get it, and the peer removes its copy once it has arrived |
 | `ssync :logs` | List one directory level |
 | `ssync -r :logs` | List everything beneath it |
 | `ssync --rm :logs/old.bin` | Delete on the peer |
+
+### Choosing files, and trying it first
+
+| Option | Effect |
+|---|---|
+| `-n`, `--dry-run` | Show what would be sent, fetched or deleted, and do nothing |
+| `--include PATTERN` | Only files matching this glob; repeatable |
+| `--exclude PATTERN` | Skip files matching this glob; repeatable |
+
+```bash
+ssync -n -r --include '*.txt' --exclude 'tmp/*' ./payloads :pass-001/
+ssync -n -r :logs ./here/
+ssync -n --rm :logs/old.bin
+```
+
+With any `--include`, a file must match one of them; it must match no
+`--exclude`. A pattern is tried against the path below the source directory and
+against the file's own name, so `*.txt` and `tmp/*` both do what they look
+like. As with rsync, a trailing slash on a source directory means "what is in
+it" and none means "the directory itself". Files and directories whose names
+start with a dot are never sent.
 
 A local name that could be mistaken for a tool (`lab`, `monitor`, `bench`,
 `config`, `term`) is written `./lab`.

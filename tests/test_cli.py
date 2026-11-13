@@ -235,3 +235,74 @@ def test_tools_keep_their_names(capsys: pytest.CaptureFixture[str]) -> None:
         assert word in out
     assert cli.main(["--version"]) == 0
     assert capsys.readouterr().out.startswith("ssync ")
+
+
+def test_filters_match_the_path_below_the_source_or_the_file_name() -> None:
+    from ssync.space_sync.client_cli import Selection
+
+    assert Selection().wants("any/thing.bin")
+    only_text = Selection(include=("*.txt",))
+    assert only_text.wants("deep/notes.txt") and not only_text.wants("deep/a.bin")
+    no_tmp = Selection(exclude=("tmp/*", "*.part"))
+    assert not no_tmp.wants("tmp/x.bin") and not no_tmp.wants("logs/a.part")
+    assert no_tmp.wants("logs/a.bin")
+    both = Selection(include=("logs/*",), exclude=("*.old",))
+    assert both.wants("logs/a.bin") and not both.wants("logs/a.old") and not both.wants("b.bin")
+
+
+def test_push_honours_filters_dry_run_and_a_trailing_slash(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tree = tmp_path / "tree"
+    (tree / "tmp").mkdir(parents=True)
+    (tree / "keep.txt").write_bytes(b"keep")
+    (tree / "skip.bin").write_bytes(b"skip")
+    (tree / "tmp" / "scratch.txt").write_bytes(b"scratch")
+    inbox = link.craft / "inbox"
+    chosen = ["--include", "*.txt", "--exclude", "tmp/*"]
+    assert link.run("-n", "-r", *chosen, str(tree), ":up/") == 0
+    out = capsys.readouterr().out
+    assert out.count("would send") == 1 and ":up/tree/keep.txt" in out
+    time.sleep(0.5)
+    assert not (inbox / "up").exists()  # a dry run sends nothing
+    # `tree/` sends what is in the directory, without the directory's own name.
+    assert link.run("-r", *chosen, f"{tree}/", ":up/") == 0
+    wait_for((inbox / "up/keep.txt").exists)
+    time.sleep(0.5)
+    assert sorted(p.name for p in (inbox / "up").rglob("*")) == ["keep.txt"]
+    assert link.run("-r", "--include", "*.nothing", str(tree), ":up/") == 1
+    assert "nothing to send" in capsys.readouterr().err
+
+
+def test_get_fetches_a_directory_with_filters_and_dry_run(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    here = tmp_path / "here"
+    assert link.run("-n", "-r", ":logs", str(here)) == 0
+    out = capsys.readouterr().out
+    assert f"would get :logs/a.bin -> {here / 'logs/a.bin'}" in out
+    assert f"would get :logs/old/c.bin -> {here / 'logs/old/c.bin'}" in out
+    assert not here.exists() and not (link.ground / "inbox/logs").exists()
+    assert link.run("-r", ":logs", str(here)) == 0
+    assert (here / "logs/old/c.bin").read_bytes() == b"c" * 10
+    assert (here / "logs/a.bin").stat().st_size == 3000
+    # `:logs/` fetches what is in the directory; the filter drops the big file.
+    flat = tmp_path / "flat"
+    assert link.run("-r", "--exclude", "a.bin", ":logs/", str(flat)) == 0
+    assert sorted(p.relative_to(flat).as_posix() for p in flat.rglob("*") if p.is_file()) == [
+        "old/c.bin"
+    ]
+    # With -r a plain file is still just a file.
+    assert link.run("-r", ":top.txt", str(tmp_path / "one.txt")) == 0
+    assert (tmp_path / "one.txt").read_bytes() == b"top"
+
+
+def test_dry_run_deletes_and_takes_nothing(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert link.run("-n", "--rm", ":top.txt") == 0
+    assert "would delete :top.txt" in capsys.readouterr().out
+    assert link.run("-n", "--remove-source", ":top.txt", str(tmp_path)) == 0
+    assert "would take :top.txt" in capsys.readouterr().out
+    time.sleep(0.5)
+    assert (link.craft / "export/top.txt").exists() and not (tmp_path / "top.txt").exists()

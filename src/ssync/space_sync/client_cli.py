@@ -1,7 +1,10 @@
 """`ssync`: move files between this node and its peer.
 
     ssync FILE... :DIR/           send files to the peer
-    ssync -r DIR :DIR/            send a directory
+    ssync -r DIR :DIR/            send a directory (DIR/ sends its contents)
+    ssync -r :DIR DEST            get a directory
+    ssync -n ...                  dry run: show what would happen
+    ssync --include '*.txt' --exclude 'tmp/*' ...   choose files by pattern
     ssync :PATH... DEST           get files from the peer
     ssync --remove-source :PATH DEST   take: get, then the peer removes its copy
     ssync :PATH                   list the peer's files
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import cmd
+import fnmatch
 import json
 import os
 import posixpath
@@ -25,6 +29,7 @@ import shlex
 import shutil
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -163,69 +168,150 @@ def print_status(status: dict[str, Any]) -> None:
         )
 
 
-def local_files(source: Path, recursive: bool) -> list[tuple[Path, str]]:
-    """Files to send for one local source, with their names relative to it."""
+@dataclass(frozen=True)
+class Selection:
+    """Which files a transfer covers, and whether it only reports them."""
+
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    dry_run: bool = False
+
+    def wants(self, relative: str) -> bool:
+        """With includes, a file must match one; it must match no exclude.
+
+        A pattern is matched against the path below the source and against the
+        file's own name, so ``*.txt`` and ``tmp/*`` both do what they look like.
+        """
+        name = posixpath.basename(relative)
+
+        def matches(pattern: str) -> bool:
+            return fnmatch.fnmatch(relative, pattern) or fnmatch.fnmatch(name, pattern)
+
+        if self.include and not any(matches(pattern) for pattern in self.include):
+            return False
+        return not any(matches(pattern) for pattern in self.exclude)
+
+
+def local_files(source_text: str, recursive: bool, select: Selection) -> list[tuple[Path, str]]:
+    """Files to send for one local source, with the names they take on the peer.
+
+    As with rsync, ``dir`` sends the directory itself (``dir/a``) and ``dir/``
+    sends what is in it (``a``). Filters apply to the path below the source.
+    """
+    source = Path(source_text).expanduser()
     if source.is_dir():
         if not recursive:
             raise UsageError(f"{source} is a directory (use -r)")
+        prefix = "" if source_text.endswith("/") or not source.name else f"{source.name}/"
         found = []
         for root, dirs, names in os.walk(source):
             dirs[:] = sorted(d for d in dirs if not d.startswith("."))
             for name in sorted(names):
                 full = Path(root) / name
-                if not name.startswith(".") and full.is_file():
-                    relative = full.relative_to(source.parent if source.name else source)
-                    found.append((full, relative.as_posix()))
+                below = full.relative_to(source).as_posix()
+                if not name.startswith(".") and full.is_file() and select.wants(below):
+                    found.append((full, prefix + below))
         return found
     if not source.is_file():
         raise UsageError(f"{source} is not a file")
-    return [(source, source.name)]
+    return [(source, source.name)] if select.wants(source.name) else []
 
 
 def push_sources(
-    client: Client, sources: list[Path], remote: str, *, recursive: bool, now: bool
+    client: Client,
+    sources: list[str],
+    remote: str,
+    *,
+    recursive: bool,
+    now: bool,
+    select: Selection,
 ) -> int:
     """Send local files to ``remote``: a directory when it ends in a slash or is
     empty, or when there is more than one file; otherwise the file's new name."""
-    items = [item for source in sources for item in local_files(source, recursive)]
+    items = [item for source in sources for item in local_files(source, recursive, select)]
     as_directory = remote == "" or remote.endswith("/") or len(items) > 1
     for full, relative in items:
         name = remote_join(remote, relative) if as_directory else remote_join("", remote)
+        if select.dry_run:
+            print(f"would send {full} -> :{name}")
+            continue
         client.push(full, name, now=now)
         print(f"queued {full} -> :{name}")
     return len(items)
 
 
+def remote_files(
+    client: Client, source_text: str, recursive: bool, select: Selection
+) -> list[tuple[str, str, int]]:
+    """Files to fetch for one source on the peer: (path, local name, size).
+
+    Without ``-r`` the source is one file. With it, a directory is fetched
+    whole: ``:dir`` as ``dir/...`` and ``:dir/`` as its contents.
+    """
+    path = remote_join("", source_text)
+    if recursive:
+        try:
+            listed = client.listing(path)
+        except ControlError:
+            listed = None  # not a directory: fetch it as a file
+        if listed is not None:
+            name = posixpath.basename(path)
+            prefix = "" if source_text.endswith("/") or not name else f"{name}/"
+            base = f"{path}/" if path else ""
+            found = []
+            for item in listed:
+                below = str(item["path"])[len(base) :]
+                if select.wants(below):
+                    found.append((str(item["path"]), prefix + below, int(item.get("size", 0))))
+            return found
+    name = posixpath.basename(path)
+    return [(path, name, -1)] if select.wants(name) else []
+
+
 def get_sources(
     client: Client,
-    paths: list[str],
+    sources: list[str],
     destination: Path,
     *,
+    recursive: bool,
     now: bool,
     take: bool,
     wait: bool,
+    select: Selection,
 ) -> bool:
     """Fetch files from the peer; with ``wait``, copy each to ``destination``."""
-    if len(paths) > 1 and not destination.is_dir():
+    items = [item for source in sources for item in remote_files(client, source, recursive, select)]
+    into_directory = destination.is_dir() or len(items) > 1 or any("/" in n for _, n, _ in items)
+    if into_directory and destination.exists() and not destination.is_dir():
         raise UsageError(f"{destination} must be a directory to hold several files")
+
+    def target_for(name: str) -> Path:
+        return destination / name if into_directory else destination
+
+    if select.dry_run:
+        for path, name, size in items:
+            detail = f"  {size_text(size)}" if size >= 0 else ""
+            print(f"would {'take' if take else 'get'} :{path} -> {target_for(name)}{detail}")
+        return True
     inbox = client.inbox()
     if inbox is None:
         raise ControlError("this node has no inbox, so it cannot receive files")
-    landings = [(path, client.fetch(path, now=now, take=take)) for path in paths]
+    landings = [(path, name, client.fetch(path, now=now, take=take)) for path, name, _ in items]
     if not wait:
-        for _, landing in landings:
+        for _, _, landing in landings:
             print(f"asked for :{landing}; it will arrive in {inbox / landing}")
         return True
     ok = True
-    for path, landing in landings:
+    for path, name, landing in landings:
         print(f"waiting for :{path} (Ctrl-C leaves it arriving in {inbox})", flush=True)
         if not client.wait_arrival(landing):
             print(f"ssync: :{path} arrived but failed its check", file=sys.stderr)
             ok = False
             continue
         arrived = inbox / landing
-        target = destination / arrived.name if destination.is_dir() else destination
+        target = target_for(name)
         if target.resolve() != arrived.resolve():
+            target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(arrived, target)
         print(f"{target}  {size_text(arrived.stat().st_size)}")
     return ok
@@ -393,7 +479,29 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("paths", nargs="*", help="Sources, then the destination")
-    parser.add_argument("-r", "--recursive", action="store_true", help="Send directories")
+    parser.add_argument(
+        "-r", "--recursive", action="store_true", help="Send or get whole directories"
+    )
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Show what would be sent, fetched or deleted, and do nothing",
+    )
+    parser.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Only files matching this glob (repeatable), e.g. '*.txt'",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Skip files matching this glob (repeatable), e.g. 'tmp/*'",
+    )
     parser.add_argument("--now", action="store_true", help="Go ahead of everything else")
     parser.add_argument(
         "--remove-source",
@@ -458,10 +566,14 @@ def _run(args: argparse.Namespace, client: Client) -> int:
     if not paths:
         return run_prompt(client)
     remote = [path.startswith(":") for path in paths]
+    select = Selection(tuple(args.include), tuple(args.exclude), args.dry_run)
     if args.rm:
         if not all(remote):
             raise UsageError("--rm deletes files on the peer; name them as :PATH")
         for path in paths:
+            if args.dry_run:
+                print(f"would delete {path}")
+                continue
             client.call("rm", path=remote_join("", path[1:]))
             print(f"deleted {path}")
         return 0
@@ -479,11 +591,13 @@ def _run(args: argparse.Namespace, client: Client) -> int:
     if all(remote[:-1]) and not remote[-1]:
         ok = get_sources(
             client,
-            [remote_join("", path[1:]) for path in sources],
+            [path[1:] for path in sources],
             Path(destination).expanduser(),
+            recursive=args.recursive,
             now=args.now,
             take=args.remove_source,
             wait=not args.no_wait,
+            select=select,
         )
         return 0 if ok else 1
     if not any(remote[:-1]) and remote[-1]:
@@ -491,10 +605,13 @@ def _run(args: argparse.Namespace, client: Client) -> int:
             raise UsageError("--remove-source applies to files taken from the peer")
         sent = push_sources(
             client,
-            [Path(path).expanduser() for path in sources],
+            sources,
             destination[1:],
             recursive=args.recursive,
             now=args.now,
+            select=select,
         )
+        if not sent:
+            print("ssync: nothing to send", file=sys.stderr)
         return 0 if sent else 1
     raise UsageError("give local sources and a :DEST, or :SOURCES and a local destination")
