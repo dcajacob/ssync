@@ -268,7 +268,13 @@ class Node:
                 del self._future_dated[gone]
         self._outbox_backlog = False
         byte_limit = self.config.sender.max_live_bytes // 2
-        for relative, path, info in self._outbox_listing:
+        # Fewest passes first, so a file that has never gone out is not kept
+        # waiting by repeats of the ones ahead of it; oldest first among equals.
+        with self._outbox_lock:
+            sent = {r: e.passes for r, e in self._outbox.items()}
+        for relative, path, info in sorted(
+            self._outbox_listing, key=lambda item: sent.get(item[0], 0)
+        ):
             if self._stop.is_set():
                 return
             if not walk:
@@ -295,6 +301,8 @@ class Node:
             room, flying_bytes = self._outbox_room()
             if not room or (flying_bytes and flying_bytes + info.st_size > byte_limit):
                 self._outbox_backlog = True
+                if entry is None or entry.passes == 0:
+                    self._release_one_waiting()
                 break  # the rest wait their turn, leaving the session room for requests
             # Another try at the same version keeps its identity, so the receiver
             # adds to the chunks it already holds rather than starting over.
@@ -338,6 +346,23 @@ class Node:
                     transfer_id=handle.manifest.transfer_id,
                 )
         self._save_outbox_state()
+
+    def _release_one_waiting(self) -> None:
+        """Make room for a file that has never gone out.
+
+        When the peer goes quiet the session holds each file for replay, which
+        can take minutes. The outbox repeats unconfirmed files itself, so the
+        one held longest gives up its place and takes its turn again later.
+        """
+        with self._outbox_lock:
+            flying = [
+                e.handle
+                for e in self._outbox.values()
+                if e.handle is not None and not e.handle.done.is_set()
+            ]
+        for handle in flying:
+            if self.session().release_unconfirmed(handle):
+                return
 
     def _finished(self, entry: _OutboxEntry) -> bool:
         if entry.outcome in _FINAL:

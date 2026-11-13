@@ -715,3 +715,51 @@ def test_node_run_rejects_a_negative_repair_round_limit(
     command = ["node", "run", "--peer", "127.0.0.1:9", "--max-repair-rounds", "-1"]
     assert cli.main(command) == 2
     assert "--max-repair-rounds" in capsys.readouterr().err
+
+
+def test_repeat_passes_do_not_hold_back_files_never_sent(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    for index in range(6):
+        (outbox / f"f{index}.bin").write_bytes(os.urandom(20_000))
+    craft = make_node(
+        ports[0],
+        ports[1],
+        tmp_path / "craft",
+        outbox_dir=outbox,
+        outbox_max_in_flight=2,
+        outbox_pass_interval_s=0.5,
+        # Each pass takes about a second, so repeats come due faster than slots free.
+        sender=SenderConfig(chunk_size=1000, feedback_wait_s=0.3, max_data_rate_bps=160_000),
+    )
+    with craft:
+        wait_for(lambda: len(craft.outbox_status()) == 6, 15)
+        # Every file had its first pass before any had a third.
+        assert max(row["passes"] for row in craft.outbox_status()) <= 2
+
+
+def test_outbox_keeps_moving_when_the_peer_goes_quiet(
+    ports: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "first.bin").write_bytes(os.urandom(5_000))
+    craft = make_node(
+        ports[0],
+        ports[1],
+        tmp_path / "craft",
+        outbox_dir=outbox,
+        outbox_max_in_flight=2,
+        sender=SenderConfig(chunk_size=1000, feedback_wait_s=0.3, uplink_loss_timeout_s=0.5),
+    )
+    incoming = tmp_path / "ground" / "in"
+    with make_node(ports[1], ports[0], tmp_path / "ground"), craft:
+        wait_for(lambda: outbox_states(craft) == {"first.bin": "verified_complete"})
+        # The peer is still there but can no longer be heard.
+        monkeypatch.setattr(craft.endpoint, "_dispatch", lambda *args, **kwargs: None)
+        for index in range(6):
+            (outbox / f"f{index}.bin").write_bytes(os.urandom(20_000))
+        # Files held for a later replay must not keep the rest from going out.
+        wait_for(lambda: len(list(incoming.glob("f?.bin"))) == 6, 12)

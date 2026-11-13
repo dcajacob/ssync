@@ -148,6 +148,8 @@ class TransferHandle:
     outage_repeat_passes: int = 0
     next_repeat_s: float = 0
     dropped_chunks: set[int] = field(default_factory=set)
+    # Set by release_unconfirmed: end now rather than wait for a replay.
+    released: bool = False
     repair_cancel_event: threading.Event = field(default_factory=threading.Event)
     repeat_cancel_event: threading.Event = field(default_factory=threading.Event)
     stop_repairs: bool = False
@@ -587,6 +589,25 @@ class SenderSession:
                 except OSError:
                     LOGGER.debug("cancellation notice not sent", exc_info=True)
                     break
+
+    def release_unconfirmed(self, handle: TransferHandle) -> bool:
+        """End a file that is only waiting to be replayed into a silent uplink.
+
+        It finishes as sent-unconfirmed, freeing its place for a file that has
+        not gone out yet; the caller may send it again later under the same ID.
+        """
+        with self.cv:
+            if (
+                handle.done.is_set()
+                or not handle.primary_done.is_set()
+                or not handle.automatic_open_loop
+                or handle.repeat_cursor > 0
+            ):
+                return False
+            handle.released = True
+            handle.repeat_cancel_event.set()
+            self.cv.notify_all()
+            return True
 
     def drain(self) -> list[SendResult]:
         return [h.wait() for h in list(self.handles)]
@@ -1075,6 +1096,10 @@ class SenderSession:
                         continue
                     if h.result is not None:
                         self._finish(h, h.result.outcome, h.result.reason)
+                        continue
+                    if h.released:
+                        transmitted = h.metadata_sent and not h.dropped_chunks
+                        self._finish(h, "sent_unconfirmed" if transmitted else "incomplete")
                         continue
                     if h.last_metadata_s == float("-inf") and not self._source_valid(h):
                         self._finish(h, "source_changed")

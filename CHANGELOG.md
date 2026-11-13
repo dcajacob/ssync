@@ -31,6 +31,11 @@
   outbox files cancelled. A file cancelled by its sender is now dropped by the
   receiver: the sender sends a new result code, CANCELLED (8), where before the
   receiver kept asking for the whole file over the uplink.
+- Keep the outbox moving when the peer goes quiet: a file that has never been
+  sent now goes ahead of repeat passes of earlier files, and when every outbox
+  slot is held by a file waiting to be replayed, the one held longest ends as
+  sent-unconfirmed so the next file can go out; it is repeated later under the
+  same transfer ID.
 - A digest the caller already has is reused for any checksum type, not only
   SHA-256.
 - Repeat unconfirmed outbox files: on a one-way link a node sends each file up
