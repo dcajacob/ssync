@@ -213,8 +213,13 @@ with the METADATA field DESTINATION (type 10, UTF-8; a trailing `/` means "in
 this directory, under the file's own name"). A receiver that does not permit
 that answers the transfer with a STATUS kind 2 result NOT_PERMITTED and ignores
 it. One that does receives and verifies the file as usual, then moves it to
-the destination, creating missing directories. The reference node requires its
+the destination, creating missing directories. If the move fails, the receiver
+answers with a STATUS kind 2 result NOT_PERMITTED instead of COMPLETE, and to
+later METADATA for that transfer likewise. The reference node requires its
 own permission before asking for either, so both ends must enable it.
+
+A receiver that has dropped a transfer for good answers further METADATA under
+its ID with NOT_PERMITTED, so a sender still offering it ends.
 
 A listing is JSON lines, one object per regular file, sorted by path:
 `{"path": ..., "size": ..., "mtime_ns": ...}`. A queue listing has one object

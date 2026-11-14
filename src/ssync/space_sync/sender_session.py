@@ -60,6 +60,8 @@ LOGGER = logging.getLogger(__name__)
 # Metadata that submit works out for itself, so a resumed file does not carry
 # the earlier attempt's values.
 _SET_BY_SUBMIT = frozenset({int(MetadataType.REPLY_PORT), int(MetadataType.SOURCE_MTIME_NS)})
+# Places a bulk sender leaves free in a session, for listings and urgent files.
+REPLY_RESERVE = 8
 # After a socket error, how long the writer waits before it carries on.
 _SEND_ERROR_PAUSE_S = 1.0
 # A limited transfer passed over for up to this long still averages its limit.
@@ -337,7 +339,15 @@ class SenderSession:
         max_rate_bps: int = 0,
         rate_group: bytes = b"",
         start_chunk: int = 0,
+        reserve: int = 0,
     ) -> TransferHandle:
+        """Hand a file over for sending; waits while the session is full.
+
+        ``reserve`` leaves that many of the session's places (a quarter of
+        them at most), and an eighth of its bytes, for others. Files a client
+        or the peer asks for in bulk use it, so that a listing or a "get this
+        now" always finds room.
+        """
         if max_rate_bps < 0:
             raise ValueError("a transfer's rate limit cannot be negative")
         if start_chunk < 0:
@@ -424,11 +434,22 @@ class SenderSession:
             )
             if send_initial_data and 0 < start_chunk < total:
                 self._skip_ahead(handle, start_chunk)
+            # At most a quarter of the places are held back, so a small session
+            # is not left with none for the files that asked to leave room.
+            held_back = min(max(0, reserve), self.config.max_live_files // 4)
+            places = self.config.max_live_files - held_back
+            room = self.config.max_live_bytes
+            if reserve > 0:
+                room -= room // 8
             with self.cv:
                 while (
-                    len(self.live) >= self.config.max_live_files
-                    or sum(h.manifest.file_size for h in self.live.values()) + stat.st_size
-                    > self.config.max_live_bytes
+                    len(self.live) >= places
+                    # A file larger than the reduced allowance still goes, alone.
+                    or (
+                        self.live
+                        and sum(h.manifest.file_size for h in self.live.values()) + stat.st_size
+                        > room
+                    )
                     or manifest.file_name in self.paths
                 ):
                     if self._stopping() or self._closed:

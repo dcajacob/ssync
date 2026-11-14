@@ -18,6 +18,25 @@
   goes again when the node next transmits, under the same transfer ID and from
   where it stopped, so a file longer than one pass gets through over several. `--no-wait-for-pass` (`wait_for_pass = false`) restores a node
   that transmits whenever it has something to send.
+- A file sent to an absolute path that cannot be put there ends as refused,
+  where it used to be reported as delivered. Placing it no longer holds up the
+  node: a rename where it can be, and any copy done outside the receiver's lock.
+- Any number of files can be sent or fetched in one command. Those beyond what
+  a session holds wait in the node (`queued`), on workers of their own, with
+  places kept free for listings and urgent files; they used to make the client
+  time out and leave the rest unsent, or stall listings.
+- `ssync --timeout SECONDS` gives up waiting on a file that makes no progress,
+  and a get the peer has stopped sending ends with an error.
+- A sender still offering a file its receiver has dropped is told so and ends.
+- A running node lets go of finished transfers instead of keeping every one.
+- Dot-names in the outbox are no longer listed to the peer or fetchable by it.
+- The client refuses a control socket in a `/tmp` directory that is not a
+  private directory of its own user.
+- Packets from an address other than the peer's are logged once per address
+  and counted in `ssync -c status`.
+- What a node owes its rate budget for control frames is at most a second of
+  the link, and an outbox holding thousands of delivered files is no longer
+  examined file by file many times a second.
 - A socket error while sending (a route or interface briefly gone) no longer
   stops a node sending for good: the files in flight end as `network_error` and
   are retried, and the session carries on. A session whose writer dies of

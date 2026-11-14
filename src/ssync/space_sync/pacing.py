@@ -15,6 +15,8 @@ LOGGER = logging.getLogger(__name__)
 # sender spent held back here is owed to it, so the average meets the rate; a
 # stall longer than this is forgiven rather than made up in one burst.
 _CATCH_UP_S = 0.01
+# The most link time a budget can owe for frames sent outside it.
+_MAX_DEBT_S = 1.0
 
 
 # A sender put to sleep on a full send buffer is woken once half of it has
@@ -203,4 +205,6 @@ class DataPacing:
             now = time.monotonic()
             budget = self._budget(destination, rate_bps, now)
             self._accrue(budget, now, max(frame_bytes, burst_bytes))
-            budget.tokens -= frame_bytes
+            # Owed, but never more than a second of the link: a long spell of
+            # feedback must not hold back the first file sent after it.
+            budget.tokens = max(budget.tokens - frame_bytes, -rate_bps / 8 * _MAX_DEBT_S)

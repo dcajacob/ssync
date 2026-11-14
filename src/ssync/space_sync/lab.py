@@ -50,6 +50,8 @@ MODULE = "ssync.space_sync.lab"
 NETNS_HELPER = Path("/usr/local/libexec/ssync-lab-netns")
 TX_HOST, RX_HOST = "10.23.0.1", "10.23.0.2"
 TX_IFACE, RX_IFACE = "ssync_tx", "ssync_rx"
+
+
 def max_chunk_size(mtu: int) -> int:
     """The most file bytes one packet carries on a link without fragmenting."""
     return mtu - 20 - 8 - HEADER_STRUCT.size - DATA_FIXED_STRUCT.size

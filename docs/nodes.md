@@ -64,8 +64,15 @@ reach of a shell as the node's user: enable it only on a link you trust that
 far, and run the node as an unprivileged user.
 ```
 
-Only the configured peer is listened to. Once the link is two-way, a node
+Only the configured peer is listened to. Packets from any other address or
+port are dropped; the first from each is logged, and `ssync -c status` shows
+how many there have been and where the last came from, which is how a peer
+behind address translation shows up. The peer's name is looked up once, when
+the node starts, and only IPv4 is used. Once the link is two-way, a node
 fetches its peer's file listing automatically.
+
+Names starting with a dot are a writer's staging area: they are not sent from
+the outbox, not listed to the peer, and cannot be fetched by it.
 
 ## How the outbox behaves
 

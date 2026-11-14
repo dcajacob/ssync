@@ -1194,3 +1194,146 @@ def test_only_a_calling_peer_wakes_a_waiting_node(ports: tuple[int, int], tmp_pa
         wait_for(lambda: not craft.status()["silent"], timeout=3)
         assert _heard(peer, 1.0) > 0  # it answers
         wait_for(lambda: craft.status()["silent"], timeout=5)  # and stops when the calls do
+
+
+def test_many_files_sent_at_once_are_queued_and_the_client_answered_at_once(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    # More files than the session holds, on a link where each takes a while:
+    # the client must not be kept waiting for room, or it gives up and the rest
+    # are never sent.
+    sources = []
+    for index in range(12):
+        sources.append(tmp_path / f"up-{index:02}.bin")
+        sources[-1].write_bytes(os.urandom(20_000))
+    slow = SenderConfig(
+        chunk_size=1000, feedback_wait_s=0.3, max_data_rate_bps=800_000, max_live_files=4
+    )
+    with (
+        make_node(ports[0], ports[1], tmp_path / "craft", sender=slow) as craft,
+        make_node(ports[1], ports[0], tmp_path / "ground"),
+    ):
+        control = ControlServer(craft, tmp_path / "craft.sock")
+        control.start()
+        try:
+            sock = tmp_path / "craft.sock"
+            started = time.monotonic()
+            pushed = [call(sock, {"op": "push", "source": str(s)})["transfer_id"] for s in sources]
+            assert time.monotonic() - started < 2.0  # twelve files take over two seconds to send
+            waiting = call(sock, {"op": "progress", "transfer_id": pushed[-1]})
+            assert waiting["queued"] and not waiting["done"] and waiting["size"] == 20_000
+            assert len(craft.session().live_handles()) <= 4
+            for transfer_id in pushed:
+                wait_for(
+                    lambda t=transfer_id: call(sock, {"op": "progress", "transfer_id": t})["done"],
+                    40,
+                )
+                done = call(sock, {"op": "progress", "transfer_id": transfer_id})
+                assert done["outcome"] == "verified_complete" and not done.get("queued")
+            # What cannot be sent at all is still refused on the spot.
+            with pytest.raises(ControlError, match="No such file"):
+                call(sock, {"op": "push", "source": str(tmp_path / "missing.bin")})
+        finally:
+            control.stop()
+    received = tmp_path / "ground" / "in"
+    assert all((received / s.name).read_bytes() == s.read_bytes() for s in sources)
+
+
+def test_a_node_lets_go_of_the_transfers_it_has_finished(
+    ports: tuple[int, int], craft_root: Path, tmp_path: Path
+) -> None:
+    with make_node(ports[1], ports[0], tmp_path / "ground"):
+        craft = craft_node(ports, craft_root)
+        assert craft.endpoint.reap_interval_s == 60.0  # a node always does, in time
+        craft.endpoint.reap_interval_s = 0.2
+        with craft:
+            wait_for(lambda: set(outbox_states(craft).values()) == {"verified_complete"})
+            # Or every file a long-running node ever sent would stay in memory.
+            wait_for(lambda: not craft.session().handles, timeout=5)
+            assert not craft.session()._path_versions
+            assert outbox_states(craft).keys() == {"pass/a.bin", "b.bin"}  # still remembered
+
+
+def test_a_client_waiting_for_a_file_is_told_when_it_will_not_come(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    from ssync.space_sync.client_cli import Client
+
+    export = tmp_path / "craft" / "outbox"
+    export.mkdir(parents=True)
+    (export / "slow.bin").write_bytes(os.urandom(60_000))
+    one_chunk_a_second = SenderConfig(chunk_size=1000, feedback_wait_s=0.3, max_data_rate_bps=8000)
+    with (
+        make_node(
+            ports[0], ports[1], tmp_path / "craft", export_dir=export, sender=one_chunk_a_second
+        ) as craft,
+        make_node(ports[1], ports[0], tmp_path / "ground") as ground,
+    ):
+        control = ControlServer(ground, tmp_path / "ground.sock")
+        control.start()
+        try:
+            client = Client(tmp_path / "ground.sock")
+            # No progress within the time allowed: the wait ends, the transfer does not.
+            client.stall_timeout_s = 0.5
+            landing = client.fetch("slow.bin")
+            with pytest.raises(ControlError, match="nothing more of :slow.bin arrived in 0.5 s"):
+                client.wait_arrival(landing)
+            assert craft.session().find_live("slow.bin") is not None
+            # The peer cancels it: a client waiting without a limit is told so.
+            client.stall_timeout_s = 0.0
+            sending = craft.session().find_live("slow.bin")
+            assert sending is not None
+            craft.session().cancel_transfer(sending)
+            with pytest.raises(ControlError, match="will not arrive"):
+                client.wait_arrival(landing)
+        finally:
+            control.stop()
+
+
+def test_a_client_refuses_a_fallback_socket_directory_that_is_not_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import node_control
+
+    # With no runtime directory the socket is under /tmp, where another local
+    # user could have made the directory first and be answering in the node's place.
+    directory = tmp_path / "fallback"
+    directory.mkdir(mode=0o777)
+    directory.chmod(0o777)
+    monkeypatch.setattr(node_control.os, "getuid", lambda: 4242)
+    monkeypatch.setattr(
+        node_control, "Path", lambda text: directory if "4242" in str(text) else Path(text)
+    )
+    with pytest.raises(ControlError, match="not a private directory"):
+        node_control._check_private(directory / "node-9000.sock")
+    monkeypatch.undo()
+    node_control._check_private(tmp_path / "anywhere-else" / "node-9000.sock")  # not the fallback
+
+
+def test_packets_from_elsewhere_are_reported_not_dropped_in_silence(
+    ports: tuple[int, int],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ssync.space_sync.client_cli import print_status
+    from ssync.space_sync.frames import NodeBeacon, encode_beacon
+
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stranger,
+        make_node(ports[0], ports[1], tmp_path / "craft") as craft,
+        caplog.at_level("WARNING", logger="ssync.space_sync.endpoint"),
+    ):
+        stranger.bind(("127.0.0.1", 0))
+        came_from = f"127.0.0.1:{stranger.getsockname()[1]}"
+        for _ in range(3):
+            stranger.sendto(encode_beacon(NodeBeacon(b"s" * 16, 0)), ("127.0.0.1", ports[0]))
+        wait_for(lambda: craft.status()["ignored_datagrams"] == 3)
+        status = craft.status()
+    assert status["ignored_from"] == came_from
+    assert caplog.text.count("ignoring packets from") == 1  # once for that address
+    assert "address translation" in caplog.text
+    print_status(status)
+    assert (
+        f"ignored 3 packets from other addresses (last from {came_from})" in capsys.readouterr().out
+    )

@@ -41,6 +41,7 @@ The output options follow rsync:
 | `-q`, `--quiet` | Print only errors |
 | `--stats` | Print a summary at the end: files, total size, time and average rate |
 | `--wait` | When sending, wait for each file to finish and report its outcome, without a meter |
+| `--timeout SECONDS` | Give up waiting on a file that has made no progress for this long. The transfer itself goes on in the node. Default: wait as long as it takes |
 
 ```text
 $ ssync -hP up.bin :cmds/
@@ -57,6 +58,11 @@ instead, and exits 1 if any was refused or left incomplete. After the last byte
 is sent the meter says `confirming` until the peer has verified the file. On a
 one-way link nobody confirms, and the file ends as sent but unconfirmed, which
 counts as success.
+
+A node holds only so many files in flight at once. Any number can be sent in
+one command: the rest wait in the node, shown as `queued`, and the command does
+not wait for room unless it was asked to follow them. A get that the peer has
+stopped sending ends with an error instead of waiting.
 
 Because `-h` is the size option, help is `ssync --help`.
 
@@ -130,8 +136,10 @@ ssync --rm :/tmp/scratch.bin
 
 A file sent to an absolute path arrives in the peer's inbox first and is moved
 into place once it has been verified, so a partial file never appears at the
-destination. Missing directories are created. The interactive prompt works
-within the outbox only.
+destination. Missing directories are created. If it cannot be put there (the
+peer's user may not write to that directory, say), the send ends as refused,
+not as delivered, and the file stays in a holding directory in the peer's
+inbox. The interactive prompt works within the outbox only.
 
 Sending returns as soon as the node has queued the file, unless you ask to
 [watch it](#watching-progress).

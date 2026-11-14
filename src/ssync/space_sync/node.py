@@ -140,6 +140,8 @@ class Node:
         self._outbox_lock = threading.Lock()
         self._outbox_listing: list[tuple[str, Path, os.stat_result]] = []
         self._outbox_backlog = False
+        # Whether the record of the outbox has changed since it was last saved.
+        self._outbox_dirty = False
         # Files dated ahead of the clock: (version, when first seen, monotonic).
         self._future_dated: dict[str, tuple[tuple[int, int], float]] = {}
         self._link_was_two_way = False
@@ -151,6 +153,7 @@ class Node:
         self.endpoint.hold = config.wait_for_pass
         self.endpoint.contact_linger_s = config.contact_linger_s
         self.endpoint.owns_transfer = self._in_outbox
+        self.endpoint.reap_interval_s = 60.0
         self._pass_lock = threading.RLock()
         self._pass_timer: threading.Timer | None = None
         self._pass_ends_s: float | None = None
@@ -364,6 +367,20 @@ class Node:
             if self._stop.is_set():
                 return
             if not walk:
+                # Between walks this runs many times a second while files wait.
+                # One already dealt with is passed by its record alone, or an
+                # outbox holding thousands of delivered files would be looked
+                # at file by file each time. A change to it is seen at the
+                # next walk.
+                with self._outbox_lock:
+                    known = self._outbox.get(relative)
+                    settled = (
+                        known is not None
+                        and known.handle is None
+                        and (self._finished(known) or now < known.retry_after_s)
+                    )
+                if settled:
+                    continue
                 try:
                     info = os.lstat(path)  # the listing may be seconds old
                 except OSError:
@@ -417,6 +434,7 @@ class Node:
                 LOGGER.warning("outbox file %s refused: %s", relative, exc)
                 with self._outbox_lock:
                     self._outbox[relative] = _OutboxEntry(version, "refused")
+                    self._outbox_dirty = True
                 continue
             except OSError as exc:
                 LOGGER.warning("outbox file %s not sent: %s", relative, exc)
@@ -424,6 +442,7 @@ class Node:
                     self._outbox[relative] = _OutboxEntry(
                         version, "failed", retry_after_s=now + self.config.outbox_retry_after_s
                     )
+                    self._outbox_dirty = True
                 continue
             with self._outbox_lock:
                 self._outbox[relative] = _OutboxEntry(
@@ -432,7 +451,8 @@ class Node:
                     passes=entry.passes if repeat and entry else 0,
                     transfer_id=handle.manifest.transfer_id,
                 )
-        self._save_outbox_state()
+        if walk or self._outbox_dirty:
+            self._save_outbox_state()
 
     def _release_one_waiting(self) -> None:
         """Make room for a file that has never gone out.
@@ -475,6 +495,7 @@ class Node:
         digest = entry.handle.manifest.sha256
         entry.digest = bytes(digest) if digest else None
         entry.handle = None
+        self._outbox_dirty = True
         if entry.outcome == _UNCONFIRMED:
             entry.passes += 1
             entry.retry_after_s = time.monotonic() + self.config.outbox_pass_interval_s
@@ -571,6 +592,7 @@ class Node:
                 for relative, e in self._outbox.items()
                 if e.outcome and e.handle is None
             }
+        self._outbox_dirty = False
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             temporary = path.with_suffix(".tmp")
@@ -608,6 +630,13 @@ class Node:
             "peer": f"{peer[0]}:{peer[1]}" if peer is not None else None,
             "peer_heard_s_ago": None if heard is None else round(time.monotonic() - heard, 2),
             "link": endpoint.link_state(),
+            # Packets dropped for coming from somewhere other than the peer.
+            "ignored_datagrams": endpoint.foreign_datagrams,
+            "ignored_from": (
+                f"{endpoint.foreign_last[0]}:{endpoint.foreign_last[1]}"
+                if endpoint.foreign_last is not None
+                else None
+            ),
             # Silent: sending nothing. Holding: no pass is open, so it transmits
             # only while it hears the peer.
             "silent": endpoint.quiet,

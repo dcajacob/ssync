@@ -58,6 +58,21 @@ class UsageError(Exception):
     pass
 
 
+class _Stall:
+    """Notices when something being waited on has stopped changing."""
+
+    def __init__(self, timeout_s: float) -> None:
+        self.timeout_s = timeout_s
+        self._seen: object = object()
+        self._since = time.monotonic()
+
+    def over(self, state: object) -> bool:
+        now = time.monotonic()
+        if state != self._seen:
+            self._seen, self._since = state, now
+        return self.timeout_s > 0 and now - self._since > self.timeout_s
+
+
 def size_text(value: int) -> str:
     size = float(value)
     for unit in ("B", "KB", "MB", "GB"):
@@ -213,6 +228,8 @@ class Client:
     def __init__(self, control_socket: Path) -> None:
         self.control_socket = control_socket
         self._limit: dict[str, Any] = {}
+        # Give up waiting on a file that has made no progress for this long (0: never).
+        self.stall_timeout_s = 0.0
 
     def call(self, op: str, **fields: Any) -> dict[str, Any]:
         answer = call(self.control_socket, {"op": op, **fields})
@@ -246,6 +263,7 @@ class Client:
         """Block until the file has arrived; True when it was verified."""
         started = time.monotonic()
         size = 0
+        stall = _Stall(self.stall_timeout_s)
         while True:
             answer = self.call("arrived", path=landing)
             if answer["arrived"]:
@@ -253,14 +271,22 @@ class Client:
                 if out is not None:
                     out.meter_done(size, started, "" if answer["verified"] else "failed its check")
                 return bool(answer["verified"])
+            if answer.get("withdrawn"):
+                raise ControlError(f"the peer stopped sending :{landing}; it will not arrive")
             if out is not None and "size" in answer:
                 size = int(answer["size"])
                 out.meter(int(answer["bytes"]), size, started)
+            if stall.over(answer.get("bytes")):
+                raise ControlError(
+                    f"nothing more of :{landing} arrived in {self.stall_timeout_s:g} s. "
+                    "What arrived is kept, and it carries on if the peer does"
+                )
             time.sleep(poll_s)
 
     def wait_sent(self, transfer_id: str, out: Output, poll_s: float = 0.2) -> tuple[str, str]:
         """Follow a pushed file to its end; returns its outcome and any reason."""
         started = time.monotonic()
+        stall = _Stall(self.stall_timeout_s)
         while True:
             answer = self.call("progress", transfer_id=transfer_id)
             size = int(answer["size"])
@@ -268,11 +294,18 @@ class Client:
                 outcome = str(answer["outcome"])
                 out.meter_done(size, started, "" if outcome == "verified_complete" else outcome)
                 return outcome, str(answer.get("reason") or "")
-            if answer.get("waiting"):
+            if answer.get("queued"):
+                note = "queued"
+            elif answer.get("waiting"):
                 note = "waiting for the node to transmit again"
             else:
                 note = "confirming" if answer["first_pass_done"] else ""
             out.meter(int(answer["bytes"]), size, started, note)
+            if stall.over((answer["bytes"], answer["first_pass_done"], answer["repaired_chunks"])):
+                raise ControlError(
+                    f"no progress in {self.stall_timeout_s:g} s. The node goes on trying; "
+                    "`ssync -c status` shows where it stands"
+                )
             time.sleep(poll_s)
 
     def inbox(self) -> Path | None:
@@ -341,6 +374,11 @@ def print_status(status: dict[str, Any]) -> None:
     line = pass_line(status)
     if line:
         print(line)
+    if status.get("ignored_datagrams"):
+        print(
+            f"ignored {status['ignored_datagrams']:,} packets from other addresses "
+            f"(last from {status['ignored_from']}): only the peer is listened to"
+        )
     for name in ("inbox", "outbox"):
         print(f"{name}: {status.get(f'{name}_dir') or 'off'}")
     browsing = status.get("export_dir")
@@ -793,6 +831,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--now", action="store_true", help="Go ahead of everything else")
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Give up waiting on a file that has made no progress for this long "
+        "(default: wait as long as it takes)",
+    )
+    parser.add_argument(
         "--bwlimit",
         type=rate_limit_bps,
         default=0,
@@ -895,6 +941,9 @@ def _run(args: argparse.Namespace, client: Client) -> int:
         return 0
     sources, destination = paths[:-1], paths[-1]
     client.limit_rate(args.bwlimit)
+    if args.timeout < 0:
+        raise UsageError("--timeout is a number of seconds, or 0 to wait as long as it takes")
+    client.stall_timeout_s = args.timeout
     if all(remote[:-1]) and not remote[-1]:
         ok = get_sources(
             client,

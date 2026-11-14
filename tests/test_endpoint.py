@@ -145,6 +145,11 @@ def test_charged_control_bytes_delay_later_data() -> None:
     started = time.monotonic()
     assert pacing.wait(peer, 1, 160_000, 1000, stop_requested=lambda: False)
     assert 0.08 <= time.monotonic() - started < 0.5
+    # However much is charged, at most a second of the link is owed.
+    pacing.charge(peer, 10_000_000, 160_000, 1000)
+    started = time.monotonic()
+    assert pacing.wait(peer, 1, 160_000, 1000, stop_requested=lambda: False)
+    assert 0.9 <= time.monotonic() - started < 1.5
     pacing.charge(peer, 2000, 0, 1000)  # no rate cap: nothing to account
     started = time.monotonic()
     assert pacing.wait(peer, 1, 0, 1000, stop_requested=lambda: False)
@@ -549,3 +554,29 @@ def test_a_session_whose_writer_died_is_replaced(tmp_path: Path) -> None:
         assert fresh is not broken
         assert fresh.submit(source).wait(20).outcome == "verified_complete"
     assert (tmp_path / "b" / "file.bin").read_bytes() == source.read_bytes()
+
+
+def test_a_sender_offering_a_file_the_receiver_dropped_is_told_so(tmp_path: Path) -> None:
+    source = tmp_path / "big.bin"
+    source.write_bytes(os.urandom(3_000_000))  # a minute at this rate
+    with (
+        node(None, max_data_rate_bps=400_000, periodic_metadata_interval_s=1.0) as a,
+        node(tmp_path / "b") as b,
+        a.open_session("127.0.0.1", b.bind_port) as session,
+    ):
+        assert b.receiver is not None
+        handle = session.submit(source, remote_name="pass/big.bin")
+        deadline = time.monotonic() + 10
+        while b.receiver.active_transfer_count() == 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert b.receiver.cancel_transfers("pass") == 1  # dropped at the receiving end
+        # The sender is refused at its next offer, and stops, instead of sending
+        # the rest of the minute into nothing.
+        result = handle.wait(4)
+        assert result.outcome == "refused" and result.reason == "not_permitted"
+        # Offered again under the same identity, the answer is the same and prompt.
+        again = session.submit(
+            source, remote_name="pass/big.bin", transfer_id=handle.manifest.transfer_id
+        )
+        assert again.wait(4).outcome == "refused"

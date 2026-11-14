@@ -9,6 +9,7 @@ share one node ID, so a peer sees one node whichever way a file is moving.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -47,6 +48,8 @@ from .types import (
 
 LOGGER = logging.getLogger(__name__)
 _IDLE_TICK_S = 0.05
+# Distinct other addresses whose packets are worth a log line each.
+_FOREIGN_LOGGED = 8
 # Hearing each other within this window means the link works both ways.
 _TWO_WAY_WINDOW_S = 5.0
 
@@ -125,12 +128,18 @@ class Endpoint:
         self._contact_s = float("-inf")  # when the peer was last heard at all
         self._quiet = False
         self._quiet_lock = threading.Lock()
+        # How often finished transfers are let go of. A long-running node sets
+        # it; otherwise every file ever sent would stay in memory.
+        self.reap_interval_s = 0.0
+        self._next_reap_s = 0.0
         # Files cut short by silence that this node sends again when it wakes.
         # A transfer some other part resumes for itself (the node's outbox) is
         # left to it: ``owns_transfer`` says which those are.
         self._carried: list[tuple[tuple[str, int], TransferHandle]] = []
         self.owns_transfer: Callable[[TransferHandle], bool] | None = None
         self.foreign_datagrams = 0
+        self.foreign_last: tuple[str, int] | None = None
+        self._foreign_seen: set[tuple[str, int]] = set()
         self.rejected_datagrams = 0
         if peer is not None:
             self.set_peer(*peer)
@@ -285,6 +294,16 @@ class Endpoint:
                 target=self._resume, args=(carried,), name="ssync-resume", daemon=True
             ).start()
 
+    def _maybe_reap(self) -> None:
+        now = time.monotonic()
+        if self.reap_interval_s <= 0 or now < self._next_reap_s:
+            return
+        self._next_reap_s = now + self.reap_interval_s
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.reap()
+
     def _interrupt_sends(self, *, resumable: bool) -> None:
         with self._lock:
             sessions = list(self._sessions.items())
@@ -426,6 +445,7 @@ class Endpoint:
             while not self._stop.is_set():
                 self._update_quiet()
                 self._maybe_idle_beacon()
+                self._maybe_reap()
                 try:
                     raw, addr = sock.recvfrom(65535)
                 except TimeoutError:
@@ -448,6 +468,15 @@ class Endpoint:
     def _dispatch(self, raw: bytes, addr: tuple[str, int]) -> None:
         if self.peer_lock and self.peer is not None and addr != self.peer:
             self.foreign_datagrams += 1
+            self.foreign_last = addr
+            if addr not in self._foreign_seen and len(self._foreign_seen) < _FOREIGN_LOGGED:
+                self._foreign_seen.add(addr)
+                LOGGER.warning(
+                    "ignoring packets from %s:%d: the peer is %s:%d. A peer behind address "
+                    "translation arrives from another address or port than its own",
+                    *addr,
+                    *self.peer,
+                )
             return
         try:
             frame = decode_frame(raw)
@@ -515,11 +544,17 @@ class Endpoint:
         if raw.endswith(b"/") or destination.is_dir():
             destination = destination / arrived.name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        # Copy beside the destination first, so it appears there complete.
-        partial = destination.with_name(f".{destination.name}.ssync-part")
-        shutil.copy2(arrived, partial)
-        os.replace(partial, destination)
-        arrived.unlink()
+        try:
+            os.replace(arrived, destination)  # on the same filesystem: at once
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            # Another filesystem: copy beside the destination first, so the
+            # file appears there complete.
+            partial = destination.with_name(f".{destination.name}.ssync-part")
+            shutil.copy2(arrived, partial)
+            os.replace(partial, destination)
+            arrived.unlink()
         try:
             arrived.parent.rmdir()  # its one-file holding directory
         except OSError:

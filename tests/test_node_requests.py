@@ -515,3 +515,50 @@ def test_a_transfer_is_joined_only_by_a_request_for_the_same_file(tmp_path: Path
     one.write_bytes(b"written again since")  # no longer the version being sent
     assert not _is_sending(sending, one)
     assert not _is_sending(sending, tmp_path / "gone.bin")
+
+
+def test_many_gets_at_once_do_not_keep_a_listing_waiting(tmp_path: Path) -> None:
+    # More files asked for than the session holds. They wait their turn on a
+    # worker of their own, with a place kept free, so a listing still gets out.
+    export = tmp_path / "export"
+    export.mkdir()
+    for index in range(10):
+        (export / f"file-{index}.bin").write_bytes(os.urandom(8000))
+    with (
+        make_node(
+            tmp_path / "craft-in", export=export, max_data_rate_bps=64_000, max_live_files=4
+        ) as craft,
+        make_node(tmp_path / "ground-in") as ground,
+    ):
+        craft.set_peer("127.0.0.1", ground.bind_port)
+        ground.set_peer("127.0.0.1", craft.bind_port)
+        for index in range(10):  # ten seconds of sending in all
+            ground.requests.get(f"file-{index}.bin")
+        session = craft.session_for(("127.0.0.1", ground.bind_port))
+        wait_for(lambda: len(session.live_handles()) == 3)  # one of the four places kept free
+        started = time.monotonic()
+        listed = ground.requests.list_files()
+        assert len(listed) == 10 and time.monotonic() - started < 5
+        assert any(not received(ground, f"file-{index}.bin").exists() for index in range(10))
+        wait_for(lambda: all(received(ground, f"file-{i}.bin").exists() for i in range(10)), 40)
+
+
+def test_dot_names_are_not_offered_to_the_peer(tmp_path: Path) -> None:
+    # A writer stages a file under a dot-name and renames it when done, so the
+    # peer must not be able to list or fetch it half written.
+    export = tmp_path / "export"
+    (export / ".staging").mkdir(parents=True)
+    (export / "ready.bin").write_bytes(b"ready")
+    (export / ".half-written.bin").write_bytes(b"half")
+    (export / ".staging" / "inner.bin").write_bytes(b"inner")
+    with (
+        make_node(tmp_path / "craft-in", export=export) as craft,
+        make_node(tmp_path / "ground-in") as ground,
+    ):
+        craft.set_peer("127.0.0.1", ground.bind_port)
+        ground.set_peer("127.0.0.1", craft.bind_port)
+        assert {entry["path"] for entry in ground.requests.list_files()} == {"ready.bin"}
+        for hidden in (".half-written.bin", ".staging/inner.bin"):
+            with pytest.raises(RequestRefused) as refused:
+                ground.requests.get(hidden)
+            assert refused.value.result == ResultCode.NOT_FOUND

@@ -557,3 +557,26 @@ def test_two_sources_saved_under_one_name_are_refused(
     assert link.run(":top.txt", ":logs/top.txt", str(here) + "/") == 2  # a usage error
     assert "both be saved as top.txt" in capsys.readouterr().err
     assert not list(here.iterdir())
+
+
+@pytest.mark.parametrize("link", [(True, True)], indirect=True)
+def test_a_file_that_cannot_be_placed_is_not_reported_as_delivered(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)  # the peer cannot write here
+    source = tmp_path / "up.bin"
+    source.write_bytes(b"uplink")
+    try:
+        assert link.run("--wait", str(source), f":{locked}/up.bin") == 1
+        assert "refused" in capsys.readouterr().err
+        assert not (locked / "up.bin").exists()
+        # It arrived and verified; it is kept in the inbox, where it can be found.
+        held = [p for p in (link.craft / "inbox").rglob("up.bin")]
+        assert len(held) == 1 and held[0].read_bytes() == b"uplink"
+        # Where it can be written, the same send is confirmed as before.
+        assert link.run("--wait", str(source), f":{tmp_path}/open/up.bin") == 0
+        assert (tmp_path / "open" / "up.bin").read_bytes() == b"uplink"
+    finally:
+        locked.chmod(0o700)

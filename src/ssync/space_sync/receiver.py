@@ -140,6 +140,9 @@ class _TerminalTransfer:
     chunk_size: int
     total_chunks: int
     last_monitor_publish_s: float = float("-inf")
+    # The file arrived and verified but could not be put where its sender asked:
+    # the sender is told this, not that all is well.
+    refusal: ResultCode | None = None
 
 
 @dataclass(slots=True)
@@ -208,6 +211,8 @@ class SpaceSyncReceiver:
         self.placed: Callable[[TransferManifest, Path], None] | None = None
         self._transfer_ids_by_signature: dict[tuple[int, int, int, bytes, str], bytes] = {}
         self._completed: dict[bytes, _TerminalTransfer] = {}
+        # File name -> when its sender last cancelled a transfer of it.
+        self._withdrawn_files: dict[str, float] = {}
         self._thread: threading.Thread | None = None
         self._maintenance_thread: threading.Thread | None = None
         self._finalize_thread: threading.Thread | None = None
@@ -302,11 +307,7 @@ class SpaceSyncReceiver:
                 if not "/".join(payload_parts(transfer.manifest.file_name)).startswith(prefix):
                     continue
                 cancelled += int(not transfer.cancelled)
-                transfer.cancelled = True
-                self._remember_cancelled_id(tid)
-                transfer.finalized = True
-                transfer.repair_suspended = True
-                transfer.repair_pipeline.batches.clear()
+                self._tombstone_locked(tid, transfer)
             self._mark_journal_dirty_locked()
             self._retry_cancelled_transfers_locked()
             try:
@@ -323,11 +324,7 @@ class SpaceSyncReceiver:
                 return False
             if transfer.finalized and not transfer.repair_suspended:
                 return False  # already being verified: let it finish
-            transfer.cancelled = True
-            self._remember_cancelled_id(transfer_id)
-            transfer.finalized = True
-            transfer.repair_suspended = True
-            transfer.repair_pipeline.batches.clear()
+            self._tombstone_locked(transfer_id, transfer)
             self._mark_journal_dirty_locked()
             self._retry_cancelled_transfers_locked()
             try:
@@ -339,7 +336,17 @@ class SpaceSyncReceiver:
             transfer_id.hex(),
             transfer.manifest.file_name,
         )
+        with self._lock:
+            self._withdrawn_files[transfer.manifest.file_name] = time.monotonic()
+            while len(self._withdrawn_files) > 256:
+                self._withdrawn_files.pop(next(iter(self._withdrawn_files)))
         return True
+
+    def withdrawn_since(self, file_name: str, since_s: float) -> bool:
+        """Whether the sender has cancelled a transfer of this file since then,
+        so whoever is waiting for it can be told it is not coming."""
+        with self._lock:
+            return self._withdrawn_files.get(file_name, float("-inf")) >= since_s
 
     def discard_reply(self, token: bytes) -> int:
         """The request this listing answers is no longer waiting: drop it."""
@@ -359,11 +366,7 @@ class SpaceSyncReceiver:
         """Stop collecting a listing nobody is waiting for, and tell its sender."""
         if transfer.cancelled or (transfer.finalized and not transfer.repair_suspended):
             return False  # already going, or being verified: let that finish
-        transfer.cancelled = True
-        self._remember_cancelled_id(transfer_id)
-        transfer.finalized = True
-        transfer.repair_suspended = True
-        transfer.repair_pipeline.batches.clear()
+        self._tombstone_locked(transfer_id, transfer)
         self._mark_journal_dirty_locked()
         self._retry_cancelled_transfers_locked()
         sock = self._rx_sock
@@ -459,19 +462,24 @@ class SpaceSyncReceiver:
             transfer.tracker.received_count(),
             transfer.manifest.total_chunks,
         )
-        transfer.cancelled = True
-        self._remember_cancelled_id(tid)
+        self._tombstone_locked(tid, transfer)
         self._superseded_ids[tid] = None
         while len(self._superseded_ids) > _CANCELLATION_TOMBSTONE_LIMIT:
             self._superseded_ids.pop(next(iter(self._superseded_ids)))
-        transfer.finalized = True
-        transfer.repair_suspended = True
-        transfer.repair_pipeline.batches.clear()
         self._mark_journal_dirty_locked()
         self._retry_cancelled_transfers_locked()
         self._refuse_transfer_locked(
             sock, tid, ResultCode.SUPERSEDED, self._effective_reply_addr(transfer)
         )
+
+    def _tombstone_locked(self, tid: bytes, transfer: _TransferStateData) -> None:
+        """Drop a transfer for good: it is finished with, asks for nothing more,
+        and late packets under its ID cannot bring it back."""
+        transfer.cancelled = True
+        self._remember_cancelled_id(tid)
+        transfer.finalized = True
+        transfer.repair_suspended = True
+        transfer.repair_pipeline.batches.clear()
 
     def _remember_cancelled_id(self, tid: bytes) -> None:
         self._cancelled_ids[tid] = None
@@ -914,6 +922,16 @@ class SpaceSyncReceiver:
                         ResultCode.NOT_PERMITTED,
                         self._reply_addr_for(manifest, source_addr),
                     )
+                else:
+                    # A file dropped here for good. A sender still offering it
+                    # under this ID is told so, and ends; ignored in silence it
+                    # would go on sending into nothing.
+                    self._refuse_transfer_locked(
+                        sock,
+                        manifest.transfer_id,
+                        ResultCode.NOT_PERMITTED,
+                        self._reply_addr_for(manifest, source_addr),
+                    )
                 return
             existing = self._transfers.get(manifest.transfer_id)
             if existing is not None and self._manifest_signature(
@@ -1026,7 +1044,15 @@ class SpaceSyncReceiver:
         completed = self._completed.get(manifest.transfer_id)
         if completed is not None:
             terminal = completed.info
-            if self.config.enable_feedback and terminal.file_name == manifest.file_name:
+            if completed.refusal is not None:
+                if self.config.enable_feedback:
+                    self._sendto_best_effort(
+                        sock,
+                        encode_request_result(manifest.transfer_id, completed.refusal),
+                        self._reply_addr_for(manifest, source_addr),
+                        reason="terminal_metadata_retry",
+                    )
+            elif self.config.enable_feedback and terminal.file_name == manifest.file_name:
                 self._sendto_best_effort(
                     sock,
                     encode_status(
@@ -2163,9 +2189,12 @@ class SpaceSyncReceiver:
                 or transfer.cancelled
             ):
                 return
-            self._commit_verified_transfer(
+            finish = self._commit_verified_transfer(
                 sock, transfer, missing_ranges, actual_hash, verified_existing=verified_existing
             )
+        # Placing the file elsewhere can mean copying all of it. That is done
+        # here, outside the lock, so datagrams go on being handled meanwhile.
+        finish()
 
     def _commit_verified_transfer(
         self,
@@ -2175,8 +2204,12 @@ class SpaceSyncReceiver:
         actual_hash: bytes,
         *,
         verified_existing: bool,
-    ) -> None:
-        """Publish and commit while serialized with clear and destination owners."""
+    ) -> Callable[[], None]:
+        """Publish and commit while serialized with clear and destination owners.
+
+        Returns what is left to do once the lock is released: put the file where
+        its sender asked, then tell the sender how it ended.
+        """
         manifest = transfer.manifest
         transfer_id = manifest.transfer_id
         transfer_id_hex = transfer_id.hex()
@@ -2249,11 +2282,6 @@ class SpaceSyncReceiver:
                 LOGGER.warning("committed transfer retained staging link", exc_info=True)
         if state == TransferState.COMPLETE and not verified_existing:
             self._deliver_reply(manifest)
-        if state == TransferState.COMPLETE and self.placed is not None:
-            try:
-                self.placed(manifest, final_path)
-            except Exception:  # The file is safe where it is; only the move failed.
-                LOGGER.exception("could not place %s", final_path)
         LOGGER.info(
             "transfer finalize transfer_id=%s state=%s missing=%s hash_mismatch=%s",
             transfer_id_hex,
@@ -2268,21 +2296,33 @@ class SpaceSyncReceiver:
             backfill_chunks=transfer.backfill_chunks,
             transfer=transfer,
         )
-        if self.config.enable_feedback:
-            for _ in range(self.config.status_repeat):
-                self._sendto_best_effort(
-                    sock,
-                    encode_status(
-                        TransferStatus(
-                            transfer_id=transfer_id,
-                            kind=StatusKind.TRANSFER,
-                            state=state,
-                            missing_ranges=missing_ranges,
-                        )
-                    ),
-                    source_addr,
-                    reason="final_status",
+
+        def finish() -> None:
+            answer = encode_status(
+                TransferStatus(
+                    transfer_id=transfer_id,
+                    kind=StatusKind.TRANSFER,
+                    state=state,
+                    missing_ranges=missing_ranges,
                 )
+            )
+            if state == TransferState.COMPLETE and self.placed is not None:
+                try:
+                    self.placed(manifest, final_path)
+                except Exception:
+                    # The file is safe where it is; only the move failed. The
+                    # sender must not be told it is where it asked.
+                    LOGGER.exception("could not place %s", final_path)
+                    with self._lock:
+                        terminal = self._completed.get(transfer_id)
+                        if terminal is not None:
+                            terminal.refusal = ResultCode.NOT_PERMITTED
+                    answer = encode_request_result(transfer_id, ResultCode.NOT_PERMITTED)
+            if self.config.enable_feedback:
+                for _ in range(self.config.status_repeat):
+                    self._sendto_best_effort(sock, answer, source_addr, reason="final_status")
+
+        return finish
 
     def _reopen_damaged_blocks(self, transfer: _TransferStateData, part_path: Path) -> bool:
         """After a whole-file mismatch, re-request only the blocks whose CRC is wrong.

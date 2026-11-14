@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .frames import Request, TransferStatus, encode_request, encode_request_result
-from .sender_session import file_identity, settled
+from .sender_session import REPLY_RESERVE, file_identity, settled
 from .storage import payload_parts
 from .types import (
     TRANSFER_ID_SIZE,
@@ -207,13 +207,7 @@ class RequestClient:
         timeout: float = 10.0,
     ) -> None:
         """Ask for a file; it arrives later as an ordinary incoming file."""
-        fields = {int(RequestField.PATH): path.encode("utf-8")}
-        if save_as:
-            fields[int(RequestField.SAVE_AS)] = save_as.encode("utf-8")
-        if max_rate_bps > 0:
-            fields[int(RequestField.RATE_LIMIT)] = encode_rate_limit(max_rate_bps, rate_group)
-        flags = int(RequestFlag.NOW) if now else 0
-        self.ask(RequestOp.GET, fields, flags=flags, timeout=timeout)
+        self._ask_for_file(RequestOp.GET, path, now, save_as, max_rate_bps, rate_group, timeout)
 
     def take(
         self,
@@ -226,13 +220,24 @@ class RequestClient:
         timeout: float = 10.0,
     ) -> None:
         """Ask for a file that the peer removes once this node has confirmed it."""
+        self._ask_for_file(RequestOp.TAKE, path, now, save_as, max_rate_bps, rate_group, timeout)
+
+    def _ask_for_file(
+        self,
+        op: RequestOp,
+        path: str,
+        now: bool,
+        save_as: str | None,
+        max_rate_bps: int,
+        rate_group: bytes,
+        timeout: float,
+    ) -> None:
         fields = {int(RequestField.PATH): path.encode("utf-8")}
         if save_as:
             fields[int(RequestField.SAVE_AS)] = save_as.encode("utf-8")
         if max_rate_bps > 0:
             fields[int(RequestField.RATE_LIMIT)] = encode_rate_limit(max_rate_bps, rate_group)
-        flags = int(RequestFlag.NOW) if now else 0
-        self.ask(RequestOp.TAKE, fields, flags=flags, timeout=timeout)
+        self.ask(op, fields, flags=int(RequestFlag.NOW) if now else 0, timeout=timeout)
 
     def delete(self, path: str, *, timeout: float = 10.0) -> None:
         """Ask the peer to remove a file from its export."""
@@ -285,10 +290,14 @@ class RequestServer:
         self._lock = threading.Lock()
         self._now_priority = itertools.count(1)
         self._work = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ssync-requests")
+        # Files the peer asks for wait here for room in the session. They have
+        # a worker of their own so that listings are never stuck behind them.
+        self._files = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ssync-request-files")
         self._spool = Path(tempfile.mkdtemp(prefix="ssync-replies-"))
 
     def close(self) -> None:
         self._work.shutdown(wait=True, cancel_futures=True)
+        self._files.shutdown(wait=True, cancel_futures=True)
         for leftover in self._spool.glob("*"):
             leftover.unlink(missing_ok=True)
         self._spool.rmdir()
@@ -311,7 +320,8 @@ class RequestServer:
                     self._served.popitem(last=False)
         self._answer(request.token, result, addr)
         if work is not None:
-            self._work.submit(self._run, op, work)
+            sends_a_file = op in {RequestOp.GET, RequestOp.TAKE}
+            (self._files if sends_a_file else self._work).submit(self._run, op, work)
 
     def _answer(self, token: bytes, result: ResultCode, addr: tuple[str, int]) -> None:
         self.endpoint.send_control(encode_request_result(token, result), addr)
@@ -417,6 +427,8 @@ class RequestServer:
             parts = payload_parts(relative) if relative else ()
         except ValueError:
             return None
+        if any(part.startswith(".") for part in parts):
+            return None  # dot-names are never sent: a writer stages under one
         current = self.export_dir
         for part in parts:
             current = current / part
@@ -436,10 +448,13 @@ class RequestServer:
         # Paths outside the export are listed in full, with their leading slash.
         inside = self.export_dir is not None and target.is_relative_to(self.export_dir)
         lines: list[str] = []
+        # In what the peer browses, dot-names are a writer's staging area and are
+        # never offered. Elsewhere on the machine only ssync's own files are hidden.
+        hidden = "." if inside else ".ssync"
         for root, dirs, files in os.walk(target, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".ssync"))
+            dirs[:] = sorted(d for d in dirs if not d.startswith(hidden))
             for name in sorted(files):
-                if name.startswith(".ssync"):
+                if name.startswith(hidden):
                     continue
                 full = Path(root) / name
                 try:
@@ -552,6 +567,7 @@ class RequestServer:
                 priority=priority,
                 max_rate_bps=max_rate_bps,
                 rate_group=rate_group,
+                reserve=0 if now else REPLY_RESERVE,  # an urgent file takes any place
             )
         if take:
             threading.Thread(
