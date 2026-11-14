@@ -46,6 +46,7 @@ def node(port: int, peer_port: int, root: Path, allow_anywhere: bool = False) ->
             outbox_settle_s=0.0,
             sender=SenderConfig(chunk_size=1000, feedback_wait_s=0.3),
             allow_anywhere=allow_anywhere,
+            wait_for_pass=False,
         )
     )
 
@@ -395,8 +396,10 @@ def test_progress_follows_a_sent_file_to_its_outcome(
     assert "Total transferred file size: 40,000 bytes" in out
     # It waited: the file is already there, verified.
     assert (link.craft / "inbox/cmds/up.bin").read_bytes() == source.read_bytes()
-    assert link.run("-P", "-h", str(source), ":cmds/again.bin") == 0
-    assert "39.1 KB 100%" in capsys.readouterr().out
+    assert link.run("-P", "-h", "--stats", str(source), ":cmds/again.bin") == 0
+    out = capsys.readouterr().out
+    assert "39.1 KB 100%" in out
+    assert "Total transferred file size: 39.1 KB\n" in out  # the unit says it; no "bytes"
 
 
 def test_wait_follows_a_sent_file_without_a_meter(
@@ -430,3 +433,127 @@ def test_a_meter_shows_bytes_percent_rate_and_time_left() -> None:
     done = human._meter_text(1_000_000, 1_000_000, time.monotonic() - 4.0, "", finished=True)
     assert done.split()[:3] == ["976.6", "KB", "100%"] and done.endswith("0:00:04")
     assert "confirming" in out._meter_text(10, 10, time.monotonic() - 1.0, "confirming")
+
+
+def test_bwlimit_reads_a_rate_as_rsync_does() -> None:
+    import argparse
+
+    from ssync.space_sync.client_cli import rate_limit_bps
+
+    assert rate_limit_bps("100") == 100 * 1024 * 8  # a bare number: KiB per second
+    assert rate_limit_bps("2k") == rate_limit_bps("2") == 2 * 1024 * 8
+    assert rate_limit_bps("1.5m") == rate_limit_bps("1.5MiB") == int(1.5 * 1024**2 * 8)
+    assert rate_limit_bps("1G") == 1024**3 * 8
+    assert rate_limit_bps("0") == 0  # no limit
+    for bad in ("fast", "-1", "", "10x", "nan"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            rate_limit_bps(bad)
+
+
+def test_bwlimit_holds_a_send_and_a_get_to_the_rate(link: Link, tmp_path: Path) -> None:
+    # Nodes here send 1000-byte chunks.
+    source = tmp_path / "up.bin"
+    source.write_bytes(os.urandom(30_000))
+    started = time.monotonic()
+    assert link.run("--bwlimit", "10", "--wait", "-q", str(source), ":slow/up.bin") == 0
+    assert 2.3 < time.monotonic() - started < 10  # 30 chunks at 10 KiB/s: 2.9 s
+    assert (link.craft / "inbox/slow/up.bin").read_bytes() == source.read_bytes()
+    # A get: the limit travels with the request, and the peer holds itself to it.
+    started = time.monotonic()
+    assert link.run("--bwlimit", "1", "-q", ":logs/a.bin", str(tmp_path / "got.bin")) == 0
+    assert 2.3 < time.monotonic() - started < 10  # 3 chunks at 1 KiB/s: 2.9 s
+    assert (tmp_path / "got.bin").stat().st_size == 3000
+    # Without the option nothing is held back.
+    started = time.monotonic()
+    assert link.run("--wait", "-q", str(source), ":fast/up.bin") == 0
+    assert time.monotonic() - started < 2
+
+
+def test_bwlimit_covers_all_the_files_of_one_command(link: Link, tmp_path: Path) -> None:
+    for name in ("a.bin", "b.bin"):
+        (tmp_path / name).write_bytes(os.urandom(12_000))
+    started = time.monotonic()
+    sources = [str(tmp_path / "a.bin"), str(tmp_path / "b.bin")]
+    assert link.run("--bwlimit", "10", "--wait", "-q", *sources, ":pair/") == 0
+    # 24 chunks in all at 10 KiB/s is 2.3 s; each file on a limit of its own, half that.
+    assert 1.9 < time.monotonic() - started < 10
+    assert (link.craft / "inbox/pair/b.bin").stat().st_size == 12_000
+
+
+def test_a_pass_is_opened_and_ended_from_the_command_line(
+    link: Link, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert link.run("pass", "start", "30") == 0
+    assert "pass open: 0:00:" in capsys.readouterr().out
+    assert link.run("pass") == 0  # its state, changing nothing
+    assert "pass open: 0:00:" in capsys.readouterr().out
+    assert link.run("pass", "start") == 0
+    assert "transmitting until told to stop" in capsys.readouterr().out
+    # The craft is still calling, so the ground node goes on answering it.
+    assert link.run("pass", "stop") == 0
+    assert "answering the peer while it calls" in capsys.readouterr().out
+    assert link.run("pass", "start", "30") == 0 and link.run("pass", "end") == 0  # the same
+    assert "pass open" not in capsys.readouterr().out.splitlines()[-1]
+    assert link.run("-c", "status") == 0
+    assert "no pass is open" in capsys.readouterr().out
+    assert link.run("pass", "sideways") == 1
+    assert "pass start [SECONDS]" in capsys.readouterr().err
+
+
+def test_bwlimit_is_shared_by_the_files_of_one_get(link: Link, tmp_path: Path) -> None:
+    (link.craft / "export" / "logs" / "b.bin").write_bytes(os.urandom(3000))
+    started = time.monotonic()
+    sources = [":logs/a.bin", ":logs/b.bin"]
+    assert link.run("--bwlimit", "2", "-q", *sources, str(tmp_path / "here") + "/") == 0
+    # Six chunks at 2 KiB/s is 2.9 s; were each file on a limit of its own, half that.
+    assert 2.4 < time.monotonic() - started < 12
+    assert (tmp_path / "here" / "b.bin").stat().st_size == 3000
+
+
+def test_a_pass_length_that_would_never_end_is_refused(
+    link: Link, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert link.run("pass", "start", "inf") == 1
+    assert "up to" in capsys.readouterr().err
+    assert link.run("pass") == 0  # and asking for the state still works
+
+
+def test_a_listing_cannot_send_a_recursive_get_outside_its_destination(
+    link: Link,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The listing is the peer's word, and may be forged by anyone who can send
+    # from its address. Names that are not below what was asked for, or that
+    # climb, are not fetched.
+    hostile = [
+        {"path": "logs/a.bin", "size": 3000},
+        {"path": "logsX/etc/cron.d/evil", "size": 1},  # sliced, this is /etc/cron.d/evil
+        {"path": "logs/../../evil", "size": 1},
+        {"path": "logs//etc/evil", "size": 1},
+        {"path": "elsewhere/evil", "size": 1},
+    ]
+    monkeypatch.setattr(Client, "listing", lambda self, path: hostile)
+    here = tmp_path / "here"
+    here.mkdir()
+    assert link.run("-n", "-r", ":logs/", str(here) + "/") == 0
+    planned = capsys.readouterr()
+    assert [line for line in planned.out.splitlines() if "would get" in line] == [
+        f"would get :logs/a.bin -> {here / 'a.bin'}  3,000"
+    ]
+    assert planned.err.count("ignoring") == 4
+    assert link.run("-r", ":logs/", str(here) + "/") == 0
+    assert sorted(p.name for p in here.rglob("*")) == ["a.bin"]
+    assert not (tmp_path / "evil").exists()
+
+
+def test_two_sources_saved_under_one_name_are_refused(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (link.craft / "export" / "logs" / "top.txt").write_bytes(b"another top")
+    here = tmp_path / "here"
+    here.mkdir()
+    assert link.run(":top.txt", ":logs/top.txt", str(here) + "/") == 2  # a usage error
+    assert "both be saved as top.txt" in capsys.readouterr().err
+    assert not list(here.iterdir())

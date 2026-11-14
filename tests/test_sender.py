@@ -43,6 +43,12 @@ class _FakeSocketBase:
     def recvfrom(self, _size: int) -> tuple[bytes, tuple[str, int]]:
         raise BlockingIOError
 
+    def setsockopt(self, _level: int, _option: int, _value: int) -> None:
+        pass
+
+    def getsockopt(self, _level: int, _option: int) -> int:
+        return 8 * 1024 * 1024
+
 
 def test_pacing_treats_bps_as_bits_per_second(
     monkeypatch: pytest.MonkeyPatch,

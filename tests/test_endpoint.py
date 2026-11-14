@@ -117,9 +117,20 @@ def test_a_node_has_one_persistent_identity_and_advertises_both_roles(tmp_path: 
         node_id = first.receiver.node_id
         assert first.sender.node_id == node_id
         beacon = decode_beacon(decode_frame(first.receiver.node_beacon("127.0.0.1", 1.0)).payload)
+        # Holding: it would transmit only to answer, and says so in both its beacons.
+        first.set_hold(True)
+        answering = [
+            decode_beacon(decode_frame(raw).payload).capabilities
+            for raw in (
+                first.receiver.node_beacon("127.0.0.1", 1.0),
+                first.node_beacon(("127.0.0.1", 9)),
+            )
+        ]
     assert beacon.node_id == node_id
     expected = NodeCapability.RECEIVES | NodeCapability.FEEDBACK | NodeCapability.SENDS
-    assert beacon.capabilities == expected
+    # A node that transmits on its own account is calling, which wakes a silent peer.
+    assert beacon.capabilities == expected | NodeCapability.CALLING
+    assert answering == [expected, expected]
     with node(tmp_path / "rx") as restarted:
         assert restarted.receiver is not None and restarted.receiver.node_id == node_id
     with node(tmp_path / "other") as other:
@@ -338,3 +349,203 @@ def test_receiver_warns_once_when_the_monitor_socket_path_is_too_long(
         assert receiver._monitor_ipc_send_sock is None
     finally:
         receiver.stop()
+
+
+def _send_buffer(requested: int) -> int:
+    """What this kernel reports for a UDP socket asked for ``requested`` bytes."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        if requested:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, requested)
+        return int(probe.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF))
+
+
+def test_the_send_buffer_follows_the_rate_cap() -> None:
+    from ssync.space_sync.pacing import MAX_SEND_BUFFER_BYTES, send_buffer_for_rate
+
+    # About 20 ms of data: enough for the sender to keep up, and no more queued
+    # ahead of a control frame than that on a slow link.
+    assert send_buffer_for_rate(100_000_000) == 250_000
+    assert send_buffer_for_rate(1_000_000) == 2_500
+    assert send_buffer_for_rate(10_000_000_000) == MAX_SEND_BUFFER_BYTES
+    assert send_buffer_for_rate(0) == MAX_SEND_BUFFER_BYTES  # no cap: as fast as it goes
+    assert SenderConfig().socket_sndbuf_bytes is None  # sized from the rate unless set
+
+
+def test_a_node_sizes_its_send_buffer_and_never_shrinks_the_default() -> None:
+    default = _send_buffer(0)
+    larger = 2 * default  # more than the default, yet a size any kernel grants
+
+    def effective(**sender: object) -> int:
+        with node(None, **sender) as endpoint:
+            assert endpoint.sock is not None
+            return int(endpoint.sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF))
+
+    assert effective(socket_sndbuf_bytes=larger) == _send_buffer(larger) > default
+    assert effective(socket_sndbuf_bytes=0) == default
+    assert effective(socket_sndbuf_bytes=1024) == default  # smaller than the default: left alone
+    # From the rate: 20 ms at this cap is the same request as `larger`.
+    assert effective(max_data_rate_bps=larger * 8 * 50) == _send_buffer(larger)
+    assert effective(max_data_rate_bps=1_000_000) == default  # a slow link keeps the default
+
+
+def test_a_send_buffer_the_kernel_caps_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+    from unittest.mock import Mock
+
+    from ssync.space_sync.pacing import set_send_buffer
+
+    sock = Mock()
+    sock.getsockopt.return_value = 425_984
+    with caplog.at_level("INFO", logger="ssync.space_sync.pacing"):
+        set_send_buffer(sock, None, 0)
+    sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+    assert "net.core.wmem_max" in caplog.text
+    sock.setsockopt.side_effect = OSError("not supported")
+    set_send_buffer(sock, None, 0)  # a refusal is not fatal: the default stays
+
+
+def test_a_rate_limited_file_does_not_hold_up_the_ones_behind_it(tmp_path: Path) -> None:
+    slow, quick = tmp_path / "slow.bin", tmp_path / "quick.bin"
+    slow.write_bytes(os.urandom(40_000))
+    quick.write_bytes(os.urandom(200_000))
+    with (
+        node(None) as a,
+        node(tmp_path / "b") as b,
+        a.open_session("127.0.0.1", b.bind_port) as session,
+    ):
+        first = session.submit(slow, max_rate_bps=80_000)  # 10 chunks a second: 4 s
+        second = session.submit(quick)  # same priority, queued behind it
+        assert second.wait(3).outcome == "verified_complete"
+        assert not first.done.is_set()  # still at its own pace
+        assert first.wait(15).outcome == "verified_complete"
+    assert (tmp_path / "b" / "slow.bin").read_bytes() == slow.read_bytes()
+    assert (tmp_path / "b" / "quick.bin").read_bytes() == quick.read_bytes()
+    # Its budget went with it.
+    assert not a.sender._pacing._budgets
+
+
+def test_a_get_carries_its_rate_limit_to_the_peer() -> None:
+    from ssync.space_sync.node_requests import decode_rate_limit, encode_rate_limit
+
+    assert decode_rate_limit(encode_rate_limit(80_000, b"label")) == (80_000, b"label")
+    assert decode_rate_limit(b"") == (0, b"")  # no field: no limit
+    for bad in (b"\x00" * 8, b"\x01", (1).to_bytes(8, "big") + b"x" * 17):
+        with pytest.raises(ValueError):
+            decode_rate_limit(bad)
+    with pytest.raises(ValueError):
+        encode_rate_limit(0)
+
+
+def test_a_node_marks_its_packets_as_bulk() -> None:
+    from ssync.space_sync.types import dscp_named
+
+    def tos(**sender: object) -> int:
+        with node(None, **sender) as endpoint:
+            assert endpoint.sock is not None
+            return int(endpoint.sock.getsockopt(socket.IPPROTO_IP, socket.IP_TOS))
+
+    assert tos() == 1 << 2  # LE, "lower effort": gives way to other traffic
+    assert tos(dscp=dscp_named("cs1")) == 8 << 2
+    assert tos(dscp=dscp_named("none")) == 0
+    assert [dscp_named(v) for v in ("le", "LE", "cs1", "none", "0", "46", 63)] == [
+        1, 1, 8, 0, 0, 46, 63,
+    ]  # fmt: skip
+    for bad in ("bulk", "64", "-1", "", 64, True, 1.5):
+        with pytest.raises(ValueError):
+            dscp_named(bad)
+
+
+@pytest.mark.skipif(not hasattr(socket, "IP_RECVTOS"), reason="needs IP_RECVTOS")
+def test_the_bulk_mark_is_on_the_packets_a_peer_receives() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer, node(None) as endpoint:
+        peer.bind(("127.0.0.1", 0))
+        peer.settimeout(5)
+        peer.setsockopt(socket.IPPROTO_IP, socket.IP_RECVTOS, 1)
+        endpoint.send_control(b"anything", peer.getsockname())
+        _data, ancillary, _flags, _addr = peer.recvmsg(100, socket.CMSG_SPACE(4))
+    marks = [data[0] for level, kind, data in ancillary if level == socket.IPPROTO_IP]
+    assert marks == [1 << 2]
+
+
+def test_a_rate_limited_file_does_not_slow_another_files_repairs(tmp_path: Path) -> None:
+    # The limited file is the only one still on its first pass while the other
+    # has repairs queued: the one writer must not sleep on the limit between them.
+    slow, lossy = tmp_path / "slow.bin", tmp_path / "lossy.bin"
+    slow.write_bytes(os.urandom(12_000))
+    lossy.write_bytes(os.urandom(1_500_000))
+    with (
+        node(None, drop_every_nth_data=4) as a,
+        node(tmp_path / "b") as b,
+        a.open_session("127.0.0.1", b.bind_port) as session,
+    ):
+        limited = session.submit(slow, max_rate_bps=16_000)  # two chunks a second
+        other = session.submit(lossy)  # a quarter of it lost, then repaired
+        assert other.wait(4).outcome == "verified_complete"
+        assert other.repaired_chunks > 300 and not limited.done.is_set()
+        assert limited.wait(20).outcome == "verified_complete"
+    assert (tmp_path / "b" / "lossy.bin").read_bytes() == lossy.read_bytes()
+    assert (tmp_path / "b" / "slow.bin").read_bytes() == slow.read_bytes()
+
+
+def test_a_rate_limit_has_a_floor() -> None:
+    import argparse
+
+    from ssync.space_sync.client_cli import rate_limit_bps
+    from ssync.space_sync.node_requests import (
+        MIN_RATE_LIMIT_BPS,
+        decode_rate_limit,
+        encode_rate_limit,
+    )
+
+    # A peer asking for one bit a second is held to the floor, not obeyed.
+    assert decode_rate_limit(encode_rate_limit(1)) == (MIN_RATE_LIMIT_BPS, b"")
+    assert rate_limit_bps("1") == 8192  # 1 KiB/s is fine
+    with pytest.raises(argparse.ArgumentTypeError, match="slowest"):
+        rate_limit_bps("0.0001")  # not rounded down to 0, which would mean no limit
+
+
+def test_a_socket_error_does_not_stop_a_node_sending_for_good(tmp_path: Path) -> None:
+    import errno
+
+    during, after = tmp_path / "during.bin", tmp_path / "after.bin"
+    during.write_bytes(os.urandom(50_000))
+    after.write_bytes(os.urandom(50_000))
+    with (
+        node(None) as a,
+        node(tmp_path / "b") as b,
+        a.open_session("127.0.0.1", b.bind_port) as session,
+    ):
+        assert a.sock is not None
+        real, down = a.sock.sendto, [True]
+
+        def sendto(data: bytes, *args: object) -> int:
+            if down[0]:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            return real(data, *args)  # type: ignore[arg-type]
+
+        a.sock.sendto = sendto  # type: ignore[method-assign]
+        assert session.submit(during).wait(10).outcome == "network_error"
+        down[0] = False  # the route is back
+        # The same session carries on: it was not closed by one bad moment.
+        assert session.submit(after).wait(20).outcome == "verified_complete"
+        assert not session.failed and a.failure is None
+    assert (tmp_path / "b" / "after.bin").read_bytes() == after.read_bytes()
+
+
+def test_a_session_whose_writer_died_is_replaced(tmp_path: Path) -> None:
+    source = tmp_path / "file.bin"
+    source.write_bytes(os.urandom(20_000))
+    with node(None) as a, node(tmp_path / "b") as b:
+        peer = ("127.0.0.1", b.bind_port)
+        broken = a.session_for(peer)
+
+        def explode(*_args: object) -> bool:
+            raise RuntimeError("a bug in the writer")
+
+        broken.scheduler.choose = explode  # type: ignore[method-assign]
+        assert broken.submit(source).wait(10).outcome == "failed"
+        assert broken.failed
+        # Left in place it would refuse every file from now on.
+        fresh = a.session_for(peer)
+        assert fresh is not broken
+        assert fresh.submit(source).wait(20).outcome == "verified_complete"
+    assert (tmp_path / "b" / "file.bin").read_bytes() == source.read_bytes()

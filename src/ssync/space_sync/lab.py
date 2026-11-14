@@ -50,7 +50,12 @@ MODULE = "ssync.space_sync.lab"
 NETNS_HELPER = Path("/usr/local/libexec/ssync-lab-netns")
 TX_HOST, RX_HOST = "10.23.0.1", "10.23.0.2"
 TX_IFACE, RX_IFACE = "ssync_tx", "ssync_rx"
-MAX_CHUNK_SIZE = 1500 - 20 - 8 - HEADER_STRUCT.size - DATA_FIXED_STRUCT.size
+def max_chunk_size(mtu: int) -> int:
+    """The most file bytes one packet carries on a link without fragmenting."""
+    return mtu - 20 - 8 - HEADER_STRUCT.size - DATA_FIXED_STRUCT.size
+
+
+MAX_CHUNK_SIZE = max_chunk_size(1500)
 PROFILES = {
     "clean": ("rate 50mbit", "rate 50mbit"),
     "leo_nominal": (
@@ -100,6 +105,8 @@ class LabConfig:
     # With feedback off, repeat a trial's files until the receiver has them all
     # (the trial timeout still applies); otherwise one pass.
     open_loop_repeat: bool = True
+    # MTU of the simulated link, for trying packets larger than Ethernet's.
+    mtu: int = 1500
 
     @property
     def node_mode(self) -> bool:
@@ -165,6 +172,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Optional sender payload cap in bit/s (default: follow the live downlink; 0 = auto)",
     )
     parser.add_argument("--chunk-size", type=int, default=1200)
+    parser.add_argument(
+        "--mtu",
+        type=int,
+        default=1500,
+        help="MTU of the simulated link (default: 1500); raise it to try larger chunks",
+    )
     parser.add_argument("--seed", type=int, default=42, help="netem random seed")
     parser.add_argument(
         "--down-netem", help="Override forward netem options, quoted as one argument"
@@ -1069,7 +1082,7 @@ def _supervise(config: LabConfig) -> int:
         for pid, iface, host in ((os.getpid(), TX_IFACE, TX_HOST), (rx.pid, RX_IFACE, RX_HOST)):
             _run(*_net(pid, "ip", "addr", "add", f"{host}/30", "dev", iface))
             _run(*_net(pid, "ip", "link", "set", "lo", "up"))
-            _run(*_net(pid, "ip", "link", "set", iface, "mtu", "1500", "up"))
+            _run(*_net(pid, "ip", "link", "set", iface, "mtu", str(config.mtu), "up"))
         tx_links = json.loads(_run("ip", "-j", "address"))
         rx_links = json.loads(_run(*_net(rx.pid, "ip", "-j", "address")))
         # This point-to-point simulation must keep forwarding without return
@@ -1756,8 +1769,11 @@ def run_lab(args: argparse.Namespace) -> int:
             raise ValueError(f"Missing {tool}; install iproute2 and util-linux")
     if not 1 <= args.size_mib <= 1024 or args.rate_bps < 0:
         raise ValueError("size-mib must be 1–1024 and rate-bps must be nonnegative (0 = auto)")
-    if not 1 <= args.chunk_size <= MAX_CHUNK_SIZE:
-        raise ValueError(f"chunk-size must be 1–{MAX_CHUNK_SIZE} for the lab's 1500-byte MTU")
+    if not 576 <= args.mtu <= 65535:
+        raise ValueError("mtu must be 576–65535")
+    largest = max_chunk_size(args.mtu)
+    if not 1 <= args.chunk_size <= largest:
+        raise ValueError(f"chunk-size must be 1–{largest} for a {args.mtu}-byte MTU (see --mtu)")
     from .uplink import UplinkHealth
 
     UplinkHealth(
@@ -1856,6 +1872,7 @@ def run_lab(args: argparse.Namespace) -> int:
             args.uplink_recovery_hold_s,
             args.nodes,
             args.open_loop_repeat,
+            args.mtu,
         )
         _write_json(root / "config.json", dataclasses.asdict(config))
         print(

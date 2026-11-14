@@ -153,14 +153,22 @@ not permission to publish unknown or unverified data.
 |---:|---|---|---|---|
 | 1 | FILE_INFO | PATH, INCLUDE_CHECKSUM | STATUS kind 1 | implemented |
 | 2 | LIST | PATH, RECURSIVE, PATTERN | ACCEPTED, then a listing transfer | implemented |
-| 3 | GET | PATH, SAVE_AS; flag NOW | ACCEPTED, then the file | implemented |
+| 3 | GET | PATH, SAVE_AS, RATE_LIMIT; flag NOW | ACCEPTED, then the file | implemented |
 | 4 | CANCEL | TRANSFER_ID or PATH | STATUS kind 2 | implemented |
 | 5 | QUEUE_INFO | none | ACCEPTED, then a listing transfer | implemented |
 | 6 | DELETE | PATH | STATUS kind 2 | implemented |
-| 7 | TAKE | PATH, SAVE_AS; flag NOW | ACCEPTED, then the file | implemented |
+| 7 | TAKE | PATH, SAVE_AS, RATE_LIMIT; flag NOW | ACCEPTED, then the file | implemented |
 
 Field tags: PATH=1 (UTF-8), INCLUDE_CHECKSUM=2 (first byte nonzero means yes),
-RECURSIVE=3, PATTERN=4, SAVE_AS=5, TRANSFER_ID=6.
+RECURSIVE=3, PATTERN=4, SAVE_AS=5, TRANSFER_ID=6, RATE_LIMIT=7.
+
+RATE_LIMIT asks the responder to send the file no faster than a given rate:
+eight bytes of bits per second (big-endian, nonzero), then an optional label of
+up to 16 bytes. Files requested with the same label by the same peer share the
+one limit, so a requester fetching several files is held to it as a whole. The
+limit applies to file data and is in addition to the responder's own cap. A
+malformed field is answered BAD_REQUEST; a responder that does not know the
+field ignores it and sends at its own rate.
 
 Every decodable request gets an answer under its token: the operation's
 answer, or a STATUS kind 2 result. Unknown operations are answered
@@ -319,7 +327,14 @@ the node's private state directory, and stays the same across restarts; a node
 that both sends and receives uses one ID for both. Capability flags:
 RECEIVES=0x01 (accepts incoming files), FEEDBACK=0x02 (sends repair and
 completion STATUS), SENDS=0x04, SERVES_REQUESTS=0x08 (has an export directory
-and answers LIST and GET).
+and answers LIST and GET), CALLING=0x10 (transmitting on its own account, not
+merely answering).
+
+A node may stay silent, sending nothing, until it is told to transmit or until
+it hears a beacon with CALLING set. It then transmits as usual until no such
+beacon has been heard for a while (30 seconds in this implementation). A node
+that is transmitting only because it heard its peer leaves CALLING clear, so
+two such nodes do not keep each other transmitting.
 
 Peer-beacon age is the time since this node last heard a beacon from the host it
 is addressing; `0xffffffff` means never, and measured ages saturate below it.

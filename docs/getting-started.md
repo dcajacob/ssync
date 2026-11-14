@@ -37,10 +37,23 @@ ssyncd --peer 127.0.0.1:9000 --bind-host 127.0.0.1 --bind-port 9001 --root ./gro
 Each node creates `inbox/` and `outbox/` under its root and prints where they
 are.
 
+## Open a pass
+
+Both nodes start silent: neither sends anything until a pass is opened on it
+or it hears the other. In a third terminal, open one on the ground node:
+
+```bash
+ssync --port 9001 pass start
+```
+
+The ground node now beacons, and the spacecraft node wakes as soon as it hears
+it. `ssync --port 9001 pass stop` ends the pass; see
+[staying silent between passes](nodes.md#staying-silent-between-passes).
+
 ## Let the outbox flow
 
 Anything put in a node's outbox is sent to the peer's inbox, with nothing
-asked. In a third terminal:
+asked:
 
 ```bash
 head -c 2000000 /dev/urandom > craft/outbox/pass-001.bin

@@ -31,10 +31,11 @@ from .frames import (
     try_decode_status,
 )
 from .node_requests import ENDPOINT_OPERATIONS, RequestClient, RequestServer
+from .pacing import mark_packets, set_send_buffer
 from .receiver import SpaceSyncReceiver
 from .repair_window import RepairLink
 from .sender import SpaceSyncSender
-from .sender_session import SenderSession
+from .sender_session import SenderSession, TransferHandle
 from .types import (
     FrameType,
     MetadataType,
@@ -48,6 +49,32 @@ LOGGER = logging.getLogger(__name__)
 _IDLE_TICK_S = 0.05
 # Hearing each other within this window means the link works both ways.
 _TWO_WAY_WINDOW_S = 5.0
+
+
+def _is_calling(frame: Any) -> bool:
+    """Whether a frame is the beacon of a node transmitting on its own account."""
+    if frame.frame_type != FrameType.BEACON:
+        return False
+    try:
+        return bool(decode_beacon(frame.payload).capabilities & NodeCapability.CALLING)
+    except ValueError:
+        return False
+
+
+class _GatedSocket(socket.socket):
+    """The node's one socket, which sends nothing while the node is silent.
+
+    Every transmit path shares this socket (file data, beacons, feedback,
+    answers), so silence is enforced here and does not rely on each of them
+    remembering to check.
+    """
+
+    silent: Callable[[], bool] = staticmethod(lambda: False)
+
+    def sendto(self, data: Any, *args: Any) -> int:
+        if self.silent():
+            return len(data)
+        return super().sendto(data, *args)
 
 
 class Endpoint:
@@ -91,6 +118,18 @@ class Endpoint:
         self.control_bytes_charged = 0
         self.peer: tuple[str, int] | None = None
         self.peer_lock = peer_lock
+        # Holding: transmit nothing unprompted. The node still listens and
+        # receives files, and it answers the peer for as long as it hears it.
+        self.hold = False
+        self.contact_linger_s = 30.0
+        self._contact_s = float("-inf")  # when the peer was last heard at all
+        self._quiet = False
+        self._quiet_lock = threading.Lock()
+        # Files cut short by silence that this node sends again when it wakes.
+        # A transfer some other part resumes for itself (the node's outbox) is
+        # left to it: ``owns_transfer`` says which those are.
+        self._carried: list[tuple[tuple[str, int], TransferHandle]] = []
+        self.owns_transfer: Callable[[TransferHandle], bool] | None = None
         self.foreign_datagrams = 0
         self.rejected_datagrams = 0
         if peer is not None:
@@ -131,11 +170,15 @@ class Endpoint:
         self.stop()
 
     def start(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock = _GatedSocket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.silent = lambda: self._quiet
         try:
             rcvbuf = self.receiver_config.socket_rcvbuf_bytes if self.receiver_config else 0
             if rcvbuf > 0:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            config = self.sender.config
+            set_send_buffer(sock, config.socket_sndbuf_bytes, config.max_data_rate_bps)
+            mark_packets(sock, config.dscp)
             sock.bind((self.bind_host, self.bind_port))
             # The sessions' send path uses the same short timeout on this socket.
             sock.settimeout(_IDLE_TICK_S)
@@ -173,6 +216,7 @@ class Endpoint:
         except BaseException:
             sock.close()
             raise
+        self._advertise_calling()
         self.sock = sock
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="ssync-endpoint", daemon=True)
@@ -184,13 +228,93 @@ class Endpoint:
             self.receiver is not None,
         )
 
+    @property
+    def quiet(self) -> bool:
+        """Whether the node is silent: it sends nothing at all."""
+        return self._quiet
+
+    def _should_be_quiet(self) -> bool:
+        """Holding, and no calling peer heard lately."""
+        return self.hold and time.monotonic() - self._contact_s > self.contact_linger_s
+
+    def set_hold(self, hold: bool) -> None:
+        """Stop transmitting unprompted, or start again."""
+        self.hold = hold
+        self._advertise_calling()
+        self._update_quiet()
+
+    def _advertise_calling(self) -> None:
+        """Say in every beacon whether this node transmits on its own account."""
+        for side in (self.sender, self.receiver):
+            if side is None:
+                continue
+            if self.hold:
+                side.extra_capabilities &= ~NodeCapability.CALLING
+            else:
+                side.extra_capabilities |= NodeCapability.CALLING
+
+    def _update_quiet(self) -> None:
+        """Fall silent or wake, as the hold and the peer's calls now say.
+
+        Falling silent interrupts every file being sent. That is not a cancel:
+        the receiver is told nothing and keeps what it holds, and the file goes
+        again when the node next transmits, from where it stopped. Changes are
+        made one at a time, so a stop and a call arriving together cannot leave
+        the node awake with its sends ended.
+        """
+        with self._quiet_lock:
+            quiet = self._should_be_quiet()
+            if quiet and self._quiet:
+                # Handed over after the node went silent: none of it left.
+                self._interrupt_sends(resumable=False)
+                return
+            if quiet == self._quiet:
+                return
+            LOGGER.info("node is %s", "silent" if quiet else "transmitting")
+            if quiet:
+                self._interrupt_sends(resumable=True)
+                self._quiet = True  # the socket closes once the sends are told
+                return
+            self._quiet = False
+            self._next_idle_beacon_s = 0.0  # announce ourselves at once
+            carried, self._carried = self._carried, []
+        if carried:
+            # Not on this thread: a resumed file is read and hashed up to where
+            # it stopped, and datagrams must go on being handled meanwhile.
+            threading.Thread(
+                target=self._resume, args=(carried,), name="ssync-resume", daemon=True
+            ).start()
+
+    def _interrupt_sends(self, *, resumable: bool) -> None:
+        with self._lock:
+            sessions = list(self._sessions.items())
+        for destination, session in sessions:
+            for handle in session.live_handles():
+                if handle.interrupted:
+                    continue
+                session.interrupt_transfer(handle, resumable=resumable)
+                reply = int(MetadataType.CONTENT_KIND) in handle.manifest.metadata
+                owned = self.owns_transfer is not None and self.owns_transfer(handle)
+                if not reply and not owned:  # a reply is asked for again; its copy is gone
+                    handle.carried = True
+                    self._carried.append((destination, handle))
+
+    def _resume(self, carried: list[tuple[tuple[str, int], TransferHandle]]) -> None:
+        for destination, old in carried:
+            if not self._stop.is_set():
+                try:
+                    old.successor = self.session_for(destination).resume(old)
+                except (OSError, ValueError) as exc:  # InterruptedError: the node is stopping
+                    LOGGER.warning("%s not sent again: %s", old.manifest.file_name, exc)
+            old.resumed.set()
+
     def set_peer(self, host: str, port: int) -> None:
         self.peer = (socket.gethostbyname(host), port)
 
     def send_control(self, raw: bytes, destination: tuple[str, int]) -> None:
         """Send a small control frame now; it is charged to the DATA budget."""
         sock = self.sock
-        if sock is None:
+        if sock is None or self.quiet:
             return
         try:
             sock.sendto(raw, destination)
@@ -206,6 +330,12 @@ class Endpoint:
     def session_for(self, addr: tuple[str, int]) -> SenderSession:
         """The session to a peer, opened on first use (e.g. to answer a request)."""
         session = self.session_if_open(addr)
+        if session is not None and session.failed:
+            # Its writer died of something unexpected. Left in place it would
+            # refuse every file from now on; a new one takes over.
+            LOGGER.error("replacing the failed session to %s:%d", *addr)
+            session.close()
+            session = None
         if session is not None:
             return session
         try:
@@ -246,6 +376,8 @@ class Endpoint:
         so DATA yields: uplinking a file never delays the downlink's repairs.
         """
         config = self.sender.config
+        if self._quiet:
+            return  # the socket swallowed it: nothing was sent, so nothing is owed
         if self.sender._data_pacer is not None or config.max_data_rate_bps <= 0:
             return
         self.sender._pacing.charge(
@@ -265,6 +397,10 @@ class Endpoint:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._quiet_lock:
+            carried, self._carried = self._carried, []
+        for _, handle in carried:
+            handle.resumed.set()  # nobody will send it again: release those waiting
         # Close sessions first: a request being served may be waiting in a
         # session for room, and only closing the session releases it.
         with self._lock:
@@ -288,6 +424,7 @@ class Endpoint:
         sock = self.sock
         try:
             while not self._stop.is_set():
+                self._update_quiet()
                 self._maybe_idle_beacon()
                 try:
                     raw, addr = sock.recvfrom(65535)
@@ -316,6 +453,11 @@ class Endpoint:
             frame = decode_frame(raw)
         except ValueError:
             return
+        if addr == self.peer and _is_calling(frame):
+            # A peer that calls wakes a holding node. One that is only answering
+            # does not, or two holding nodes would keep each other awake.
+            self._contact_s = time.monotonic()
+            self._update_quiet()
         if frame.frame_type == FrameType.STATUS:
             status = try_decode_status(frame.payload)
             if status is not None and self.requests.resolve(status):
@@ -425,7 +567,7 @@ class Endpoint:
 
     def _maybe_idle_beacon(self) -> None:
         peer = self.peer
-        if peer is None or self.idle_beacon_interval_s <= 0:
+        if peer is None or self.idle_beacon_interval_s <= 0 or self.quiet:
             return
         now = time.monotonic()
         if now < self._next_idle_beacon_s:

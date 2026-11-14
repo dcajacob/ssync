@@ -13,6 +13,8 @@ import tomllib
 from pathlib import Path
 from typing import Any, Final
 
+from .types import dscp_named
+
 _LOG_LEVEL_CHOICES: Final[frozenset[str]] = frozenset(
     {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
 )
@@ -35,10 +37,12 @@ _NODE_KEYS: Final[dict[str, object]] = {
     "pass_interval_s": 0.0,
     "max_repair_rounds": 0,
     "max_data_rate_bps": 0,
+    "dscp": "",
     "chunk_size": 0,
     "checksum_type": "",
     "hash_first": False,
     "auto_list": True,
+    "wait_for_pass": False,
     "control_socket": Path(),
     "control_group": "",
 }
@@ -90,6 +94,11 @@ def _coerce_value(key: str, value: object, example: object, *, path: Path) -> ob
         if not isinstance(value, str) or value not in {"sha256", "crc32", "none"}:
             raise ValueError(f"checksum_type in {path} must be sha256, crc32 or none")
         return value
+    if key == "dscp":
+        try:
+            return dscp_named(value)
+        except ValueError:
+            raise ValueError(f"dscp in {path} must be le, cs1, none or 0 to 63") from None
     if isinstance(example, bool):
         if not isinstance(value, bool):
             raise ValueError(f"{key} in {path} must be a boolean")

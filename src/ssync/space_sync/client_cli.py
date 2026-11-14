@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .node_control import ControlError, call, find_control_socket
+from .node_requests import MIN_RATE_LIMIT_BPS
 
 PROMPT_COMMANDS = (
     "ls [PATH]            list the peer's files",
@@ -48,6 +49,7 @@ PROMPT_COMMANDS = (
     "queue [--local]      files the peer is sending (or this node is sending)",
     "cancel PATH [--local]     stop a file in flight",
     "status               the node, its link and its transfers",
+    "pass start [SECONDS] | pass stop  let this node transmit unasked, or stop it",
     "quit",
 )
 
@@ -67,6 +69,32 @@ def size_text(value: int) -> str:
 
 def exact_text(value: int) -> str:
     return f"{value:,}"
+
+
+def rate_limit_bps(text: str) -> int:
+    """``--bwlimit`` as rsync reads it, in bits per second.
+
+    A number is in units of 1024 bytes per second; a K, M or G suffix names the
+    unit instead (``1.5m`` is 1.5 MiB per second). 0 means no limit.
+    """
+    value = text.strip().lower()
+    for unit in ("ib", "b"):  # 1.5m, 1.5mb and 1.5mib are the same rate
+        if value[-len(unit) - 1 : -len(unit)] in ("k", "m", "g") and value.endswith(unit):
+            value = value[: -len(unit)]
+    scale = {"k": 1024, "m": 1024**2, "g": 1024**3}.get(value[-1:], 0)
+    try:
+        amount = float(value[:-1] if scale else value)
+    except ValueError:
+        amount = -1.0
+    if not (0 <= amount < float("inf")):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a rate such as 500, 1.5m or 0")
+    bps = int(amount * (scale or 1024) * 8)
+    if amount > 0 and bps < MIN_RATE_LIMIT_BPS:
+        # Not rounded down to 0, which would mean no limit at all.
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is below the slowest limit, {MIN_RATE_LIMIT_BPS} bit/s; 0 means no limit"
+        )
+    return bps
 
 
 def duration_text(seconds: float) -> str:
@@ -100,6 +128,10 @@ class Output:
 
     def size(self, value: int) -> str:
         return size_text(value) if self.human else exact_text(value)
+
+    def amount(self, value: int) -> str:
+        """A size for a sentence: ``2.9 MB``, or ``3,000,000 bytes``."""
+        return size_text(value) if self.human else f"{exact_text(value)} bytes"
 
     def rate(self, bytes_per_s: float) -> str:
         if self.human:
@@ -158,7 +190,7 @@ class Output:
             return
         elapsed = max(time.monotonic() - self.started, 1e-6)
         print(f"\nNumber of files transferred: {self.files:,}")
-        print(f"Total transferred file size: {self.size(self.bytes)} bytes")
+        print(f"Total transferred file size: {self.amount(self.bytes)}")
         print(f"Elapsed: {duration_text(elapsed)}  average {self.rate(self.bytes / elapsed)}")
 
 
@@ -180,6 +212,7 @@ class Client:
 
     def __init__(self, control_socket: Path) -> None:
         self.control_socket = control_socket
+        self._limit: dict[str, Any] = {}
 
     def call(self, op: str, **fields: Any) -> dict[str, Any]:
         answer = call(self.control_socket, {"op": op, **fields})
@@ -190,15 +223,24 @@ class Client:
         files: list[dict[str, Any]] = self.call("ls", path=path, recursive=True)["files"]
         return files
 
+    def limit_rate(self, max_rate_bps: int) -> None:
+        """Hold every file this client moves from now on to one shared rate."""
+        self._limit = (
+            {"max_rate_bps": max_rate_bps, "rate_group": os.urandom(8).hex()}
+            if max_rate_bps > 0
+            else {}
+        )
+
     def push(self, source: Path, remote: str, *, now: bool = False) -> str:
         """Send a file: into the peer's inbox, or to an absolute path on the peer."""
         where = {"destination": remote} if remote.startswith("/") else {"remote_name": remote}
-        answer = self.call("push", source=str(source.resolve()), now=now, **where)
+        answer = self.call("push", source=str(source.resolve()), now=now, **where, **self._limit)
         return str(answer["transfer_id"])
 
     def fetch(self, path: str, *, now: bool = False, take: bool = False) -> str:
         """Ask for a file; returns where it lands, relative to the inbox."""
-        return str(self.call("take" if take else "get", path=path, now=now)["landing"])
+        answer = self.call("take" if take else "get", path=path, now=now, **self._limit)
+        return str(answer["landing"])
 
     def wait_arrival(self, landing: str, out: Output | None = None, poll_s: float = 0.2) -> bool:
         """Block until the file has arrived; True when it was verified."""
@@ -226,7 +268,10 @@ class Client:
                 outcome = str(answer["outcome"])
                 out.meter_done(size, started, "" if outcome == "verified_complete" else outcome)
                 return outcome, str(answer.get("reason") or "")
-            note = "confirming" if answer["first_pass_done"] else ""
+            if answer.get("waiting"):
+                note = "waiting for the node to transmit again"
+            else:
+                note = "confirming" if answer["first_pass_done"] else ""
             out.meter(int(answer["bytes"]), size, started, note)
             time.sleep(poll_s)
 
@@ -274,6 +319,18 @@ def print_listing(
         print(f"{size(total):>{width}}  {name}{detail}")
 
 
+def pass_line(status: dict[str, Any]) -> str:
+    """Whether the node may transmit, in a line; nothing for a node that always may."""
+    left = status.get("pass_ends_in_s")
+    if left is not None:
+        return f"pass open: {duration_text(left)} left"
+    if not status.get("holding"):
+        return ""
+    if status.get("silent"):
+        return "silent: no pass is open and the peer is not calling"
+    return "no pass is open: answering the peer while it calls"
+
+
 def print_status(status: dict[str, Any]) -> None:
     heard = status["peer_heard_s_ago"]
     print(f"node {status['node_id'][:8]} on port {status['bind_port']}")
@@ -281,6 +338,9 @@ def print_status(status: dict[str, Any]) -> None:
         f"peer {status['peer']}: {status['link']}"
         + (f", heard {heard:.1f} s ago" if heard is not None else ", never heard")
     )
+    line = pass_line(status)
+    if line:
+        print(line)
     for name in ("inbox", "outbox"):
         print(f"{name}: {status.get(f'{name}_dir') or 'off'}")
     browsing = status.get("export_dir")
@@ -399,6 +459,12 @@ def push_sources(
     return len(items), ok
 
 
+def _stays_below(relative: str) -> bool:
+    """Whether a name from a listing is a plain path below where it is put."""
+    parts = relative.split("/")
+    return bool(relative) and not any(part in ("", ".", "..") for part in parts)
+
+
 def remote_files(
     client: Client, source_text: str, recursive: bool, select: Selection
 ) -> list[tuple[str, str, int]]:
@@ -419,9 +485,16 @@ def remote_files(
             base = path if path.endswith("/") or not path else f"{path}/"
             found = []
             for item in listed:
-                below = str(item["path"])[len(base) :]
+                listed_path = str(item["path"])
+                below = listed_path[len(base) :]
+                # The listing is the peer's word. A name outside what was asked
+                # for, or one that would climb out of the destination, is not
+                # fetched: it would be written wherever it pointed.
+                if not listed_path.startswith(base) or not _stays_below(below):
+                    print(f"ssync: ignoring {listed_path!r} in the peer's listing", file=sys.stderr)
+                    continue
                 if select.wants(below):
-                    found.append((str(item["path"]), prefix + below, int(item.get("size", 0))))
+                    found.append((listed_path, prefix + below, int(item.get("size", 0))))
             return found
     name = posixpath.basename(path)
     return [(path, name, -1)] if select.wants(name) else []
@@ -447,6 +520,18 @@ def get_sources(
 
     def target_for(name: str) -> Path:
         return destination / name if into_directory else destination
+
+    names = [name for _, name, _ in items]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if into_directory and twice:
+        # Each would overwrite the last here, and on the peer both would be
+        # sent under the one name.
+        raise UsageError(f"two sources would both be saved as {twice[0]}; get them separately")
+    if into_directory:
+        inside = destination.resolve()
+        for name in names:
+            if not target_for(name).resolve().is_relative_to(inside):
+                raise UsageError(f"{name} would be saved outside {destination}")
 
     if select.dry_run:
         for path, name, size in items:
@@ -476,7 +561,7 @@ def get_sources(
             shutil.copy2(arrived, target)
         out.count(arrived.stat().st_size)
         if not out.progress:
-            out.detail(f"  {out.size(arrived.stat().st_size)} bytes")
+            out.detail(f"  {out.amount(arrived.stat().st_size)}")
     return ok
 
 
@@ -608,6 +693,23 @@ class Prompt(cmd.Cmd):
     def do_status(self, line: str) -> None:
         print_status(self.client.call("status")["status"])
 
+    def do_pass(self, line: str) -> None:
+        """pass start [SECONDS] | pass stop | pass"""
+        words = shlex.split(line)
+        if not words:
+            status = self.client.call("status")["status"]
+        elif words[0] == "start" and len(words) <= 2:
+            try:
+                seconds = float(words[1]) if len(words) == 2 else None
+            except ValueError:
+                raise UsageError("pass start takes a number of seconds") from None
+            status = self.client.call("pass", action="start", seconds=seconds)["status"]
+        elif words in (["stop"], ["end"]):
+            status = self.client.call("pass", action="stop")["status"]
+        else:
+            raise UsageError("pass start [SECONDS], pass stop, or pass alone to see its state")
+        print(pass_line(status) or "pass open: transmitting until told to stop")
+
     def do_quit(self, line: str) -> bool:
         return True
 
@@ -691,6 +793,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--now", action="store_true", help="Go ahead of everything else")
     parser.add_argument(
+        "--bwlimit",
+        type=rate_limit_bps,
+        default=0,
+        metavar="RATE",
+        help="Move these files no faster than RATE: KiB per second, or with a "
+        "suffix as in 1.5m; the node's own cap still applies",
+    )
+    parser.add_argument(
         "--remove-source",
         action="store_true",
         help="Take: the peer removes each file once it has arrived here",
@@ -752,6 +862,8 @@ def _run(args: argparse.Namespace, client: Client) -> int:
         return run_prompt(client, args.command)
     if not paths:
         return run_prompt(client)
+    if paths[0] == "pass" and len(paths) <= 3 and not any(p.startswith(":") for p in paths):
+        return run_prompt(client, shlex.join(paths))  # ssync pass start, as at the prompt
     remote = [path.startswith(":") for path in paths]
     select = Selection(tuple(args.include), tuple(args.exclude), args.dry_run)
     out = Output(
@@ -782,6 +894,7 @@ def _run(args: argparse.Namespace, client: Client) -> int:
             print_listing(files, base, recursive=args.recursive, human=args.human_readable)
         return 0
     sources, destination = paths[:-1], paths[-1]
+    client.limit_rate(args.bwlimit)
     if all(remote[:-1]) and not remote[-1]:
         ok = get_sources(
             client,

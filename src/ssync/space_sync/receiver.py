@@ -46,6 +46,7 @@ from .output_dir import (
     finish_clear_request,
     read_clear_request,
 )
+from .pacing import mark_packets
 from .ranges import ChunkTracker, limit_ranges_to_chunk_budget, summarize_ranges
 from .repair_pipeline import MAX_BATCH_CHUNKS, MAX_REPAIR_STATUS_BYTES, RepairPipeline
 from .repair_window import RepairLink
@@ -576,6 +577,7 @@ class SpaceSyncReceiver:
         else:
             self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._tx_sock.setblocking(False)
+            mark_packets(self._tx_sock, self.config.dscp)
         self._send_thread = threading.Thread(
             target=lambda: self._supervise(self._run_send_worker),
             name="ssync-send-worker",

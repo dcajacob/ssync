@@ -32,6 +32,9 @@ from .types import ReceiverConfig, SenderConfig
 
 LOGGER = logging.getLogger(__name__)
 
+# The longest pass that can be asked for by length.
+MAX_PASS_S = 86_400.0
+
 # Outcomes after which a file version is not sent again until it changes.
 _FINAL = frozenset({"verified_complete", "cancelled", "refused", "superseded"})
 # Sent with nobody confirming: sent again, up to outbox_open_loop_passes.
@@ -77,6 +80,11 @@ class NodeConfig:
     allow_anywhere: bool = False
     auto_list: bool = True
     auto_list_interval_s: float = 60.0
+    # Start silent: transmit nothing until a pass is opened (`ssync pass start`)
+    # or the peer is heard. Hearing the peer is answered for this long after.
+    # Off, the node transmits whenever it has something to send.
+    wait_for_pass: bool = True
+    contact_linger_s: float = 30.0
     idle_beacon_interval_s: float = 2.0
     sender: SenderConfig = field(default_factory=SenderConfig)
     receiver: ReceiverConfig | None = None
@@ -92,6 +100,14 @@ class _OutboxEntry:
     passes: int = 0
     transfer_id: bytes | None = None
     digest: bytes | None = None
+    # Where the first pass of an interrupted file stopped: the next try starts
+    # there, not at the beginning, so a file longer than one contact gets through.
+    cursor: int = 0
+
+
+def _absolute(directory: Path | None) -> str | None:
+    """A directory as other processes must name it, whatever their own directory."""
+    return str(directory.resolve()) if directory else None
 
 
 class Node:
@@ -129,6 +145,15 @@ class Node:
         self._link_was_two_way = False
         self._stop = threading.Event()
         self._job: threading.Thread | None = None
+        if config.contact_linger_s <= 2 * config.idle_beacon_interval_s:
+            # Or a node answering its peer would fall silent between its beacons.
+            raise ValueError("contact_linger_s must be more than twice idle_beacon_interval_s")
+        self.endpoint.hold = config.wait_for_pass
+        self.endpoint.contact_linger_s = config.contact_linger_s
+        self.endpoint.owns_transfer = self._in_outbox
+        self._pass_lock = threading.RLock()
+        self._pass_timer: threading.Timer | None = None
+        self._pass_ends_s: float | None = None
 
     @property
     def state_dir(self) -> Path | None:
@@ -154,6 +179,9 @@ class Node:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._pass_lock:
+            if self._pass_timer is not None:
+                self._pass_timer.cancel()
         self.endpoint.stop()  # cancels live sends, which unblocks the outbox job
         if self._job is not None:
             self._job.join()
@@ -171,6 +199,49 @@ class Node:
         peer = self.endpoint.peer
         assert peer is not None
         return self.endpoint.session_for(peer)
+
+    # Passes: when the node may transmit without being asked.
+
+    def start_pass(self, seconds: float | None = None) -> None:
+        """Transmit unprompted: beacons, and the outbox whether or not anyone
+        answers. With ``seconds`` the pass ends by itself, so a scheduler that
+        dies cannot leave the node transmitting."""
+        if seconds is not None and not 0 < seconds <= MAX_PASS_S:
+            # Also refuses inf and nan: a pass with a length must be sure to end.
+            raise ValueError(f"a pass lasts from a moment up to {MAX_PASS_S:g} seconds (a day)")
+        with self._pass_lock:
+            if self._pass_timer is not None:
+                self._pass_timer.cancel()
+                self._pass_timer = None
+            self._pass_ends_s = None
+            if seconds is not None:
+                self._pass_ends_s = time.monotonic() + seconds
+                timer = threading.Timer(seconds, lambda: self._pass_timed_out(timer))
+                timer.daemon = True
+                self._pass_timer = timer
+                timer.start()
+            self.endpoint.set_hold(False)
+
+    def end_pass(self) -> None:
+        """Stop transmitting unprompted. The peer is still answered while it is
+        heard; once it has been silent for a while the node sends nothing."""
+        with self._pass_lock:
+            if self._pass_timer is not None:
+                self._pass_timer.cancel()
+                self._pass_timer = None
+            self._pass_ends_s = None
+            self.endpoint.set_hold(True)
+
+    def _pass_timed_out(self, timer: threading.Timer) -> None:
+        with self._pass_lock:
+            if self._pass_timer is timer:  # not replaced by a later pass meanwhile
+                LOGGER.info("pass ended: its time is up")
+                self.end_pass()
+
+    def _in_outbox(self, handle: TransferHandle) -> bool:
+        """Whether the outbox is sending this file, and so will send it again."""
+        with self._outbox_lock:
+            return any(entry.handle is handle for entry in self._outbox.values())
 
     # The standing job.
 
@@ -262,6 +333,8 @@ class Node:
         ``walk`` reads the directory again; without it the last listing is used,
         which is how files queued behind the in-flight limit follow on promptly.
         """
+        if self.endpoint.quiet:
+            return  # silent: nothing is handed over until a pass or the peer
         now = time.monotonic()
         two_way = self.endpoint.link_state() == "two-way"
         if two_way and not self._link_was_two_way:
@@ -336,6 +409,7 @@ class Node:
                     transfer_id=resume.transfer_id if resume else None,
                     local_sha256_override=resume.digest if resume else None,
                     send_initial_data=not revisit,
+                    start_chunk=resume.cursor if resume and not repeat else 0,
                 )
             except InterruptedError:  # an OSError too, so it must come first
                 return  # the node is stopping
@@ -386,14 +460,26 @@ class Node:
     def _settle(self, relative: str, entry: _OutboxEntry) -> None:
         assert entry.handle is not None and entry.handle.result is not None
         entry.outcome = entry.handle.result.outcome
+        handle = entry.handle
         if entry.outcome == "cancelled" and self._stop.is_set():
             entry.outcome = "interrupted"  # the node stopping is not a cancel: retry
+        entry.cursor = 0
+        if entry.outcome == "interrupted" and not handle.primary_done.is_set():
+            # Stopped during its first pass, by the node stopping or falling
+            # silent: the next try carries on from here.
+            entry.cursor = (
+                handle.resume_from
+                if handle.interrupted
+                else max(handle.first_chunk, handle.cursor - 1)
+            )
         digest = entry.handle.manifest.sha256
         entry.digest = bytes(digest) if digest else None
         entry.handle = None
         if entry.outcome == _UNCONFIRMED:
             entry.passes += 1
             entry.retry_after_s = time.monotonic() + self.config.outbox_pass_interval_s
+        elif entry.outcome == "interrupted":
+            entry.retry_after_s = 0.0  # due as soon as the node transmits again
         elif entry.outcome not in _FINAL:
             entry.retry_after_s = time.monotonic() + self.config.outbox_retry_after_s
         LOGGER.info(
@@ -457,6 +543,7 @@ class Node:
                         if item.get("transfer_id")
                         else None,
                         digest=bytes.fromhex(item["digest"]) if item.get("digest") else None,
+                        cursor=max(0, int(item.get("cursor", 0))),
                     )
                 except (AttributeError, KeyError, TypeError, ValueError):
                     LOGGER.warning(
@@ -479,6 +566,7 @@ class Node:
                     "passes": e.passes,
                     "transfer_id": e.transfer_id.hex() if e.transfer_id else None,
                     "digest": e.digest.hex() if e.digest else None,
+                    "cursor": e.cursor,
                 }
                 for relative, e in self._outbox.items()
                 if e.outcome and e.handle is None
@@ -520,11 +608,20 @@ class Node:
             "peer": f"{peer[0]}:{peer[1]}" if peer is not None else None,
             "peer_heard_s_ago": None if heard is None else round(time.monotonic() - heard, 2),
             "link": endpoint.link_state(),
+            # Silent: sending nothing. Holding: no pass is open, so it transmits
+            # only while it hears the peer.
+            "silent": endpoint.quiet,
+            "holding": endpoint.hold,
+            "pass_ends_in_s": (
+                None
+                if self._pass_ends_s is None
+                else round(max(0.0, self._pass_ends_s - time.monotonic()), 1)
+            ),
             "sending": sending,
             "receiving": receiver.active_transfer_count() if receiver is not None else 0,
-            "inbox_dir": str(self.config.inbox_dir) if self.config.inbox_dir else None,
-            "export_dir": str(self.config.export_dir) if self.config.export_dir else None,
-            "outbox_dir": str(self.config.outbox_dir) if self.config.outbox_dir else None,
+            "inbox_dir": _absolute(self.config.inbox_dir),
+            "export_dir": _absolute(self.config.export_dir),
+            "outbox_dir": _absolute(self.config.outbox_dir),
             "outbox": self.outbox_status() if self.config.outbox_dir else [],
             "peer_listing_files": len(endpoint.peer_listing or []),
             "peer_listing_age_s": (

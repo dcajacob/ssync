@@ -2212,3 +2212,12 @@ def test_node_mode_dashboard_lists_spacecraft_files_and_gets_one_now(
     finally:
         lab._stop(process)
     _assert_cleaned(root)
+
+
+def test_the_largest_chunk_follows_the_link_mtu() -> None:
+    from ssync.space_sync.lab import MAX_CHUNK_SIZE, max_chunk_size
+
+    # IP and UDP headers, then ssync's own, leave this much for file bytes.
+    assert max_chunk_size(1500) == MAX_CHUNK_SIZE == 1440
+    assert max_chunk_size(9000) == 8940
+    assert max_chunk_size(65535) == 65475  # also the most one datagram carries

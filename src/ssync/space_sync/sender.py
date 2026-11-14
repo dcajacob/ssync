@@ -33,7 +33,7 @@ from .frames import (
     try_decode_status,
 )
 from .manifest import TransferManifest
-from .pacing import DataPacing
+from .pacing import DataPacing, mark_packets, set_send_buffer
 from .ranges import iter_range_chunks, limit_ranges_to_chunk_budget, merge_ranges, summarize_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .types import (
@@ -287,6 +287,8 @@ class SpaceSyncSender:
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx_sock,
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx_sock,
         ):
+            set_send_buffer(tx_sock, self.config.socket_sndbuf_bytes, self.config.max_data_rate_bps)
+            mark_packets(tx_sock, self.config.dscp)
             rx_sock.bind(("", 0))
             rx_port = rx_sock.getsockname()[1]
             manifest.metadata[int(MetadataType.REPLY_PORT)] = rx_port.to_bytes(2, "big")

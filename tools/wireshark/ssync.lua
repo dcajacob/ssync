@@ -61,6 +61,7 @@ local request_tags = {
     [4] = "PATTERN",
     [5] = "SAVE_AS",
     [6] = "TRANSFER_ID",
+    [7] = "RATE_LIMIT",
 }
 local STATUS_TRANSFER, STATUS_FILE_INFO, STATUS_RESULT = 0, 1, 2
 local status_kinds = {
@@ -91,6 +92,7 @@ local capabilities = {
     { 0x02, "FEEDBACK" },
     { 0x04, "SENDS" },
     { 0x08, "SERVES_REQUESTS" },
+    { 0x10, "CALLING" },
 }
 
 -- Fields ----------------------------------------------------------------------

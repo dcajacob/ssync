@@ -31,6 +31,7 @@ The node, `ssyncd`. Each key is also a command-line option
 | `allow_delete` | `true` | Whether the peer may also delete and take those files |
 | `allow_anywhere` | `false` | Whether absolute paths work; both nodes must allow it |
 | `max_data_rate_bps` | `0` | Cap on file data sent, in bits per second; 0 is no cap |
+| `dscp` | `"le"` | DiffServ class on every packet sent: `"le"` (bulk), `"cs1"`, `"none"`, or a number from 0 to 63. See [sharing the link](deployment.md#sharing-the-link-with-interactive-traffic) |
 | `chunk_size` | `1200` | File bytes per packet |
 | `checksum_type` | `"sha256"` | Or `"crc32"`, `"none"` |
 | `hash_first` | `false` | Hash each file before sending rather than while sending |
@@ -38,6 +39,7 @@ The node, `ssyncd`. Each key is also a command-line option
 | `pass_interval_s` | `30.0` | Wait between those passes |
 | `max_repair_rounds` | `0` | Give up repairing a file after this many requests; 0 is never |
 | `auto_list` | `true` | Fetch the peer's listing once the link is two-way |
+| `wait_for_pass` | `true` | Start silent: transmit nothing until `ssync pass start`, or until the peer calls. `false` transmits whenever there is something to send. See [staying silent between passes](nodes.md#staying-silent-between-passes) |
 | `control_socket` | per user and port | Where the `ssync` client reaches the node |
 | `control_group` | none | Group allowed to use the control socket besides its owner |
 

@@ -36,6 +36,8 @@ def make_node(port: int, peer_port: int, root: Path, **extra: object) -> Node:
         "outbox_scan_interval_s": 0.2,
         "outbox_settle_s": 0.0,
         "sender": SenderConfig(chunk_size=1000, feedback_wait_s=0.3),
+        # Most tests want a node that just transmits; the ones about passes say so.
+        "wait_for_pass": False,
     }
     return Node(NodeConfig(**{**settings, **extra}))  # type: ignore[arg-type]
 
@@ -811,3 +813,384 @@ def test_the_peer_browses_the_outbox_unless_told_otherwise(
         ground.endpoint.requests.delete("queued.bin")
         assert not (outbox / "queued.bin").exists()
         wait_for(lambda: craft.outbox_status() == [], 10)
+
+
+def test_status_names_directories_so_another_process_can_find_them(
+    ports: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A node started with a relative root, as in `ssyncd --root .`: the client
+    # reads the inbox from status and runs in some other directory.
+    (tmp_path / "craft" / "outbox").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "craft")
+    with make_node(ports[0], ports[1], Path("."), outbox_dir=Path("outbox")) as craft:
+        status = craft.status()
+    assert status["inbox_dir"] == str(tmp_path / "craft" / "in")
+    assert status["outbox_dir"] == str(tmp_path / "craft" / "outbox")
+
+
+def test_the_packet_class_is_a_node_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ssync.space_sync import daemon_cli
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    peer = ["--peer", "10.0.0.2"]
+    assert daemon_cli.parse_args(peer).dscp == 1  # bulk unless told otherwise
+    assert daemon_cli.parse_args([*peer, "--dscp", "none"]).dscp == 0
+    assert daemon_cli.parse_args([*peer, "--dscp", "cs1"]).dscp == 8
+    (tmp_path / ".ssync.toml").write_text('[node]\npeer = "10.0.0.2"\ndscp = "cs1"\n')
+    assert daemon_cli.parse_args([]).dscp == 8
+    assert daemon_cli.parse_args(["--dscp", "46"]).dscp == 46  # the command line wins
+    (tmp_path / ".ssync.toml").write_text('[node]\npeer = "10.0.0.2"\ndscp = 10\n')
+    assert daemon_cli.parse_args([]).dscp == 10  # a number works in the file too
+    (tmp_path / ".ssync.toml").write_text('[node]\npeer = "10.0.0.2"\ndscp = "bulk"\n')
+    assert cli.ssyncd_main([]) == 2
+    assert "dscp" in capsys.readouterr().err
+
+
+def _heard(sock: socket.socket, seconds: float) -> int:
+    """Datagrams arriving on ``sock`` within ``seconds``."""
+    count, end = 0, time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        sock.settimeout(left)
+        try:
+            sock.recvfrom(65535)
+        except TimeoutError:
+            break
+        count += 1
+    return count
+
+
+def test_a_node_waiting_for_a_pass_sends_nothing_until_one_opens(
+    ports: tuple[int, int], craft_root: Path
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ground:
+        ground.bind(("127.0.0.1", ports[1]))  # listens, and never says a word
+        waiting = make_node(
+            ports[0], ports[1], craft_root, outbox_dir=craft_root / "outbox", wait_for_pass=True
+        )
+        with waiting as craft:
+            # Files are waiting in the outbox, yet no beacon and no data go out.
+            assert _heard(ground, 1.0) == 0
+            status = craft.status()
+            assert status["silent"] and status["holding"] and status["pass_ends_in_s"] is None
+            assert not craft.session().live_handles()
+            craft.start_pass()
+            assert not craft.status()["silent"]
+            assert _heard(ground, 1.0) > 10  # beacons, and the outbox whether or not heard
+            craft.end_pass()
+            _heard(ground, 0.3)  # what was already on its way
+            assert _heard(ground, 1.0) == 0
+            assert craft.status()["silent"]
+
+
+def test_a_pass_given_a_length_ends_by_itself(ports: tuple[int, int], tmp_path: Path) -> None:
+    with make_node(ports[0], ports[1], tmp_path / "craft", wait_for_pass=True) as craft:
+        craft.start_pass(0.4)
+        status = craft.status()
+        assert not status["silent"] and 0 < status["pass_ends_in_s"] <= 0.4
+        wait_for(lambda: craft.status()["silent"], timeout=3)
+        assert craft.status()["pass_ends_in_s"] is None
+        with pytest.raises(ValueError):
+            craft.start_pass(0)
+
+
+def test_a_node_waiting_for_a_pass_answers_the_peer_it_hears(
+    ports: tuple[int, int], craft_root: Path, tmp_path: Path
+) -> None:
+    waiting = make_node(
+        ports[0],
+        ports[1],
+        craft_root,
+        outbox_dir=craft_root / "outbox",
+        wait_for_pass=True,
+        contact_linger_s=1.0,
+        idle_beacon_interval_s=0.2,
+    )
+    with waiting as craft:
+        time.sleep(0.5)
+        assert craft.status()["silent"]
+        # The ground station comes up and beacons: no pass was opened on the craft.
+        with make_node(ports[1], ports[0], tmp_path / "ground", idle_beacon_interval_s=0.2):
+            wait_for(lambda: set(outbox_states(craft).values()) == {"verified_complete"})
+            status = craft.status()
+            assert status["holding"] and not status["silent"] and status["link"] == "two-way"
+        # The ground station has gone: the craft falls silent again shortly after.
+        wait_for(lambda: craft.status()["silent"], timeout=5)
+    assert (tmp_path / "ground" / "in" / "b.bin").read_bytes() == (
+        craft_root / "outbox" / "b.bin"
+    ).read_bytes()
+
+
+def test_a_file_cut_short_by_the_end_of_a_pass_carries_on_in_the_next(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "slow.bin").write_bytes(os.urandom(300_000))
+    slow = SenderConfig(chunk_size=1000, feedback_wait_s=0.3, max_data_rate_bps=400_000)
+    waiting = make_node(
+        ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox, sender=slow, wait_for_pass=True
+    )
+    with waiting as craft:  # nobody at the other end yet
+        craft.start_pass()
+        wait_for(lambda: outbox_states(craft).get("slow.bin") == "sending")
+        transfer_id = craft.session().live_handles()[0].manifest.transfer_id
+        wait_for(lambda: craft.status()["sending"][0]["sent_data_bytes"] >= 20_000)
+        craft.end_pass()
+        # Not a cancel: it is due again as soon as the node may transmit.
+        wait_for(lambda: outbox_states(craft).get("slow.bin") == "interrupted")
+        time.sleep(0.5)
+        assert not craft.session().live_handles()
+        with make_node(ports[1], ports[0], tmp_path / "ground"):
+            wait_for(lambda: craft.session().find_live("slow.bin") is not None)
+            # The same identity, so the receiver adds to what it already holds.
+            again = craft.session().find_live("slow.bin")
+            assert again is not None and again.manifest.transfer_id == transfer_id
+            wait_for(lambda: outbox_states(craft).get("slow.bin") == "verified_complete", 30)
+    received = tmp_path / "ground" / "in" / "slow.bin"
+    assert received.read_bytes() == (outbox / "slow.bin").read_bytes()
+
+
+def test_a_silent_node_refuses_what_it_could_not_send(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    source = tmp_path / "up.bin"
+    source.write_bytes(b"x" * 100)
+    with make_node(ports[0], ports[1], tmp_path / "craft", wait_for_pass=True) as craft:
+        control = ControlServer(craft, tmp_path / "craft.sock")
+        control.start()
+        try:
+            sock = tmp_path / "craft.sock"
+            with pytest.raises(ControlError, match="silent"):
+                call(sock, {"op": "push", "source": str(source)})
+            with pytest.raises(ControlError, match="silent"):
+                call(sock, {"op": "get", "path": "a.bin"})
+            assert call(sock, {"op": "ls", "cached": True})["files"] == []  # needs no peer
+            opened = call(sock, {"op": "pass", "action": "start", "seconds": 30})["status"]
+            assert not opened["silent"] and 0 < opened["pass_ends_in_s"] <= 30
+            assert "transfer_id" in call(sock, {"op": "push", "source": str(source)})
+            # Stopped early: the thirty seconds are not waited out.
+            stopped = call(sock, {"op": "pass", "action": "stop"})["status"]
+            assert stopped["silent"] and stopped["pass_ends_in_s"] is None
+            time.sleep(0.3)
+            assert not craft.session().live_handles()
+            with pytest.raises(ControlError, match="start or stop"):
+                call(sock, {"op": "pass", "action": "pause"})
+        finally:
+            control.stop()
+
+
+def test_waiting_for_a_pass_is_a_node_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import daemon_cli
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    peer = ["--peer", "10.0.0.2"]
+    assert NodeConfig(peer=("10.0.0.2", 9000)).wait_for_pass is True
+    assert daemon_cli.parse_args(peer).wait_for_pass is True  # silent until a pass, by default
+    assert daemon_cli.parse_args([*peer, "--no-wait-for-pass"]).wait_for_pass is False
+    (tmp_path / ".ssync.toml").write_text('[node]\npeer = "10.0.0.2"\nwait_for_pass = false\n')
+    assert daemon_cli.parse_args([]).wait_for_pass is False
+    assert daemon_cli.parse_args(["--wait-for-pass"]).wait_for_pass is True  # the command line wins
+
+
+def test_two_waiting_nodes_fall_silent_when_the_pass_stops(
+    ports: tuple[int, int], craft_root: Path, tmp_path: Path
+) -> None:
+    def waiting(port: int, peer: int, root: Path, **extra: object) -> Node:
+        settings = {"wait_for_pass": True, "contact_linger_s": 1.0, "idle_beacon_interval_s": 0.2}
+        return make_node(port, peer, root, **{**settings, **extra})
+
+    with (
+        waiting(ports[0], ports[1], craft_root, outbox_dir=craft_root / "outbox") as craft,
+        waiting(ports[1], ports[0], tmp_path / "ground") as ground,
+    ):
+        time.sleep(1.0)
+        assert craft.status()["silent"] and ground.status()["silent"]  # neither starts it
+        ground.start_pass()
+        # The craft answers the call, with no pass of its own.
+        wait_for(lambda: set(outbox_states(craft).values()) == {"verified_complete"})
+        assert craft.status()["holding"] and not craft.status()["silent"]
+        ground.end_pass()
+        # The ground node stops at once; the craft was only answering, so it
+        # follows, instead of each keeping the other awake.
+        assert ground.status()["silent"]
+        wait_for(lambda: craft.status()["silent"], timeout=5)
+        time.sleep(1.5)
+        assert craft.status()["silent"] and ground.status()["silent"]
+
+
+def _waiting(port: int, peer: int, root: Path, **extra: object) -> Node:
+    """A node that waits for a pass, with beacons and their linger sped up."""
+    settings = {"wait_for_pass": True, "contact_linger_s": 0.5, "idle_beacon_interval_s": 0.1}
+    return make_node(port, peer, root, **{**settings, **extra})
+
+
+def _slow(drop_every: int = 0) -> SenderConfig:
+    """Fifty 1000-byte chunks a second, optionally losing every nth."""
+    return SenderConfig(
+        chunk_size=1000,
+        feedback_wait_s=0.3,
+        max_data_rate_bps=400_000,
+        drop_every_nth_data=drop_every,
+    )
+
+
+def test_a_lossy_file_cut_short_by_silence_is_finished_in_the_next_contact(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    # The receiver holds part of the file, with holes, when the craft falls
+    # silent. On waking it asks about that file before the craft has queued it
+    # again; the answer must not be "cancelled", or it would drop the file and
+    # refuse it for good.
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "long.bin").write_bytes(os.urandom(300_000))
+    with (
+        _waiting(
+            ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox, sender=_slow(5)
+        ) as craft,
+        _waiting(ports[1], ports[0], tmp_path / "ground") as ground,
+    ):
+        ground.start_pass()  # the craft answers the call
+        wait_for(lambda: craft.session().find_live("long.bin") is not None)
+        first = craft.session().find_live("long.bin")
+        assert first is not None
+        wait_for(lambda: first.cursor >= 80)
+        ground.end_pass()
+        wait_for(lambda: outbox_states(craft).get("long.bin") == "interrupted")
+        assert first.result is not None and first.result.outcome == "interrupted"
+        assert craft.status()["silent"]
+        ground.start_pass()
+        wait_for(lambda: craft.session().find_live("long.bin") is not None)
+        again = craft.session().find_live("long.bin")
+        assert again is not None and again.manifest.transfer_id == first.manifest.transfer_id
+        # It carries on where it stopped, not from the beginning.
+        assert again.first_chunk >= 70
+        wait_for(lambda: outbox_states(craft).get("long.bin") == "verified_complete", 40)
+    assert (tmp_path / "ground" / "in" / "long.bin").read_bytes() == (
+        outbox / "long.bin"
+    ).read_bytes()
+
+
+def test_a_file_longer_than_one_pass_gets_through_over_several(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    # Sent blind: the ground node only listens, and never says a word.
+    outbox = tmp_path / "craft" / "outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "long.bin").write_bytes(os.urandom(300_000))  # six seconds at this rate
+    received = tmp_path / "ground" / "in" / "long.bin"
+    with (
+        _waiting(
+            ports[0], ports[1], tmp_path / "craft", outbox_dir=outbox, sender=_slow()
+        ) as craft,
+        _waiting(ports[1], ports[0], tmp_path / "ground") as ground,
+    ):
+        # A ground station with no transmitter: it hears the call and cannot answer.
+        ground.endpoint._should_be_quiet = lambda: True  # type: ignore[method-assign]
+        starts = []
+        for _ in range(6):  # passes of about two seconds each
+            craft.start_pass()
+            wait_for(lambda: craft.session().find_live("long.bin") is not None or received.exists())
+            sending = craft.session().find_live("long.bin")
+            if sending is not None:
+                starts.append(sending.first_chunk)
+            time.sleep(2.0)
+            craft.end_pass()
+            wait_for(lambda: craft.status()["silent"] and not craft.session().live_handles())
+            if received.exists():
+                break
+        assert ground.status()["silent"]  # it was never called, and never answered
+        # Each pass took up where the last one stopped.
+        assert starts[0] == 0 and starts == sorted(starts) and starts[-1] > 150
+    assert received.read_bytes() == (outbox / "long.bin").read_bytes()
+
+
+def test_a_pushed_file_cut_short_by_silence_is_carried_into_the_next_pass(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    from ssync.space_sync.sender_session import latest
+
+    source = tmp_path / "up.bin"
+    source.write_bytes(os.urandom(200_000))
+    with (
+        _waiting(ports[0], ports[1], tmp_path / "craft", sender=_slow()) as craft,
+        _waiting(ports[1], ports[0], tmp_path / "ground"),
+    ):
+        control = ControlServer(craft, tmp_path / "craft.sock")
+        control.start()
+        try:
+            sock = tmp_path / "craft.sock"
+            call(sock, {"op": "pass", "action": "start"})
+            pushed = call(sock, {"op": "push", "source": str(source)})["transfer_id"]
+            wait_for(
+                lambda: call(sock, {"op": "progress", "transfer_id": pushed})["bytes"] > 40_000
+            )
+            call(sock, {"op": "pass", "action": "stop"})
+            time.sleep(0.5)
+            # Not over, and not failed: waiting for the node to transmit again.
+            held = call(sock, {"op": "progress", "transfer_id": pushed})
+            assert held["waiting"] and not held["done"]
+            assert not craft.session().live_handles()
+            call(sock, {"op": "pass", "action": "start"})
+            wait_for(lambda: call(sock, {"op": "progress", "transfer_id": pushed})["done"], 30)
+            done = call(sock, {"op": "progress", "transfer_id": pushed})
+            assert done["outcome"] == "verified_complete" and not done["waiting"]
+            original = control._pushed[pushed]
+            assert original.result is not None and original.result.outcome == "interrupted"
+            assert latest(original).first_chunk >= 30  # carried on, not started over
+        finally:
+            control.stop()
+    assert (tmp_path / "ground" / "in" / "up.bin").read_bytes() == source.read_bytes()
+
+
+def test_a_silent_node_is_not_charged_for_what_it_did_not_send(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    with _waiting(ports[0], ports[1], tmp_path / "craft", sender=_slow()) as craft:
+        peer = ("127.0.0.1", ports[1])
+        craft.endpoint._control_sent(peer, 500)  # feedback the closed socket swallowed
+        assert craft.endpoint.control_bytes_charged == 0
+        craft.start_pass()
+        craft.endpoint._control_sent(peer, 500)
+        assert craft.endpoint.control_bytes_charged == 500
+
+
+def test_a_pass_with_a_length_must_be_sure_to_end(ports: tuple[int, int], tmp_path: Path) -> None:
+    with _waiting(ports[0], ports[1], tmp_path / "craft") as craft:
+        for never in (float("inf"), float("nan"), 1e12, 0, -5):
+            with pytest.raises(ValueError):
+                craft.start_pass(never)
+        assert craft.status()["silent"] and craft.status()["pass_ends_in_s"] is None
+        craft.start_pass(86_400)  # a day is the longest
+        assert craft.status()["pass_ends_in_s"] > 86_000
+
+
+def test_only_a_calling_peer_wakes_a_waiting_node(ports: tuple[int, int], tmp_path: Path) -> None:
+    from ssync.space_sync.frames import NodeBeacon, encode_beacon
+    from ssync.space_sync.types import NodeCapability
+
+    def beacon(capabilities: NodeCapability) -> bytes:
+        return encode_beacon(NodeBeacon(b"p" * 16, int(capabilities)))
+
+    answering = NodeCapability.SENDS | NodeCapability.RECEIVES | NodeCapability.FEEDBACK
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer,
+        _waiting(ports[0], ports[1], tmp_path / "craft") as craft,
+    ):
+        peer.bind(("127.0.0.1", ports[1]))
+        craft_addr = ("127.0.0.1", ports[0])
+        # A peer that only answers, or one from before nodes said which they are.
+        for _ in range(5):
+            peer.sendto(beacon(answering), craft_addr)
+            time.sleep(0.1)
+        assert craft.status()["silent"] and _heard(peer, 0.5) == 0
+        peer.sendto(beacon(answering | NodeCapability.CALLING), craft_addr)
+        wait_for(lambda: not craft.status()["silent"], timeout=3)
+        assert _heard(peer, 1.0) > 0  # it answers
+        wait_for(lambda: craft.status()["silent"], timeout=5)  # and stops when the calls do

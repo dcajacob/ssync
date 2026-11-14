@@ -11,6 +11,36 @@
 - `ssync` transfers take `--include` and `--exclude` patterns and `-n`
   (`--dry-run`), and `-r` gets a directory from the peer as well as sending
   one. A trailing slash on a source directory means its contents, as in rsync.
+- A node stays silent between passes. It now starts sending nothing, not even
+  beacons, until `ssync pass start [SECONDS]` opens a pass (`ssync pass stop`
+  ends it early) or until its peer opens one and calls, which it always
+  answers. A file cut short when the node falls silent is not cancelled: it
+  goes again when the node next transmits, under the same transfer ID and from
+  where it stopped, so a file longer than one pass gets through over several. `--no-wait-for-pass` (`wait_for_pass = false`) restores a node
+  that transmits whenever it has something to send.
+- A socket error while sending (a route or interface briefly gone) no longer
+  stops a node sending for good: the files in flight end as `network_error` and
+  are retried, and the session carries on. A session whose writer dies of
+  anything else is replaced.
+- A get or take that would land under the name of a different file already
+  being sent is told "not yet" instead of joining that transfer; a take used
+  to remove its own file once the other had been confirmed, unsent.
+- `ssync -r :dir/ DEST` ignores names in the peer's listing that are not below
+  what was asked for or that would climb out of DEST, which a forged listing
+  could use to write elsewhere. Two sources that would be saved under one name
+  are refused.
+- `ssync lab --mtu N` sets the simulated link's MTU, for measuring ssync with
+  packets larger than Ethernet's.
+- An outbox file interrupted during its first pass, by the node stopping or
+  falling silent, carries on from where it stopped instead of from the start.
+- A node marks every packet it sends with the DiffServ class LE (bulk, gives
+  way to other traffic), so a queue that sorts by class lets an interactive
+  session through during a transfer. `--dscp` (`dscp`) chooses another class
+  or `none`.
+- `ssync --bwlimit=RATE` holds the files of one command to a rate (KiB per
+  second, or `1.5m`), whether they are sent or fetched: a get carries the limit
+  to the peer in the new RATE_LIMIT request field. The node's own cap still
+  applies, and other queued files go ahead while a limited one waits.
 - `ssync` has rsync's output options: `--progress` (`-P`) draws a meter per
   file with bytes, percent, rate and time left, `-h` shows human-readable sizes
   (exact bytes otherwise; help is `--help`), plus `-v`, `-q` and `--stats`. A
@@ -79,6 +109,14 @@
   for late wake-ups (up to 10 ms), which used to be discarded and left the
   rate about 12 % under a 20 Mbit/s cap and 36 % under a 100 Mbit/s one. Credit
   saved while nothing is being sent is still limited to one chunk.
+- A sender sizes its socket send buffer from `max_data_rate_bps`: about 20 ms
+  of data, at most 4 MB (with no cap, 4 MB), and never less than the kernel
+  default. With that default (about 90 packets on Linux) a fast link was held
+  well below its rate: over Wi-Fi a node sent at about 300 Mbit/s where the
+  same link carries twice that. A slow link keeps the small default, so little
+  is queued ahead of a control frame.
+- `ssync :PATH DEST` works from any directory when the node was started with a
+  relative `--root`; the node now reports its inbox and outbox as full paths.
 - Fix problems found running two nodes over the netem lab link: after a 20 s
   outage mid-file, a 40 MiB outbox file never completed (each retry hit the
   64-round repair limit and started again from nothing under a new transfer

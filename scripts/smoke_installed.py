@@ -72,7 +72,13 @@ def main() -> None:
 
         nodes = [node("craft", "ground"), node("ground", "craft")]
         try:
-            # The outbox flows to the peer's inbox with nothing asked.
+            # Both nodes start silent: nothing moves until a pass is opened.
+            wait_for(root / "ground.sock", "the ground node")
+            time.sleep(3)
+            assert not (ground / "inbox" / "pass.bin").exists(), "a waiting node transmitted"
+            opened = client("pass", "start")
+            assert opened.returncode == 0 and "pass open" in opened.stdout, opened
+            # The craft hears the call and its outbox flows, with nothing asked of it.
             wait_for(ground / "inbox" / "pass.bin", "the outbox file")
             assert (ground / "inbox" / "pass.bin").read_bytes() == payload
             # The peer's outbox can be browsed and fetched from.
@@ -114,7 +120,7 @@ def main() -> None:
             )
             assert failed.returncode == 1, failed
         assert client(":").returncode == 1  # no node any more
-        print("Installed ssync: outbox, list, get, push and startup failure verified")
+        print("Installed ssync: pass, outbox, list, get, push and startup failure verified")
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
@@ -34,6 +34,7 @@ from .frames import (
     try_decode_status,
 )
 from .manifest import TransferManifest
+from .pacing import mark_packets, set_send_buffer
 from .ranges import iter_range_chunks, merge_ranges
 from .repair_dedup import RepairRequestDeduplicator
 from .storage import payload_parts
@@ -55,6 +56,14 @@ if TYPE_CHECKING:
     from .sender import SpaceSyncSender
 
 LOGGER = logging.getLogger(__name__)
+
+# Metadata that submit works out for itself, so a resumed file does not carry
+# the earlier attempt's values.
+_SET_BY_SUBMIT = frozenset({int(MetadataType.REPLY_PORT), int(MetadataType.SOURCE_MTIME_NS)})
+# After a socket error, how long the writer waits before it carries on.
+_SEND_ERROR_PAUSE_S = 1.0
+# A limited transfer passed over for up to this long still averages its limit.
+_LIMIT_CATCH_UP_S = 0.01
 WIRE_OVERHEAD = 74
 
 
@@ -107,6 +116,23 @@ class TransferHandle:
     # Higher goes first; a file asked for "now" pre-empts the current one, which
     # keeps its cursor and resumes after.
     priority: int = 0
+    # A cap on this transfer's file data, in bits per second (0: none), below
+    # the node's own. Transfers with the same group label share one budget, so
+    # a command that moves several files is held to its limit as a whole.
+    max_rate_bps: int = 0
+    rate_group: bytes = b""
+    # Ended for now because the node fell silent. Not a cancel: the receiver is
+    # told nothing and keeps what it holds, and the file goes again later under
+    # the same identity, its first pass from ``resume_from``. ``first_chunk`` is
+    # where this attempt's first pass began. A handle the node will send again
+    # by itself is ``carried``; ``successor`` is the handle that does so, and
+    # ``resumed`` is set once that is settled either way.
+    interrupted: bool = False
+    first_chunk: int = 0
+    resume_from: int = 0
+    carried: bool = False
+    successor: TransferHandle | None = None
+    resumed: threading.Event = field(default_factory=threading.Event)
     # Hashing while sending: the first pass feeds every chunk in order, and the
     # digest goes out with the EOF METADATA.
     hasher: Hasher | None = None
@@ -171,8 +197,31 @@ class TransferHandle:
         return self.primary_done.is_set()
 
 
-def _identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+def file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
     return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def latest(handle: TransferHandle) -> TransferHandle:
+    """The handle now sending this file: the one given, or its successors."""
+    while handle.successor is not None:
+        handle = handle.successor
+    return handle
+
+
+def settled(handle: TransferHandle) -> TransferHandle:
+    """Wait until a file is over for good, and return the handle it ended on.
+
+    A file cut short by silence is not over: the attempt that carries it on is
+    waited for in its turn.
+    """
+    while True:
+        handle.done.wait()
+        if not handle.carried:
+            return handle
+        handle.resumed.wait()
+        if handle.successor is None:
+            return handle
+        handle = handle.successor
 
 
 class SenderSession:
@@ -234,6 +283,8 @@ class SenderSession:
             self.tx = shared_socket
         else:
             self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            set_send_buffer(self.tx, self.config.socket_sndbuf_bytes, self.config.max_data_rate_bps)
+            mark_packets(self.tx, self.config.dscp)
             self.tx.settimeout(0.05)
             self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.rx.bind(("", 0))
@@ -248,6 +299,7 @@ class SenderSession:
         self._repair_context: TransferHandle | None = None
         self._quantum = 0
         self._closed = False
+        self.failed = False
         self._threads = [threading.Thread(target=self._write, name="ssync-data", daemon=True)]
         if self.rx is not None:
             self._threads.append(
@@ -282,10 +334,17 @@ class SenderSession:
         expected_source_identity: tuple[int, int, int, int, int] | None = None,
         metadata: dict[int, bytes] | None = None,
         priority: int = 0,
+        max_rate_bps: int = 0,
+        rate_group: bytes = b"",
+        start_chunk: int = 0,
     ) -> TransferHandle:
+        if max_rate_bps < 0:
+            raise ValueError("a transfer's rate limit cannot be negative")
+        if start_chunk < 0:
+            raise ValueError("a first pass cannot start before the file does")
         source = file_path.resolve()
         stat = source.stat()
-        if expected_source_identity is not None and _identity(stat) != expected_source_identity:
+        if expected_source_identity is not None and file_identity(stat) != expected_source_identity:
             raise OSError("source changed since payload preparation")
         if stat.st_size > self.config.max_live_bytes:
             raise ValueError("file exceeds sender session allocation limit")
@@ -314,7 +373,7 @@ class SenderSession:
             checksum = file_digest(source, checksum_type)
         stream = source.open("rb")
         try:
-            if _identity(stat) != _identity(os.fstat(stream.fileno())):
+            if file_identity(stat) != file_identity(os.fstat(stream.fileno())):
                 raise OSError("source changed while preparing transfer")
             total = math.ceil(stat.st_size / self.config.chunk_size)
             if not 0 <= previously_sent_chunks <= total:
@@ -340,9 +399,11 @@ class SenderSession:
                 manifest,
                 source,
                 stream,
-                _identity(stat),
+                file_identity(stat),
                 RepairRequestDeduplicator(self.config.repair_duplicate_suppression_s),
                 priority=priority,
+                max_rate_bps=max_rate_bps,
+                rate_group=rate_group,
                 hasher=new_hasher(checksum_type) if hash_while_sending else None,
                 block_chunks=self._block_chunks(total_chunks, checksum_type)
                 if send_initial_data
@@ -361,6 +422,8 @@ class SenderSession:
                 else max_feedback_seconds_override,
                 feedback_active=self.config.enable_feedback or self._auto_feedback_active,
             )
+            if send_initial_data and 0 < start_chunk < total:
+                self._skip_ahead(handle, start_chunk)
             with self.cv:
                 while (
                     len(self.live) >= self.config.max_live_files
@@ -392,6 +455,40 @@ class SenderSession:
         except BaseException:
             stream.close()
             raise
+
+    def _skip_ahead(self, h: TransferHandle, start: int) -> None:
+        """Begin the first pass at ``start``: the chunks before it went out in an
+        earlier attempt, so they are read and hashed here but not sent again."""
+        size = h.manifest.chunk_size
+        for index in range(start):
+            payload = os.pread(h.stream.fileno(), size, index * size)
+            if h.hasher is not None:
+                h.hasher.update(payload)
+                h.hashed_chunks += 1
+            self._feed_block(h, index, payload)
+        h.cursor = h.first_chunk = start
+
+    def resume(self, old: TransferHandle) -> TransferHandle:
+        """Send an interrupted file again from where it stopped, under the same
+        identity, so the receiver adds to what it already holds."""
+        first_pass_done = bool(old.manifest.sha256) and (
+            old.resume_from >= old.manifest.total_chunks
+        )
+        keep = {k: v for k, v in old.manifest.metadata.items() if k not in _SET_BY_SUBMIT}
+        return self.submit(
+            old.source,
+            remote_name=old.manifest.file_name,
+            transfer_id=old.manifest.transfer_id,
+            # Its first pass is over: offer it by its digest and send what is asked for.
+            local_sha256_override=bytes(old.manifest.sha256) if first_pass_done else None,
+            send_initial_data=not first_pass_done,
+            expected_source_identity=old.identity,
+            metadata=keep or None,
+            priority=old.priority,
+            max_rate_bps=old.max_rate_bps,
+            rate_group=old.rate_group,
+            start_chunk=0 if first_pass_done else old.resume_from,
+        )
 
     def can_submit(self, file_size: int, remote_name: str) -> bool:
         with self.cv:
@@ -427,7 +524,7 @@ class SenderSession:
                 if not self.can_revisit(original) or self._stopping():
                     break
                 try:
-                    unchanged = _identity(original.source.stat()) == original.identity
+                    unchanged = file_identity(original.source.stat()) == original.identity
                 except OSError:
                     unchanged = False
                 if not unchanged:
@@ -504,6 +601,43 @@ class SenderSession:
             handle.priority = priority
             self.cv.notify_all()
 
+    def _rate_limit(self, h: TransferHandle) -> tuple[Hashable, int] | None:
+        """The budget a rate-limited transfer draws on, and its rate."""
+        if h.max_rate_bps <= 0:
+            return None
+        return (self.destination, h.rate_group or h.manifest.transfer_id), h.max_rate_bps
+
+    @staticmethod
+    def _limit_burst(h: TransferHandle) -> int:
+        """Credit a limited transfer may save while it waits its turn: enough
+        that a late turn is made up, so its average still meets the limit."""
+        return max(h.manifest.chunk_size, int(h.max_rate_bps / 8 * _LIMIT_CATCH_UP_S))
+
+    def _held(self, h: TransferHandle) -> bool:
+        """Whether a transfer's own rate limit makes it wait for its next chunk.
+
+        A held transfer is passed over, for first-pass data, repairs and
+        repeats alike: the one writer serves every file, so it never waits on
+        one file's limit while another has something to send.
+        """
+        limit = self._rate_limit(h)
+        return limit is not None and not self.sender._pacing.ready(
+            limit[0], h.manifest.chunk_size, limit[1], self._limit_burst(h)
+        )
+
+    def _idle_wait(self) -> float:
+        """How long the writer may sleep with nothing to send: until a held
+        transfer's limit lets it go again, and never long."""
+        wait = 0.01
+        for h in self.live.values():
+            limit = self._rate_limit(h)
+            if limit is not None:
+                due = self.sender._pacing.delay(
+                    limit[0], h.manifest.chunk_size, limit[1], self._limit_burst(h)
+                )
+                wait = min(wait, due)
+        return max(wait, 0.0002)
+
     def _block_chunks(self, total_chunks: int, checksum_type: ChecksumType) -> int:
         """Chunks per CRC block, or 0 when the file is one block or unchecked."""
         if checksum_type == ChecksumType.NONE or self.config.block_digest_bytes <= 0:
@@ -570,6 +704,30 @@ class SenderSession:
             return next(
                 (h for h in self.live.values() if h.manifest.file_name == remote_name), None
             )
+
+    def interrupt_transfer(self, handle: TransferHandle, *, resumable: bool = True) -> None:
+        """Stop sending a file for now, saying nothing to the receiver.
+
+        Unlike a cancel, the receiver keeps what it holds and later feedback
+        for the file is not answered with a refusal. ``resumable`` False means
+        what this attempt handed over may not have gone out at all, so the next
+        one starts where this one did.
+        """
+        with self.cv:
+            if handle.done.is_set() or handle.interrupted:
+                return
+            handle.interrupted = True
+            if handle.primary_done.is_set():
+                handle.resume_from = handle.manifest.total_chunks
+            elif resumable:
+                # The chunk in hand may not have left: send it again.
+                handle.resume_from = max(handle.first_chunk, handle.cursor - 1)
+            else:
+                handle.resume_from = handle.first_chunk
+            handle.cancel_event.set()
+            handle.repair_cancel_event.set()
+            handle.repeat_cancel_event.set()
+            self.cv.notify_all()
 
     def cancel_transfer(self, handle: TransferHandle) -> None:
         """Stop sending a file on purpose: the receiver is told to drop it."""
@@ -748,6 +906,9 @@ class SenderSession:
         )
         h.done.set()
         self.live.pop(h.manifest.transfer_id, None)
+        limit = self._rate_limit(h)
+        if limit is not None and all(self._rate_limit(o) != limit for o in self.live.values()):
+            self.sender._pacing.forget(limit[0])
         self._recent_ids[h.manifest.transfer_id] = None
         while len(self._recent_ids) > 1024:
             self._recent_ids.pop(next(iter(self._recent_ids)))
@@ -976,7 +1137,7 @@ class SenderSession:
         self.cv.release()
         try:
             for index in range(h.manifest.total_chunks - count, h.manifest.total_chunks):
-                if self._stopping() or h.cancelled:
+                if self._stopping() or h.cancelled or h.interrupted:
                     break
                 if not self._source_valid(h):
                     with self.cv:
@@ -985,6 +1146,13 @@ class SenderSession:
                 payload = os.pread(
                     h.stream.fileno(), h.manifest.chunk_size, index * h.manifest.chunk_size
                 )
+                limit = self._rate_limit(h)
+                if limit is not None:
+                    # Counted against its limit, but not waited for: the one
+                    # writer serves every file and must not sleep for this one.
+                    self.sender._pacing.charge(
+                        limit[0], len(payload), limit[1], self._limit_burst(h)
+                    )
                 if not self.sender._sendto_with_interrupt(
                     sock=self.tx,
                     payload=encode_data_chunk(h.manifest.transfer_id, index, payload),
@@ -1027,8 +1195,8 @@ class SenderSession:
     def _source_valid(h: TransferHandle) -> bool:
         try:
             return (
-                _identity(h.source.stat()) == h.identity
-                and _identity(os.fstat(h.stream.fileno())) == h.identity
+                file_identity(h.source.stat()) == h.identity
+                and file_identity(os.fstat(h.stream.fileno())) == h.identity
             )
         except OSError:
             return False
@@ -1073,19 +1241,30 @@ class SenderSession:
         )
 
     def _write(self) -> None:
-        try:
-            self._write_loop()
-        except OSError as exc:
-            # Source reads are checked where they happen; this is the socket.
-            LOGGER.error("send to %s:%d failed: %s", *self.destination, exc)
-            self._abort("network_error")
-        except BaseException:
-            LOGGER.exception("sender session failed")
-            self._abort("failed")
+        while True:
+            try:
+                self._write_loop()
+                return
+            except OSError as exc:
+                # Source reads are checked where they happen; this is the socket.
+                # A route or an interface can go away and come back: the files
+                # in flight end (their owners try again), and the session goes
+                # on, or one bad moment would stop this node sending for good.
+                LOGGER.error("send to %s:%d failed: %s", *self.destination, exc)
+                with self.cv:
+                    for h in list(self.live.values()):
+                        self._finish(h, "cancelled" if self._stopping() else "network_error")
+                if self.cancelled.wait(_SEND_ERROR_PAUSE_S):
+                    return
+            except BaseException:
+                LOGGER.exception("sender session failed")
+                self._abort("failed")
+                return
 
     def _abort(self, outcome: str) -> None:
         with self.cv:
             self._closed = True
+            self.failed = True  # the endpoint replaces a session that ended this way
             for h in list(self.live.values()):
                 self._finish(h, "cancelled" if self._stopping() else outcome)
 
@@ -1103,6 +1282,9 @@ class SenderSession:
             with self.cv:
                 self._tick_uplink(now)
                 for h in list(self.live.values()):
+                    if h.interrupted and not self._stopping():
+                        self._finish(h, "interrupted")
+                        continue
                     if self._stopping() or h.cancelled:
                         self._finish(h, "cancelled")
                         continue
@@ -1169,10 +1351,16 @@ class SenderSession:
                 pending = [h for h in self.live.values() if not h.primary_done.is_set()]
                 # A file with nothing left to send (e.g. empty) finishes its first
                 # pass at once, so priority can never hold it back.
+                # Otherwise highest priority first; equal priorities keep submission order.
+                # A file waiting on its own rate limit is passed over meanwhile, so
+                # a slow transfer does not leave the link idle with others queued.
                 primary = next(
                     (h for h in pending if h.cursor >= h.manifest.total_chunks), None
-                ) or max(pending, key=lambda h: h.priority, default=None)
-                # Otherwise highest priority first; equal priorities keep submission order.
+                ) or max(
+                    [h for h in pending if not self._held(h)],
+                    key=lambda h: h.priority,
+                    default=None,
+                )
                 repeating = False
                 if primary is None:
                     outage = self.uplink.repeat_due(now)
@@ -1180,6 +1368,7 @@ class SenderSession:
                         h
                         for h in self.live.values()
                         if h.manifest.total_chunks > 0
+                        and not self._held(h)
                         and (
                             (
                                 outage
@@ -1233,7 +1422,7 @@ class SenderSession:
                 ready = [
                     h
                     for h in self.live.values()
-                    if h.requests and h.feedback_active and not h.stop_repairs
+                    if h.requests and h.feedback_active and not h.stop_repairs and not self._held(h)
                 ]
                 repair = (
                     self._repair_context
@@ -1256,7 +1445,7 @@ class SenderSession:
                 use_repair = self.scheduler.choose(pbytes, rbytes)
                 selected = repair if use_repair else primary
                 if selected is None:
-                    self.cv.wait(0.01)
+                    self.cv.wait(self._idle_wait())
                     continue
                 h = selected
                 if h.started_s == 0:
@@ -1295,6 +1484,11 @@ class SenderSession:
                 with self.cv:
                     self._finish(h, "source_changed")
                 continue
+            limit = self._rate_limit(h)
+            if limit is not None and not self.sender._pacing.take(
+                limit[0], len(payload), limit[1], self._limit_burst(h)
+            ):
+                continue  # its limit after all: the next turn goes to another file
             if (
                 h.hasher is not None
                 and not use_repair
@@ -1329,7 +1523,9 @@ class SenderSession:
             )
             with self.cv:
                 if not sent:
-                    if self._stopping() or h.cancelled:
+                    if h.interrupted and not self._stopping():
+                        self._finish(h, "interrupted")
+                    elif self._stopping() or h.cancelled:
                         self._finish(h, "cancelled")
                     continue
                 h.last_activity_s = time.monotonic()

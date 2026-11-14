@@ -28,7 +28,7 @@ from typing import Any
 from .checksums import checksum_type_named
 from .config_file import load_cli_config_defaults
 from .node_control import ControlServer, default_control_socket
-from .types import DEFAULT_CHUNK_SIZE, SenderConfig
+from .types import DEFAULT_CHUNK_SIZE, DEFAULT_DSCP, SenderConfig, dscp_named
 
 DEFAULT_PORT = 9000
 DIRECTORIES = ("inbox", "outbox")
@@ -45,6 +45,13 @@ def parse_peer(value: str) -> tuple[str, int]:
     if not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise argparse.ArgumentTypeError("expected HOST or HOST:PORT")
     return host, int(port)
+
+
+def _dscp(text: str) -> int:
+    try:
+        return dscp_named(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentParser:
@@ -147,6 +154,14 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         help="Cap on file data sent to the peer, in bits per second; 0: no cap",
     )
     parser.add_argument(
+        "--dscp",
+        type=_dscp,
+        default=d.get("dscp", DEFAULT_DSCP),
+        metavar="CLASS",
+        help="DiffServ class on every packet sent: le (default; bulk, gives way "
+        "to other traffic), cs1, none, or a number from 0 to 63",
+    )
+    parser.add_argument(
         "--chunk-size",
         type=int,
         default=d.get("chunk_size", DEFAULT_CHUNK_SIZE),
@@ -168,6 +183,14 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         action=argparse.BooleanOptionalAction,
         default=d.get("auto_list", True),
         help="Fetch the peer's listing once the link is two-way",
+    )
+    parser.add_argument(
+        "--wait-for-pass",
+        action=argparse.BooleanOptionalAction,
+        default=d.get("wait_for_pass", True),
+        help="Start silent (the default): transmit nothing until `ssync pass start`, "
+        "or until its peer calls (a peer with a pass open is always answered). With "
+        "--no-wait-for-pass the node transmits whenever it has something to send",
     )
     parser.add_argument("--control-socket", type=Path, default=d.get("control_socket"))
     parser.add_argument(
@@ -260,11 +283,13 @@ def run(args: argparse.Namespace) -> int:
             outbox_open_loop_passes=args.open_loop_passes,
             outbox_pass_interval_s=args.pass_interval_s,
             auto_list=args.auto_list,
+            wait_for_pass=args.wait_for_pass,
             allow_delete=args.allow_delete,
             allow_anywhere=args.allow_anywhere,
             sender=SenderConfig(
                 chunk_size=args.chunk_size,
                 max_data_rate_bps=args.max_data_rate_bps,
+                dscp=args.dscp,
                 max_repair_rounds=args.max_repair_rounds,
                 checksum_type=checksum_type_named(args.checksum_type),
                 hash_while_sending=not args.hash_first,

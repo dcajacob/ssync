@@ -22,10 +22,12 @@ colon means "on the peer"**.
 | `ssync :a.bin :b.bin ./here/` | Get several |
 | `ssync -r :logs ./here/` | Get a directory, as `here/logs/...` (`:logs/` for its contents) |
 | `ssync --now :logs/pass-0042.bin .` | Get it ahead of everything else |
+| `ssync --bwlimit=500 big.bin :cmds/` | Send or get no faster than 500 KiB per second |
 | `ssync --remove-source :logs/old.bin .` | Take: get it, and the peer removes its copy once it has arrived |
 | `ssync :logs` | List one directory level |
 | `ssync -r :logs` | List everything beneath it |
 | `ssync --rm :logs/old.bin` | Delete on the peer |
+| `ssync pass start 600` | Open a pass: let this node transmit unasked for ten minutes (`ssync pass stop` ends it early) |
 
 ### Watching progress
 
@@ -57,6 +59,25 @@ one-way link nobody confirms, and the file ends as sent but unconfirmed, which
 counts as success.
 
 Because `-h` is the size option, help is `ssync --help`.
+
+### Limiting the rate
+
+`--bwlimit=RATE` holds the files of one command to a rate, as in rsync. A bare
+number is in KiB per second; a suffix names the unit instead, so `--bwlimit=1.5m`
+is 1.5 MiB per second. `0` means no limit.
+
+```bash
+ssync --bwlimit=500 big.bin :cmds/        # sending: this node holds back
+ssync --bwlimit=1.5m -r :logs ./here/     # getting: the peer holds back
+```
+
+The limit covers all the files the command moves, together, and counts file
+data only. It can lower the rate but not raise it: the sending node's own cap
+(`max_data_rate_bps`) still applies. While a limited file waits for its next
+packet, other files on that node go ahead, repairs included, so a slow transfer
+does not leave the link idle. The lowest limit is 1 kbit/s. A get for a file
+the peer is already sending does not change that transfer's rate, and a peer
+running an older ssync ignores the limit on a get and sends at its own rate.
 
 ### Choosing files, and trying it first
 
@@ -139,6 +160,7 @@ ssync:/logs> quit
 | `take PATH [--now]` | Fetch a file; the peer removes it once it has arrived |
 | `put FILE [NAME] [--now]` | Send a local file |
 | `rm PATH` | Delete a file on the peer |
+| `pass start [SECONDS]`, `pass stop` | Let this node transmit unasked, or stop it; see [staying silent between passes](nodes.md#staying-silent-between-passes) |
 | `queue [--local]` | Files the peer is sending, or this node is sending |
 | `cancel PATH [--local]` | Stop a file in flight; the receiver drops what it had |
 | `status` | The node, its link and its transfers |

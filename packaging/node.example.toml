@@ -17,6 +17,10 @@ allow_browse = true      # list the outbox and get files from it
 allow_delete = true      # also delete and take those files
 allow_anywhere = false   # absolute paths anywhere; both nodes must allow it
 
+# Stay silent until a pass is opened (`ssync pass start`) or the peer calls.
+# false transmits whenever there is something to send.
+wait_for_pass = true
+
 # Pace DATA to the link; 0 sends as fast as the host can.
 max_data_rate_bps = 0
 # Fit the link MTU: 1200 for 1500-byte paths, 8940 for 9000-byte jumbo frames.

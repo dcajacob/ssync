@@ -410,6 +410,28 @@ def test_idle_credit_is_limited_to_one_chunk(monkeypatch: pytest.MonkeyPatch) ->
     assert now[0] == pytest.approx(110.2)
 
 
+def test_a_budget_can_be_asked_about_without_drawing_on_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssync.space_sync.pacing import DataPacing
+
+    pacing = DataPacing()
+    now = [10.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    never = lambda: False  # noqa: E731
+    assert not pacing.ready("key", 100, 8000, 100)  # a new budget starts empty
+    now[0] += 0.1  # one chunk's worth of time at this rate
+    assert pacing.ready("key", 100, 8000, 100)
+    assert pacing.ready("key", 100, 8000, 100)  # asking took nothing
+    assert pacing.wait("key", 100, 8000, 100, stop_requested=never)
+    assert not pacing.ready("key", 100, 8000, 100)  # spent: 0.1 s until the next chunk
+    now[0] += 0.1
+    assert pacing.ready("key", 100, 8000, 100)
+    assert pacing.ready("other", 100, 0, 100)  # no rate: always ready, no budget kept
+    pacing.forget("key")
+    assert not pacing._budgets
+
+
 def test_late_wakeups_do_not_lower_the_rate(monkeypatch: pytest.MonkeyPatch) -> None:
     sender = SpaceSyncSender(
         SenderConfig(streaming_repairs=False, chunk_size=100, max_data_rate_bps=8000)

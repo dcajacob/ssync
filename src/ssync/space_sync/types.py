@@ -13,6 +13,27 @@ MAX_TLV_TOTAL_SIZE = 65535
 MAX_FILE_NAME_BYTES = 4096
 MAX_RANGES_PER_FRAME = 2048
 DEFAULT_CHUNK_SIZE = 1200
+# The DiffServ code point on every packet a node sends. LE, "lower effort"
+# (RFC 8622), is the class for bulk traffic that should give way to anything
+# else: a queue that honours it lets an interactive session through at once,
+# and one that does not treats it as ordinary traffic.
+DSCP_NAMES = {"le": 1, "cs1": 8, "none": 0}
+DEFAULT_DSCP = DSCP_NAMES["le"]
+
+
+def dscp_named(value: object) -> int:
+    """A code point from its name (le, cs1, none) or its number, 0 to 63."""
+    number = -1
+    if isinstance(value, str):
+        name = value.strip().lower()
+        number = DSCP_NAMES.get(name, int(name) if name.isdecimal() else -1)
+    elif isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    if not 0 <= number <= 63:
+        raise ValueError(f"dscp must be one of {', '.join(DSCP_NAMES)} or a number from 0 to 63")
+    return number
+
+
 DEFAULT_MANIFEST_REPEATS = 3
 DEFAULT_METADATA_REPEATS = DEFAULT_MANIFEST_REPEATS
 DEFAULT_SOCKET_TIMEOUT = 0.5
@@ -34,6 +55,9 @@ class NodeCapability(IntFlag):
     FEEDBACK = 0x02  # sends repair and completion STATUS for files it receives
     SENDS = 0x04  # sends files
     SERVES_REQUESTS = 0x08  # answers LIST and GET
+    # Transmitting on its own account, not merely answering: a silent node
+    # wakes for a peer that is calling, and not for one that only answers it.
+    CALLING = 0x10
 
 
 class TransferState(IntEnum):
@@ -74,6 +98,10 @@ class RequestField(IntEnum):
     PATTERN = 4
     SAVE_AS = 5
     TRANSFER_ID = 6
+    # GET and TAKE: send the file no faster than this. Eight bytes of bits per
+    # second, then an optional label of up to 16 bytes; requests carrying the
+    # same label share the limit. A node that does not know the field ignores it.
+    RATE_LIMIT = 7
 
 
 class ResultCode(IntEnum):
@@ -144,6 +172,10 @@ class SenderConfig:
     drop_every_nth_data: int = 0
     drop_rate: float = 0.0
     max_data_rate_bps: int = 0
+    # None: sized from max_data_rate_bps, about 20 ms of data and at most 4 MB
+    # (no cap: 4 MB), and never below the kernel default. 0: the kernel default.
+    socket_sndbuf_bytes: int | None = None
+    dscp: int = DEFAULT_DSCP
     midstream_repair_max_rounds_per_poll: int = 1
     midstream_repair_max_chunks_per_poll: int = 512
     repair_duplicate_suppression_s: float = 1.0
@@ -209,6 +241,9 @@ class ReceiverConfig:
     leading_hole_max_repair_chunks_per_request: int = 2048
     transfer_inactivity_timeout_s: float = 10.0
     socket_rcvbuf_bytes: int = 8 * 1024 * 1024
+    # For a receiver with a socket of its own; a node marks its one socket from
+    # the sender's setting.
+    dscp: int = DEFAULT_DSCP
     journal_flush_interval_s: float = 0.5
     repair_request_cooldown_s: float = 0.2
     repair_request_inflight_timeout_s: float = 1.5

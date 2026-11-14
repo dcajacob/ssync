@@ -226,7 +226,18 @@ def test_a_taken_file_is_removed_only_when_confirmed_and_unchanged(
     version = os.lstat(source)
     if case == "changed":
         source.write_bytes(b"written again while it was being sent")
-    handle = SimpleNamespace(wait=lambda: SimpleNamespace(completed=case != "unconfirmed"))
+    over = threading.Event()
+    over.set()
+
+    def ended(completed: bool, **more: object) -> SimpleNamespace:
+        result = SimpleNamespace(completed=completed)
+        return SimpleNamespace(done=over, carried=False, wait=lambda: result, **more)
+
+    handle = ended(case != "unconfirmed")
+    if case == "confirmed":
+        # Cut short by silence, then carried on: the attempt that finished it counts.
+        handle = ended(False, successor=handle)
+        handle.carried, handle.resumed = True, over
     RequestServer._remove_once_confirmed(handle, source, version)
     assert source.exists() == (case != "confirmed")
 
@@ -457,3 +468,50 @@ def _check_listing_dropped_at_restart(ground: Endpoint, tmp_path: Path) -> None:
     finally:
         asking.join(10)
     assert len(outcome) == 1
+
+
+def test_a_take_never_removes_a_file_other_than_the_one_sent(tmp_path: Path) -> None:
+    # Two files asked for under one name. The second request must not join the
+    # first one's transfer: confirming the first would then remove the second,
+    # which was never sent.
+    export = tmp_path / "export"
+    export.mkdir()
+    (export / "first.bin").write_bytes(os.urandom(6000))
+    (export / "second.bin").write_bytes(os.urandom(6000))
+    second = (export / "second.bin").read_bytes()
+    craft = make_node(tmp_path / "craft-in", export=export, max_data_rate_bps=16_000)
+    craft.allow_delete = True
+    with craft, make_node(tmp_path / "ground-in") as ground:
+        craft.set_peer("127.0.0.1", ground.bind_port)
+        ground.set_peer("127.0.0.1", craft.bind_port)
+        ground.requests.take("first.bin", save_as="log.bin")
+        session = craft.session_for(("127.0.0.1", ground.bind_port))
+        wait_for(lambda: session.find_live("log.bin") is not None)
+        in_flight = session.find_live("log.bin")
+        # Asking again for the file that is going joins it, and changes nothing.
+        ground.requests.take("first.bin", save_as="log.bin")
+        assert session.find_live("log.bin") is in_flight
+        # The other file is told "not yet" until the name is free, then sent.
+        ground.requests.take("second.bin", save_as="log.bin")
+        assert not (export / "first.bin").exists()  # the first was confirmed and taken
+        assert (export / "second.bin").read_bytes() == second  # not removed with it
+        wait_for(lambda: not (export / "second.bin").exists(), timeout=30)
+    # What arrived last is the second file itself: it was sent, not just removed.
+    assert received(ground, "log.bin").read_bytes() == second
+
+
+def test_a_transfer_is_joined_only_by_a_request_for_the_same_file(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from ssync.space_sync.node_requests import _is_sending
+    from ssync.space_sync.sender_session import file_identity
+
+    one, other = tmp_path / "one.bin", tmp_path / "other.bin"
+    one.write_bytes(b"one")
+    other.write_bytes(b"other")
+    sending = SimpleNamespace(source=one.resolve(), identity=file_identity(one.stat()))
+    assert _is_sending(sending, one)
+    assert not _is_sending(sending, other)
+    one.write_bytes(b"written again since")  # no longer the version being sent
+    assert not _is_sending(sending, one)
+    assert not _is_sending(sending, tmp_path / "gone.bin")

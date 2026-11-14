@@ -30,6 +30,13 @@ ssyncd --peer ground.example      # on the spacecraft
 ssyncd --peer craft.example       # on the ground
 ```
 
+A node starts silent. It transmits once a pass is opened on it, or once its
+peer opens one and calls:
+
+```bash
+ssync pass start 600              # on the ground, as the pass begins
+```
+
 Each node keeps two directories under `~/ssync`:
 
 | Directory | What happens to it |
@@ -74,9 +81,11 @@ ssyncd --peer 127.0.0.1:9001 --bind-host 127.0.0.1 --bind-port 9000 --root ./cra
 ssyncd --peer 127.0.0.1:9000 --bind-host 127.0.0.1 --bind-port 9001 --root ./ground
 ```
 
-Then, in a third:
+Then, in a third, open a pass on the ground node (the other wakes when it hears
+it) and put a file in the spacecraft's outbox:
 
 ```bash
+ssync --port 9001 pass start
 head -c 2000000 /dev/urandom > craft/outbox/pass-001.bin
 sleep 5
 cmp craft/outbox/pass-001.bin ground/inbox/pass-001.bin && echo delivered
@@ -105,7 +114,7 @@ No sudo is needed on most hosts. See [the local link lab](docs/local-lab.md).
 | [Transfer outcomes](docs/outcomes.md) | What each outcome means |
 | [Recovery and limits](docs/recovery.md) | Restart behaviour, quotas, clearing |
 | [Configuration](docs/configuration.md) | Every setting and its default |
-| [Deployment](docs/deployment.md) | Running as a service |
+| [Deployment](docs/deployment.md) | Running as a service; sharing the link with SSH and other traffic |
 | [Protocol specification](docs/draft-space-sync-transport-00.md) | The version 2 wire format |
 | [Development](docs/development.md) | Running the checks, troubleshooting |
 

@@ -10,6 +10,11 @@ ssyncd --peer ground.example
 
 That is a complete setup. The peer's port defaults to 9000.
 
+A node starts silent. It transmits once a pass is opened on it (`ssync pass
+start`) or once its peer opens one and calls, so on a link where one end calls
+first, only that end needs the command. See
+[staying silent between passes](#staying-silent-between-passes).
+
 ## The two directories
 
 With nothing else configured, a node keeps two directories under its root
@@ -71,8 +76,9 @@ fetches its peer's file listing automatically.
   offered again, so files sent while nobody was listening are not lost.
 - **Confirmed files:** sent again only when they change.
 - **Incomplete or interrupted files:** retried under the same transfer ID, so
-  the peer keeps what it has. While the peer is answering, a retry sends only
-  what it asks for.
+  the peer keeps what it has. A file stopped during its first pass, by the node
+  stopping or falling silent, carries on from where it stopped. One whose first
+  pass was over sends only what the peer asks for, while the peer is answering.
 - **Long outages:** a node keeps repairing a file for as long as the peer asks
   for chunks (`--max-repair-rounds`, default 0: no limit).
 - **Peer goes quiet:** a file that has never been sent goes ahead of repeat
@@ -81,12 +87,78 @@ fetches its peer's file listing automatically.
   two seconds. Names starting with a dot are never sent, so a writer can use a
   dot-name and rename when done.
 
+## Staying silent between passes
+
+A node starts silent: it sends nothing at all, not even beacons, until one of
+two things happens.
+
+- **A pass is opened by command.** The node then transmits unasked: it beacons,
+  and sends its outbox whether or not anyone answers. Whatever knows the pass
+  schedule runs the command:
+
+  ```bash
+  ssync pass start 600     # transmit for the next ten minutes
+  ssync pass stop          # or stop now, before the time is up
+  ssync pass               # show the state, changing nothing
+  ```
+
+  Give `pass start` a length where you can: the pass then ends by itself, so a
+  scheduler that fails cannot leave the node transmitting. Without one it lasts
+  until `pass stop`.
+
+- **The peer calls.** A node always answers a peer that has a pass open, with
+  or without a pass of its own: the peer's beacon wakes it, and it then behaves
+  as usual (confirming what it receives, answering requests, sending its
+  outbox) until 30 seconds after the last such beacon. So when one end opens a
+  pass, the other needs no command.
+
+Two nodes that are both waiting never start by themselves: one of them has to
+be given `ssync pass start`. When that pass stops, the node that opened it
+falls silent at once and the other within 30 seconds. A node that is only
+answering does not count as calling, so the two do not keep each other awake.
+
+A silent node still listens, and still receives files sent to it blind.
+
+When a node falls silent with a file half sent, the file is not cancelled. The
+peer is told nothing and keeps what it holds, and the file goes again when the
+node next transmits, under the same transfer ID and from where it stopped. So a
+file that needs more link time than one pass gets through over several. This
+holds for outbox files, for files sent with `ssync FILE :DIR/`, and for files
+the peer is fetching; `ssync --progress` shows such a file as waiting for the
+node to transmit again. A listing cut short is simply asked for again.
+
+Commands that need the peer (`ssync FILE :DIR/`, a get, a listing) are refused
+while the node is silent.
+
+### Turning it off
+
+`--no-wait-for-pass` (`wait_for_pass = false`) makes a node transmit whenever
+it has something to send, beaconing from the moment it starts. That suits a
+bench test or a link that is always up. To keep such a node quiet between
+contacts, stop and start `ssyncd` itself: the outbox queue, and how far each
+outbox file had got, are kept across a restart. Two things are not: a file sent
+with `ssync FILE :DIR/`, and anything at all on a node run with `--no-inbox`,
+whose state lives beside the inbox.
+
+`ssync pass start` and `pass stop` work on any node; the option only decides
+how the node starts, and a restart returns it to that state. A pass given a
+length lasts at most a day.
+
+```{note}
+"Pass" here is a contact with the peer. `--open-loop-passes` is something
+else: how many times a file is sent when nobody confirms it.
+```
+
+With no authentication, anything that can send a beacon from the peer's
+address wakes a silent node, as it can already do everything else the peer may.
+A peer running a version of ssync from before this feature never wakes one.
+
 ## Link settings
 
 | Option | Default | Effect |
 |---|---|---|
 | `--max-data-rate-bps N` | 0 (no cap) | Cap on file data sent to the peer, counting repairs. Set it for a real link. |
-| `--chunk-size N` | 1200 | File bytes per packet. The packet must fit the path MTU. |
+| `--chunk-size N` | 1200 | File bytes per packet. The packet must fit the path MTU. ssync's cost is mostly per packet, so on a fast link a larger MTU and chunk raise the ceiling; see [how fast ssync itself can go](local-lab.md#how-fast-ssync-itself-can-go). |
 | `--checksum-type` | `sha256` | `crc32` is cheaper; `none` trusts the link's own integrity |
 | `--hash-first` | off | Hash before sending instead of while sending: the first byte waits, but a peer that already has the file confirms it before any data moves |
 

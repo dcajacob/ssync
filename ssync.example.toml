@@ -27,6 +27,10 @@ peer = "192.0.2.10"
 
 # Pace file data to the link, in bits per second; 0 sends as fast as possible.
 # max_data_rate_bps = 0
+# DiffServ class on every packet sent. "le" marks it as bulk, so a queue that
+# honours the mark lets an interactive session through first; "none" leaves
+# packets unmarked.
+# dscp = "le"                  # or "cs1", "none", or a number from 0 to 63
 # File bytes per packet; 1200 fits a 1500-byte MTU.
 # chunk_size = 1200
 # checksum_type = "sha256"     # or "crc32", "none"
@@ -40,6 +44,9 @@ peer = "192.0.2.10"
 # max_repair_rounds = 0
 
 # auto_list = true             # fetch the peer's listing when the link is two-way
+# Start silent, and transmit only during a pass (`ssync pass start`) or while
+# the peer is calling. false transmits whenever there is something to send.
+# wait_for_pass = true
 # control_group = "ssync"      # let this group use the `ssync` client
 
 # `ssync monitor`.

@@ -17,7 +17,8 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .node_requests import RequestRefused
+from .node_requests import MIN_RATE_LIMIT_BPS, RequestRefused
+from .sender_session import latest
 from .storage import payload_parts, unix_socket_path_problem
 from .types import MetadataType
 
@@ -64,6 +65,21 @@ def _group_id(name: str) -> int:
         return grp.getgrnam(name).gr_gid
     except KeyError:
         raise ValueError(f"no group named {name!r}") from None
+
+
+# Operations that need to send something to the peer.
+_TRANSMITS = frozenset({"ls", "get", "take", "rm", "cancel", "queue", "push"})
+
+
+def _rate_limit(request: dict[str, Any]) -> tuple[int, bytes]:
+    """A client's limit on its own transfers: (bits per second, shared label)."""
+    rate = int(request.get("max_rate_bps") or 0)
+    group = bytes.fromhex(str(request.get("rate_group") or ""))
+    if rate < 0 or len(group) > 16:
+        raise ValueError("a rate limit cannot be negative, and its label is at most 16 bytes")
+    if 0 < rate < MIN_RATE_LIMIT_BPS:
+        raise ValueError(f"a rate limit is at least {MIN_RATE_LIMIT_BPS} bit/s; 0 is no limit")
+    return rate, group
 
 
 def call(path: Path, request: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
@@ -191,6 +207,25 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         node = self.node
         requests = node.endpoint.requests
         op = request.get("op")
+        if op == "pass":
+            action = str(request.get("action") or "")
+            if action == "start":
+                seconds = request.get("seconds")
+                node.start_pass(float(seconds) if seconds is not None else None)
+            elif action in {"stop", "end"}:
+                node.end_pass()
+            elif action:
+                raise ValueError("pass takes start or stop")
+            return {"status": node.status()}
+        needs_peer = (
+            op in _TRANSMITS
+            and not request.get("local")
+            and not (op == "ls" and request.get("cached"))
+        )
+        if needs_peer and node.endpoint.quiet:
+            raise ValueError(
+                "this node is silent: open a pass (ssync pass start) or wait for the peer to call"
+            )
         if op == "status":
             return {"status": node.status()}
         if op == "ls":
@@ -218,7 +253,14 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
                 else set()
             )
             ask = requests.take if op == "take" else requests.get
-            ask(path, now=bool(request.get("now", False)), save_as=save_as)
+            max_rate_bps, rate_group = _rate_limit(request)
+            ask(
+                path,
+                now=bool(request.get("now", False)),
+                save_as=save_as,
+                max_rate_bps=max_rate_bps,
+                rate_group=rate_group,
+            )
             with self._marks_lock:
                 self._marks[landing] = before
                 while len(self._marks) > 256:
@@ -247,13 +289,19 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
                 handle = self._pushed.get(str(request["transfer_id"]))
             if handle is None:
                 raise ValueError("no such transfer was sent through this node's control socket")
+            handle = latest(handle)
             manifest = handle.manifest
             result = handle.result if handle.done.is_set() else None
+            # Cut short by silence and due to go again: not over, only waiting.
+            waiting = handle.carried and not handle.resumed.is_set()
+            if waiting:
+                result = None
             return {
                 "size": manifest.file_size,
                 "bytes": min(handle.cursor * manifest.chunk_size, manifest.file_size),
                 "first_pass_done": handle.primary_done.is_set(),
                 "repaired_chunks": handle.repaired_chunks,
+                "waiting": waiting,
                 "done": result is not None,
                 "outcome": result.outcome if result is not None else None,
                 "reason": result.reason if result is not None else "",
@@ -289,8 +337,14 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
                 # It arrives in a holding directory and the peer moves it into place.
                 metadata[int(MetadataType.DESTINATION)] = destination.encode("utf-8")
                 remote = f".anywhere-{uuid.uuid4().hex[:12]}/{source.name}"
+            max_rate_bps, rate_group = _rate_limit(request)
             handle = node.session().submit(
-                source, remote_name=remote, priority=priority, metadata=metadata or None
+                source,
+                remote_name=remote,
+                priority=priority,
+                metadata=metadata or None,
+                max_rate_bps=max_rate_bps,
+                rate_group=rate_group,
             )
             transfer_id = handle.manifest.transfer_id.hex()
             with self._marks_lock:

@@ -452,6 +452,33 @@ specified with `--output-dir`. Existing directories are rejected. Files include:
 This is a protocol/recovery lab, not evidence of radio or flight qualification.
 Repeat trials and retain actual qdisc conditions alongside any performance result.
 
+## How fast ssync itself can go
+
+The lab runs both ends on one machine, so with the link opened up it measures
+ssync and not a network. `--mtu` sets the simulated link's MTU, and
+`--chunk-size` may then be as large as fits it (MTU minus 60 bytes):
+
+```bash
+ssync lab --headless --size-mib 1024 --down-netem "rate 10gbit" --up-netem "rate 10gbit" \
+  --mtu 9000 --chunk-size 8940
+```
+
+ssync's cost is mostly per packet, so the chunk size sets its ceiling. One
+1 GiB file on one laptop (16 cores, Python 3.13), verified each time:
+
+| MTU | Chunk | 1 Gbit/s link | 10 Gbit/s link |
+|---:|---:|---|---|
+| 1500 | 1200 | 616 Mbit/s, 8.9 % repaired | 647 Mbit/s |
+| 1500 | 1440 | 690 Mbit/s, 10.9 % repaired | |
+| 9000 | 8940 | 823 Mbit/s, 13.1 % repaired | 2.6 Gbit/s, 3.3 % repaired |
+| 32000 | 31940 | 956 Mbit/s | 3.7 Gbit/s, 4.5 % repaired |
+| 65535 | 65475 | 955 Mbit/s | 4.8 Gbit/s, 6.2 % repaired |
+
+At Ethernet's packet size the limit is about 70,000 packets a second, some
+650 Mbit/s, whatever the link offers. A link that carries larger packets
+lifts it in proportion until hashing and copying take over. These are single
+runs on one machine: expect other figures elsewhere, and measure your own.
+
 ## Repeat on two laptops
 
 Install the same reviewed ssync revision on both computers, on a private
@@ -463,14 +490,14 @@ On laptop A:
 
 ```bash
 ssyncd --peer LAPTOP_B_IP --bind-host LAPTOP_A_IP --root ./laptop-test \
-  --chunk-size 1200 --max-data-rate-bps 4000000
+  --chunk-size 1200 --max-data-rate-bps 4000000 --no-wait-for-pass
 ```
 
 On laptop B:
 
 ```bash
 ssyncd --peer LAPTOP_A_IP --bind-host LAPTOP_B_IP --root ./laptop-test \
-  --chunk-size 1200 --max-data-rate-bps 4000000
+  --chunk-size 1200 --max-data-rate-bps 4000000 --no-wait-for-pass
 ```
 
 On laptop A, send the same source bytes as a local trial by putting them in the

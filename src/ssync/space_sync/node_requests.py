@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .frames import Request, TransferStatus, encode_request, encode_request_result
+from .sender_session import file_identity, settled
 from .storage import payload_parts
 from .types import (
     TRANSFER_ID_SIZE,
@@ -201,12 +202,16 @@ class RequestClient:
         *,
         now: bool = False,
         save_as: str | None = None,
+        max_rate_bps: int = 0,
+        rate_group: bytes = b"",
         timeout: float = 10.0,
     ) -> None:
         """Ask for a file; it arrives later as an ordinary incoming file."""
         fields = {int(RequestField.PATH): path.encode("utf-8")}
         if save_as:
             fields[int(RequestField.SAVE_AS)] = save_as.encode("utf-8")
+        if max_rate_bps > 0:
+            fields[int(RequestField.RATE_LIMIT)] = encode_rate_limit(max_rate_bps, rate_group)
         flags = int(RequestFlag.NOW) if now else 0
         self.ask(RequestOp.GET, fields, flags=flags, timeout=timeout)
 
@@ -216,12 +221,16 @@ class RequestClient:
         *,
         now: bool = False,
         save_as: str | None = None,
+        max_rate_bps: int = 0,
+        rate_group: bytes = b"",
         timeout: float = 10.0,
     ) -> None:
         """Ask for a file that the peer removes once this node has confirmed it."""
         fields = {int(RequestField.PATH): path.encode("utf-8")}
         if save_as:
             fields[int(RequestField.SAVE_AS)] = save_as.encode("utf-8")
+        if max_rate_bps > 0:
+            fields[int(RequestField.RATE_LIMIT)] = encode_rate_limit(max_rate_bps, rate_group)
         flags = int(RequestFlag.NOW) if now else 0
         self.ask(RequestOp.TAKE, fields, flags=flags, timeout=timeout)
 
@@ -295,10 +304,11 @@ class RequestServer:
             result, work = self._admit(op, request, addr)
         except (ValueError, UnicodeDecodeError):
             result, work = ResultCode.BAD_REQUEST, None
-        with self._lock:
-            self._served[request.token] = result
-            while len(self._served) > _SERVED_TOKEN_LIMIT:
-                self._served.popitem(last=False)
+        if result != ResultCode.BUSY:  # "not yet": the requester asks again, and may then succeed
+            with self._lock:
+                self._served[request.token] = result
+                while len(self._served) > _SERVED_TOKEN_LIMIT:
+                    self._served.popitem(last=False)
         self._answer(request.token, result, addr)
         if work is not None:
             self._work.submit(self._run, op, work)
@@ -363,10 +373,30 @@ class RequestServer:
         )
         if source.stat().st_size > self.endpoint.sender.config.max_live_bytes:
             return ResultCode.TOO_LARGE, None
+        session = self.endpoint.session_if_open(addr)
+        in_flight = session.find_live(remote) if session is not None else None
+        if in_flight is not None and not _is_sending(in_flight, source):
+            # Another file is going out under that name. Joining it would hand
+            # the requester the wrong file, and a take would then remove this
+            # one unsent. Not yet: the requester asks again once the name is free.
+            return ResultCode.BUSY, None
         now = bool(request.flags & RequestFlag.NOW)
         take = op == RequestOp.TAKE
+        try:
+            max_rate_bps, rate_group = decode_rate_limit(
+                request.fields.get(int(RequestField.RATE_LIMIT), b"")
+            )
+        except ValueError:
+            return ResultCode.BAD_REQUEST, None
         return ResultCode.ACCEPTED, lambda: self._send_file(
-            request.token, addr, source, remote, now, take=take
+            request.token,
+            addr,
+            source,
+            remote,
+            now,
+            take=take,
+            max_rate_bps=max_rate_bps,
+            rate_group=rate_group,
         )
 
     def _export_path(self, relative: str, *, directory: bool) -> Path | None:
@@ -502,11 +532,15 @@ class RequestServer:
         now: bool,
         *,
         take: bool = False,
+        max_rate_bps: int = 0,
+        rate_group: bytes = b"",
     ) -> None:
         session = self.endpoint.session_for(addr)
         priority = next(self._now_priority) if now else 0
         version = os.lstat(source)
         live = session.find_live(remote)
+        if live is not None and not _is_sending(live, source):
+            live = None  # another file took the name meanwhile: this one waits its turn
         if live is not None:
             if now:
                 session.prioritize(live, priority)  # already going: just move it up
@@ -516,6 +550,8 @@ class RequestServer:
                 remote_name=remote,
                 metadata={int(MetadataType.IN_REPLY_TO): token},
                 priority=priority,
+                max_rate_bps=max_rate_bps,
+                rate_group=rate_group,
             )
         if take:
             threading.Thread(
@@ -528,7 +564,7 @@ class RequestServer:
     @staticmethod
     def _remove_once_confirmed(handle: Any, source: Path, version: os.stat_result) -> None:
         """A taken file goes only after the requester has verified its copy."""
-        if not handle.wait().completed:
+        if not settled(handle).wait().completed:
             LOGGER.info("take of %s not confirmed; the file stays", source)
             return
         try:
@@ -567,6 +603,38 @@ class RequestServer:
 
 def _now(request: Request) -> bool:
     return bool(request.flags & RequestFlag.NOW)
+
+
+def _is_sending(handle: Any, source: Path) -> bool:
+    """Whether a transfer in flight is this very file, as it is now."""
+    try:
+        return bool(
+            handle.source == source.resolve() and handle.identity == file_identity(source.stat())
+        )
+    except OSError:
+        return False
+
+
+_RATE_GROUP_MAX = 16
+# The slowest a transfer can be told to go: below this a limit is a stall.
+MIN_RATE_LIMIT_BPS = 1000
+
+
+def encode_rate_limit(max_rate_bps: int, group: bytes = b"") -> bytes:
+    """A RATE_LIMIT field: bits per second, then the label of those sharing it."""
+    if max_rate_bps <= 0 or len(group) > _RATE_GROUP_MAX:
+        raise ValueError("a rate limit is positive and its label at most 16 bytes")
+    return max_rate_bps.to_bytes(8, "big") + group
+
+
+def decode_rate_limit(value: bytes) -> tuple[int, bytes]:
+    """(bits per second, label) from a RATE_LIMIT field; (0, b"") when absent."""
+    if not value:
+        return 0, b""
+    if len(value) < 8 or len(value) > 8 + _RATE_GROUP_MAX or not any(value[:8]):
+        raise ValueError("malformed rate limit")
+    # A limit too low to be meant is held to the floor, not obeyed to the bit.
+    return max(MIN_RATE_LIMIT_BPS, int.from_bytes(value[:8], "big")), value[8:]
 
 
 def _text(request: Request, field_tag: RequestField) -> str:
