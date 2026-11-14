@@ -365,3 +365,68 @@ def test_absolute_paths_need_the_permission_on_both_nodes(
     assert secret.read_bytes() == b"secret" and not (here / "secret.txt").exists()
     assert not (tmp_path / "placed.bin").exists()
     assert not any(p.name.startswith(".anywhere") for p in (link.craft / "inbox").iterdir())
+
+
+def test_sizes_are_exact_unless_human_readable(
+    link: Link, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert link.run("-r", ":logs") == 0
+    assert "          3,000  logs/a.bin" in capsys.readouterr().out
+    assert link.run("-h", "-r", ":logs") == 0
+    assert "2.9 KB  logs/a.bin" in capsys.readouterr().out
+    # -h is the size option, as in rsync; help is --help.
+    with pytest.raises(SystemExit) as stopped:
+        link.run("--help")
+    assert stopped.value.code == 0
+    assert "--human-readable" in capsys.readouterr().out
+
+
+def test_progress_follows_a_sent_file_to_its_outcome(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "up.bin"
+    source.write_bytes(os.urandom(40_000))
+    assert link.run("--progress", "--stats", str(source), ":cmds/") == 0
+    out = capsys.readouterr().out
+    # Not a terminal: one closing meter line per file, with the time it took.
+    assert f"{source} -> :cmds/up.bin" in out
+    assert "         40,000 100%" in out and "kB/s" in out and "0:00:0" in out
+    assert "Number of files transferred: 1" in out
+    assert "Total transferred file size: 40,000 bytes" in out
+    # It waited: the file is already there, verified.
+    assert (link.craft / "inbox/cmds/up.bin").read_bytes() == source.read_bytes()
+    assert link.run("-P", "-h", str(source), ":cmds/again.bin") == 0
+    assert "39.1 KB 100%" in capsys.readouterr().out
+
+
+def test_wait_follows_a_sent_file_without_a_meter(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "up.bin"
+    source.write_bytes(b"uplink")
+    assert link.run("--wait", "-q", str(source), ":plain.bin") == 0
+    assert capsys.readouterr().out == ""  # quiet: nothing but errors
+    assert (link.craft / "inbox/plain.bin").read_bytes() == b"uplink"
+
+
+def test_progress_follows_a_fetched_file(
+    link: Link, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert link.run("--progress", "-v", ":logs/a.bin", str(tmp_path / "got.bin")) == 0
+    out = capsys.readouterr().out
+    assert f":logs/a.bin -> {tmp_path / 'got.bin'}" in out
+    assert "          3,000 100%" in out and "arriving in" in out
+    assert (tmp_path / "got.bin").stat().st_size == 3000
+
+
+def test_a_meter_shows_bytes_percent_rate_and_time_left() -> None:
+    from ssync.space_sync.client_cli import Output, duration_text
+
+    assert duration_text(3725) == "1:02:05"
+    out = Output(progress=True)
+    half = out._meter_text(500_000, 1_000_000, time.monotonic() - 2.0, "")
+    assert half.split() == ["500,000", "50%", "250.00kB/s", "0:00:02"]
+    human = Output(progress=True, human=True)
+    done = human._meter_text(1_000_000, 1_000_000, time.monotonic() - 4.0, "", finished=True)
+    assert done.split()[:3] == ["976.6", "KB", "100%"] and done.endswith("0:00:04")
+    assert "confirming" in out._meter_text(10, 10, time.monotonic() - 1.0, "confirming")

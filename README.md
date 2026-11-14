@@ -50,6 +50,7 @@ ssync command.bin :cmds/                 # send a file
 ssync --remove-source :logs/old.bin .    # take: get it, the peer then removes it
 ssync --rm :logs/old.bin                 # delete on the peer
 ssync -n -r --exclude '*.tmp' ./d :up/   # dry run of a filtered directory send
+ssync -hP big.bin :up/                   # with a progress meter, as in rsync
 ssync                                    # an interactive prompt: ls, cd, get, put, ...
 ```
 

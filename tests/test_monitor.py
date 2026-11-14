@@ -1530,7 +1530,7 @@ def test_finished_list_keeps_one_row_per_transfer_newest_first() -> None:
     finished: deque[FinishedTransfer] = deque(maxlen=2)
 
     def record(**fields: object) -> None:
-        entry = _finished_transfer_from_event(_terminal_event(**fields))
+        entry = _finished_transfer_from_event(_terminal_event(**fields))  # type: ignore[arg-type]
         assert entry is not None
         _record_finished_transfer(finished, entry)
 

@@ -135,6 +135,8 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
         # Per landing path: transfers already complete when it was asked for.
         self._marks: dict[str, set[str]] = {}
         self._marks_lock = threading.Lock()
+        # Files pushed through this socket, so a client can follow them to the end.
+        self._pushed: dict[str, Any] = {}
         gid = _group_id(group) if group else None
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         owner = path.parent.stat().st_uid
@@ -229,8 +231,33 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
             receiver = node.endpoint.receiver
             for info in receiver.completed_transfers if receiver is not None else []:
                 if info.file_name == landing and info.transfer_id_hex not in before:
-                    return {"arrived": True, "verified": info.completed}
-            return {"arrived": False}
+                    answer: dict[str, Any] = {"arrived": True, "verified": info.completed}
+                    try:
+                        assert receiver is not None
+                        answer["size"] = (receiver.config.output_dir / landing).stat().st_size
+                    except OSError:
+                        pass
+                    return answer
+            progress = receiver.transfer_progress(landing) if receiver is not None else None
+            if progress is None:
+                return {"arrived": False}
+            return {"arrived": False, "bytes": progress[0], "size": progress[1]}
+        if op == "progress":
+            with self._marks_lock:
+                handle = self._pushed.get(str(request["transfer_id"]))
+            if handle is None:
+                raise ValueError("no such transfer was sent through this node's control socket")
+            manifest = handle.manifest
+            result = handle.result if handle.done.is_set() else None
+            return {
+                "size": manifest.file_size,
+                "bytes": min(handle.cursor * manifest.chunk_size, manifest.file_size),
+                "first_pass_done": handle.primary_done.is_set(),
+                "repaired_chunks": handle.repaired_chunks,
+                "done": result is not None,
+                "outcome": result.outcome if result is not None else None,
+                "reason": result.reason if result is not None else "",
+            }
         if op == "rm":
             self._check_anywhere(str(request["path"]))
             requests.delete(str(request["path"]))
@@ -265,5 +292,10 @@ class ControlServer(socketserver.ThreadingUnixStreamServer):
             handle = node.session().submit(
                 source, remote_name=remote, priority=priority, metadata=metadata or None
             )
-            return {"transfer_id": handle.manifest.transfer_id.hex()}
+            transfer_id = handle.manifest.transfer_id.hex()
+            with self._marks_lock:
+                self._pushed[transfer_id] = handle
+                while len(self._pushed) > 256:
+                    self._pushed.pop(next(iter(self._pushed)))
+            return {"transfer_id": transfer_id}
         raise ValueError(f"unknown operation {op!r}")

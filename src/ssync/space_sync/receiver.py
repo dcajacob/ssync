@@ -605,6 +605,16 @@ class SpaceSyncReceiver:
             stream.write(node_id)
         return node_id
 
+    def transfer_progress(self, file_name: str) -> tuple[int, int] | None:
+        """Bytes held and file size for a file still arriving, if there is one."""
+        with self._lock:
+            for transfer in self._transfers.values():
+                manifest = transfer.manifest
+                if manifest.file_name == file_name:
+                    held = transfer.tracker.received_count() * manifest.chunk_size
+                    return min(held, manifest.file_size), manifest.file_size
+        return None
+
     def active_transfer_count(self) -> int:
         with self._lock:
             return sum(not t.finalized for t in self._transfers.values())

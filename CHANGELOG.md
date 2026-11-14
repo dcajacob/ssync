@@ -11,6 +11,11 @@
 - `ssync` transfers take `--include` and `--exclude` patterns and `-n`
   (`--dry-run`), and `-r` gets a directory from the peer as well as sending
   one. A trailing slash on a source directory means its contents, as in rsync.
+- `ssync` has rsync's output options: `--progress` (`-P`) draws a meter per
+  file with bytes, percent, rate and time left, `-h` shows human-readable sizes
+  (exact bytes otherwise; help is `--help`), plus `-v`, `-q` and `--stats`. A
+  send with `--progress`, `--stats` or `--wait` follows each file to its end
+  and reports its outcome in the exit status.
 - A node needs only `--peer`: `inbox/` and `outbox/` are created under
   `~/ssync` (`--root`, `$SSYNC_ROOT`), so one node's outbox flows to the other's
   inbox. The outbox is also what the peer browses: `--allow-browse` and

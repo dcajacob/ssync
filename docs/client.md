@@ -27,6 +27,37 @@ colon means "on the peer"**.
 | `ssync -r :logs` | List everything beneath it |
 | `ssync --rm :logs/old.bin` | Delete on the peer |
 
+### Watching progress
+
+The output options follow rsync:
+
+| Option | Effect |
+|---|---|
+| `--progress`, `-P` | Show a meter for each file: bytes, percent, rate, and time left |
+| `-h`, `--human-readable` | Show sizes as `2.9 MB`; without it they are exact bytes, `3,000,000` |
+| `-v`, `--verbose` | Say more about each file |
+| `-q`, `--quiet` | Print only errors |
+| `--stats` | Print a summary at the end: files, total size, time and average rate |
+| `--wait` | When sending, wait for each file to finish and report its outcome, without a meter |
+
+```text
+$ ssync -hP up.bin :cmds/
+up.bin -> :cmds/up.bin
+         1.6 MB  66%   730.5 KB/s   0:00:01
+```
+
+The meter redraws in place on a terminal. When output goes to a file or a
+pipe, each file gets one closing line with the time it took.
+
+Sending normally returns as soon as the node has queued the file. With
+`--progress`, `--stats` or `--wait` the command follows each file to its end
+instead, and exits 1 if any was refused or left incomplete. After the last byte
+is sent the meter says `confirming` until the peer has verified the file. On a
+one-way link nobody confirms, and the file ends as sent but unconfirmed, which
+counts as success.
+
+Because `-h` is the size option, help is `ssync --help`.
+
 ### Choosing files, and trying it first
 
 | Option | Effect |
@@ -81,8 +112,8 @@ into place once it has been verified, so a partial file never appears at the
 destination. Missing directories are created. The interactive prompt works
 within the outbox only.
 
-Sending returns as soon as the node has queued the file; use `ssync -c status`
-to see progress.
+Sending returns as soon as the node has queued the file, unless you ask to
+[watch it](#watching-progress).
 
 ## The interactive prompt
 

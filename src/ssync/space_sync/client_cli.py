@@ -65,6 +65,103 @@ def size_text(value: int) -> str:
     return f"{size:.1f} GB"
 
 
+def exact_text(value: int) -> str:
+    return f"{value:,}"
+
+
+def duration_text(seconds: float) -> str:
+    whole = max(0, int(seconds))
+    return f"{whole // 3600}:{whole % 3600 // 60:02d}:{whole % 60:02d}"
+
+
+class Output:
+    """What the command prints: file lines, a progress meter, a closing summary.
+
+    The choices follow rsync: sizes are exact bytes unless ``human``, ``progress``
+    draws a meter per file, ``verbose`` adds detail, ``quiet`` leaves only errors.
+    """
+
+    def __init__(
+        self,
+        *,
+        human: bool = False,
+        progress: bool = False,
+        verbose: int = 0,
+        quiet: bool = False,
+        stats: bool = False,
+    ) -> None:
+        self.human, self.progress, self.verbose = human, progress and not quiet, verbose
+        self.quiet, self.stats = quiet, stats
+        self.live = sys.stdout.isatty()  # redraw one line; otherwise one line per file
+        self.started = time.monotonic()
+        self.files = 0
+        self.bytes = 0
+        self._meter_width = 0
+
+    def size(self, value: int) -> str:
+        return size_text(value) if self.human else exact_text(value)
+
+    def rate(self, bytes_per_s: float) -> str:
+        if self.human:
+            return f"{size_text(int(bytes_per_s))}/s"
+        return f"{bytes_per_s / 1000:,.2f}kB/s"
+
+    def line(self, text: str) -> None:
+        if not self.quiet:
+            print(text, flush=True)
+
+    def detail(self, text: str) -> None:
+        if self.verbose and not self.quiet:
+            print(text, flush=True)
+
+    def meter(self, done: int, size: int, since: float, note: str = "") -> None:
+        """One file's progress: bytes, percent, rate, and time left (or taken)."""
+        if not self.progress or not self.live:
+            return
+        self._draw(self._meter_text(done, size, since, note), end="")
+
+    def meter_done(self, size: int, since: float, note: str = "") -> None:
+        """The closing line of a file's meter, with the time it took."""
+        if self.progress:
+            self._draw(self._meter_text(size, size, since, note, finished=True), end="\n")
+        self._meter_width = 0
+
+    def _meter_text(
+        self, done: int, size: int, since: float, note: str, finished: bool = False
+    ) -> str:
+        elapsed = max(time.monotonic() - since, 1e-6)
+        speed = done / elapsed
+        percent = 100 if size <= 0 else min(100, done * 100 // size)
+        if finished:
+            clock = duration_text(elapsed)
+        elif speed > 0 and size > done:
+            clock = duration_text((size - done) / speed)
+        else:
+            clock = "-:--:--"
+        text = f"{self.size(done):>15} {percent:3d}% {self.rate(speed):>12} {clock:>9}"
+        return f"{text}  {note}" if note else text
+
+    def _draw(self, text: str, end: str) -> None:
+        if self.live:
+            padded = text.ljust(self._meter_width)
+            self._meter_width = len(text)
+            print(f"\r{padded}", end=end, flush=True)
+        else:
+            print(text, flush=True)
+
+    def count(self, size: int) -> None:
+        self.files += 1
+        self.bytes += max(0, size)
+
+    def summary(self) -> None:
+        if not self.stats or self.quiet:
+            return
+        elapsed = max(time.monotonic() - self.started, 1e-6)
+        print(f"\nNumber of files transferred: {self.files:,}")
+        print(f"Total transferred file size: {self.size(self.bytes)} bytes")
+        print(f"Elapsed: {duration_text(elapsed)}  average {self.rate(self.bytes / elapsed)}")
+
+
 def remote_join(base: str, path: str) -> str:
     """A path on the peer, relative to ``base`` unless it starts with a slash."""
     joined = posixpath.normpath(posixpath.join("/", base, path)).lstrip("/")
@@ -103,12 +200,34 @@ class Client:
         """Ask for a file; returns where it lands, relative to the inbox."""
         return str(self.call("take" if take else "get", path=path, now=now)["landing"])
 
-    def wait_arrival(self, landing: str, poll_s: float = 0.3) -> bool:
+    def wait_arrival(self, landing: str, out: Output | None = None, poll_s: float = 0.2) -> bool:
         """Block until the file has arrived; True when it was verified."""
+        started = time.monotonic()
+        size = 0
         while True:
             answer = self.call("arrived", path=landing)
             if answer["arrived"]:
+                size = int(answer.get("size", size))
+                if out is not None:
+                    out.meter_done(size, started, "" if answer["verified"] else "failed its check")
                 return bool(answer["verified"])
+            if out is not None and "size" in answer:
+                size = int(answer["size"])
+                out.meter(int(answer["bytes"]), size, started)
+            time.sleep(poll_s)
+
+    def wait_sent(self, transfer_id: str, out: Output, poll_s: float = 0.2) -> tuple[str, str]:
+        """Follow a pushed file to its end; returns its outcome and any reason."""
+        started = time.monotonic()
+        while True:
+            answer = self.call("progress", transfer_id=transfer_id)
+            size = int(answer["size"])
+            if answer["done"]:
+                outcome = str(answer["outcome"])
+                out.meter_done(size, started, "" if outcome == "verified_complete" else outcome)
+                return outcome, str(answer.get("reason") or "")
+            note = "confirming" if answer["first_pass_done"] else ""
+            out.meter(int(answer["bytes"]), size, started, note)
             time.sleep(poll_s)
 
     def inbox(self) -> Path | None:
@@ -141,14 +260,18 @@ def fold_listing(files: list[dict[str, Any]], base: str) -> list[tuple[str, int,
     return folded + sorted(here)
 
 
-def print_listing(files: list[dict[str, Any]], base: str, *, recursive: bool) -> None:
+def print_listing(
+    files: list[dict[str, Any]], base: str, *, recursive: bool, human: bool = True
+) -> None:
+    size = size_text if human else exact_text
+    width = 10 if human else 15
     if recursive:
         for item in files:
-            print(f"{size_text(int(item.get('size', 0))):>10}  {item['path']}")
+            print(f"{size(int(item.get('size', 0))):>{width}}  {item['path']}")
         return
-    for name, size, count in fold_listing(files, base):
+    for name, total, count in fold_listing(files, base):
         detail = f"  ({count} file{'s' if count != 1 else ''})" if count else ""
-        print(f"{size_text(size):>10}  {name}{detail}")
+        print(f"{size(total):>{width}}  {name}{detail}")
 
 
 def print_status(status: dict[str, Any]) -> None:
@@ -239,22 +362,41 @@ def push_sources(
     recursive: bool,
     now: bool,
     select: Selection,
-) -> int:
+    out: Output,
+    wait: bool = False,
+) -> tuple[int, bool]:
     """Send local files to ``remote``: a directory when it ends in a slash or is
-    empty, or when there is more than one file; otherwise the file's new name."""
+    empty, or when there is more than one file; otherwise the file's new name.
+
+    Returns how many files there were and, when waiting, whether every one was
+    sent (confirmed by the peer, or sent with nobody there to confirm it).
+    """
     items = [item for source in sources for item in local_files(source, recursive, select)]
     as_directory = remote == "" or remote.endswith("/") or len(items) > 1
+    queued: list[tuple[Path, str, str]] = []
     for full, relative in items:
         if remote.startswith("/"):
             name = posixpath.join(remote, relative) if as_directory else remote
         else:
             name = remote_join(remote, relative) if as_directory else remote_join("", remote)
         if select.dry_run:
-            print(f"would send {full} -> :{name}")
+            out.line(f"would send {full} -> :{name}")
             continue
-        client.push(full, name, now=now)
-        print(f"queued {full} -> :{name}")
-    return len(items)
+        queued.append((full, name, client.push(full, name, now=now)))
+        if not wait:
+            out.line(f"queued {full} -> :{name}")
+    ok = True
+    for full, name, transfer_id in queued if wait else []:
+        out.line(f"{full} -> :{name}")
+        outcome, reason = client.wait_sent(transfer_id, out)
+        out.count(full.stat().st_size if full.exists() else 0)
+        if outcome == "sent_unconfirmed":
+            out.detail("  sent; nobody confirmed it")
+        elif outcome != "verified_complete":
+            ok = False
+            why = f" ({reason})" if reason else ""
+            print(f"ssync: {full} was not delivered: {outcome}{why}", file=sys.stderr)
+    return len(items), ok
 
 
 def remote_files(
@@ -295,6 +437,7 @@ def get_sources(
     take: bool,
     wait: bool,
     select: Selection,
+    out: Output,
 ) -> bool:
     """Fetch files from the peer; with ``wait``, copy each to ``destination``."""
     items = [item for source in sources for item in remote_files(client, source, recursive, select)]
@@ -307,8 +450,8 @@ def get_sources(
 
     if select.dry_run:
         for path, name, size in items:
-            detail = f"  {size_text(size)}" if size >= 0 else ""
-            print(f"would {'take' if take else 'get'} :{path} -> {target_for(name)}{detail}")
+            detail = f"  {out.size(size)}" if size >= 0 else ""
+            out.line(f"would {'take' if take else 'get'} :{path} -> {target_for(name)}{detail}")
         return True
     inbox = client.inbox()
     if inbox is None:
@@ -316,21 +459,24 @@ def get_sources(
     landings = [(path, name, client.fetch(path, now=now, take=take)) for path, name, _ in items]
     if not wait:
         for _, _, landing in landings:
-            print(f"asked for :{landing}; it will arrive in {inbox / landing}")
+            out.line(f"asked for :{landing}; it will arrive in {inbox / landing}")
         return True
     ok = True
     for path, name, landing in landings:
-        print(f"waiting for :{path} (Ctrl-C leaves it arriving in {inbox})", flush=True)
-        if not client.wait_arrival(landing):
+        target = target_for(name)
+        out.line(f":{path} -> {target}")
+        out.detail(f"  arriving in {inbox / landing} (Ctrl-C leaves it to arrive there)")
+        if not client.wait_arrival(landing, out):
             print(f"ssync: :{path} arrived but failed its check", file=sys.stderr)
             ok = False
             continue
         arrived = inbox / landing
-        target = target_for(name)
         if target.resolve() != arrived.resolve():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(arrived, target)
-        print(f"{target}  {size_text(arrived.stat().st_size)}")
+        out.count(arrived.stat().st_size)
+        if not out.progress:
+            out.detail(f"  {out.size(arrived.stat().st_size)} bytes")
     return ok
 
 
@@ -485,6 +631,7 @@ class Prompt(cmd.Cmd):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ssync",
+        add_help=False,  # -h is --human-readable, as in rsync
         description=(
             "Move files between this node and its peer. A leading colon marks the "
             "peer's side: ssync FILE :DIR/ sends, ssync :PATH DEST gets, ssync :PATH lists."
@@ -495,7 +642,30 @@ def build_parser() -> argparse.ArgumentParser:
             "The node itself is `ssyncd`."
         ),
     )
+    parser.add_argument("--help", action="help", help="Show this help and exit")
     parser.add_argument("paths", nargs="*", help="Sources, then the destination")
+    parser.add_argument(
+        "--progress", action="store_true", help="Show a progress meter for each file"
+    )
+    parser.add_argument("-P", dest="progress", action="store_true", help="The same as --progress")
+    parser.add_argument(
+        "-h",
+        "--human-readable",
+        action="store_true",
+        help="Show sizes as 1.2 MB rather than as exact bytes",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="count", default=0, help="Say more about each file"
+    )
+    parser.add_argument("-q", "--quiet", action="store_true", help="Print only errors")
+    parser.add_argument(
+        "--stats", action="store_true", help="Print a summary of what was transferred"
+    )
+    parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="When sending, wait for each file to finish and report its outcome",
+    )
     parser.add_argument(
         "-r", "--recursive", action="store_true", help="Send or get whole directories"
     )
@@ -584,6 +754,13 @@ def _run(args: argparse.Namespace, client: Client) -> int:
         return run_prompt(client)
     remote = [path.startswith(":") for path in paths]
     select = Selection(tuple(args.include), tuple(args.exclude), args.dry_run)
+    out = Output(
+        human=args.human_readable,
+        progress=args.progress,
+        verbose=args.verbose,
+        quiet=args.quiet,
+        stats=args.stats,
+    )
     if args.rm:
         if not all(remote):
             raise UsageError("--rm deletes files on the peer; name them as :PATH")
@@ -602,7 +779,7 @@ def _run(args: argparse.Namespace, client: Client) -> int:
         if args.json_output:
             print(json.dumps(files))
         else:
-            print_listing(files, base, recursive=args.recursive)
+            print_listing(files, base, recursive=args.recursive, human=args.human_readable)
         return 0
     sources, destination = paths[:-1], paths[-1]
     if all(remote[:-1]) and not remote[-1]:
@@ -615,20 +792,26 @@ def _run(args: argparse.Namespace, client: Client) -> int:
             take=args.remove_source,
             wait=not args.no_wait,
             select=select,
+            out=out,
         )
+        out.summary()
         return 0 if ok else 1
     if not any(remote[:-1]) and remote[-1]:
         if args.remove_source:
             raise UsageError("--remove-source applies to files taken from the peer")
-        sent = push_sources(
+        # A meter or a summary needs the files followed to their end.
+        sent, ok = push_sources(
             client,
             sources,
             destination[1:],
             recursive=args.recursive,
             now=args.now,
             select=select,
+            out=out,
+            wait=args.wait or args.progress or args.stats,
         )
         if not sent:
             print("ssync: nothing to send", file=sys.stderr)
-        return 0 if sent else 1
+        out.summary()
+        return 0 if sent and ok else 1
     raise UsageError("give local sources and a :DEST, or :SOURCES and a local destination")
