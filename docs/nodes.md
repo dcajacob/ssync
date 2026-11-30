@@ -141,11 +141,11 @@ while the node is silent.
 
 `--no-wait-for-pass` (`wait_for_pass = false`) makes a node transmit whenever
 it has something to send, beaconing from the moment it starts. That suits a
-bench test or a link that is always up. To keep such a node quiet between
-contacts, stop and start `ssyncd` itself: the outbox queue, and how far each
-outbox file had got, are kept across a restart. Two things are not: a file sent
-with `ssync FILE :DIR/`, and anything at all on a node run with `--no-inbox`,
-whose state lives beside the inbox.
+bench test or a link that is always up. To keep such a node quiet between contacts, stop and start `ssyncd` itself:
+the outbox queue and how far each outbox file had got are kept across a
+restart (under `inbox/.ssync-state/`, or `outbox/.ssync-state/` on a send-only
+`--no-inbox` node). One-off files queued with `ssync FILE :DIR/` are not kept
+across a daemon restart.
 
 `ssync pass start` and `pass stop` work on any node; the option only decides
 how the node starts, and a restart returns it to that state. A pass given a

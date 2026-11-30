@@ -7,8 +7,12 @@ Settings come from, in rising order of precedence:
 3. command-line options.
 
 A service names exactly one file instead: `ssyncd --config /etc/ssync/node.toml`
-reads only that file. `ssync config` prints the node's effective settings.
-Unknown sections and keys are errors, so a typo is not silently ignored.
+(or `ssync monitor --config FILE`) reads only that file. `ssync config` prints
+the node's effective settings. Unknown sections and keys are errors, so a typo
+is not silently ignored.
+
+The `ssync` file-transfer client does not read TOML config files; pass `--port`
+or `--control-socket` when talking to a non-default node.
 
 See [`ssync.example.toml`](https://github.com/dcajacob/ssync/blob/master/ssync.example.toml)
 for a commented starting point.
@@ -23,7 +27,7 @@ The node, `ssyncd`. Each key is also a command-line option
 | `peer` | none (required) | The node at the other end: `HOST` or `HOST:PORT` |
 | `bind_host` | `"0.0.0.0"` | Address to listen on |
 | `bind_port` | `9000` | UDP port, used in both directions |
-| `root` | `~/ssync`, or `$SSYNC_ROOT` | Directory holding the two below |
+| `root` | `$SSYNC_ROOT`, then `$STATE_DIRECTORY`, then `~/ssync` | Directory holding the two below |
 | `inbox` | `ROOT/inbox` | Files from the peer land here; `false` to refuse them |
 | `outbox` | `ROOT/outbox` | Every file here is sent to the peer; `false` for none |
 | `outbox_prefix` | `""` | Directory in the peer's inbox for outbox files |
@@ -34,6 +38,7 @@ The node, `ssyncd`. Each key is also a command-line option
 | `dscp` | `"le"` | DiffServ class on every packet sent: `"le"` (bulk), `"cs1"`, `"none"`, or a number from 0 to 63. See [sharing the link](deployment.md#sharing-the-link-with-interactive-traffic) |
 | `chunk_size` | `1200` | File bytes per packet |
 | `checksum_type` | `"sha256"` | Or `"crc32"`, `"none"` |
+| `fec` | `"none"` | Optional packet-level FEC: `"none"`, `"xor"` (`xor:16`), `"light"` (`rs:32+4`), `"medium"` (`rs:32+8`), `"heavy"` (`rs:16+8`), `"extreme"` (`rs:16+16`), or custom `"rs:K+M"` / `"xor:K"` |
 | `hash_first` | `false` | Hash each file before sending rather than while sending |
 | `open_loop_passes` | `10` | Times to send an outbox file nobody confirms; 0 is until confirmed |
 | `pass_interval_s` | `30.0` | Wait between those passes |
@@ -45,11 +50,11 @@ The node, `ssyncd`. Each key is also a command-line option
 
 ## [monitor]
 
-`ssync monitor`.
+[`ssync monitor`](monitor.md).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `output_dir` | `~/ssync/inbox` | The node's inbox |
+| `output_dir` | Selected node’s inbox, or the default root’s inbox in standalone mode | Directory to watch and clear |
 | `node_port` | `9000` when a node is running there | The node to show and act on the peer's files |
 | `control_socket` | from `node_port` | The node's control socket |
 | `refresh_interval_s` | `0.5` | Refresh interval |
@@ -58,4 +63,4 @@ The node, `ssyncd`. Each key is also a command-line option
 
 | Key | Default | Meaning |
 |---|---|---|
-| `log_level` | `"INFO"` for the node | `CRITICAL`, `ERROR`, `WARNING`, `INFO` or `DEBUG` |
+| `log_level` | `"INFO"` for `ssyncd`; `$SSYNC_LOG_LEVEL` or `"WARNING"` for `ssync monitor` | `CRITICAL`, `ERROR`, `WARNING`, `INFO` or `DEBUG` |

@@ -2,12 +2,13 @@
 
 The repository includes a Wireshark dissector for the version 2 wire protocol,
 [`tools/wireshark/ssync.lua`](https://github.com/dcajacob/ssync/blob/master/tools/wireshark/ssync.lua).
-It names every field of METADATA, DATA, REQUEST, STATUS and BEACON frames in
+It names every field of METADATA, DATA, FEC, REQUEST, STATUS and BEACON frames in
 Wireshark and `tshark`, and gives each packet a one-line summary:
 
 ```text
 METADATA 00010203 name=images/pass-042.bin size=3000 chunks=3 digest=SHA256
 DATA 00010203 chunk 5 (1200 bytes)
+FEC 00010203 RS_GF256 block=32 (k=16) parity=2 (1200 bytes)
 STATUS 00010203 INCOMPLETE missing 12 chunks in 2 ranges: 1-2,10-19
 REQUEST f0f1f2f3 GET NOW path=logs/today.txt
 STATUS f0f1f2f3 RESULT NOT_FOUND
@@ -49,9 +50,8 @@ protocol is registered twice.
 - UDP port 9000, the default node port. Change it under **Preferences >
   Protocols > SSYNC**, or with `-o ssync.udp_port:9010`.
 - Any other UDP port, when the datagram starts with the `SS` magic and its
-  length matches the header. This catches replies from a standalone sender or
-  receiver, which leave from another port. Turn it off with
-  `-o ssync.heuristic:FALSE`.
+  length matches the header. This catches nodes running on non-default ports.
+  Turn it off with `-o ssync.heuristic:FALSE`.
 - Any port you choose: right-click a packet, **Decode As...**, and pick SSYNC,
   or use `-d udp.port==9010,ssync`.
 
@@ -96,6 +96,12 @@ Which chunks were sent, and how often, as a table:
 tshark -r ./ssync-loopback.pcap -Y "ssync.type == 2" -T fields -e frame.time_relative -e ssync.data.chunk_index
 ```
 
+FEC parity packets:
+
+```bash
+tshark -r ./ssync-loopback.pcap -Y "ssync.type == 5"
+```
+
 Refusals and cancellations:
 
 ```bash
@@ -123,11 +129,12 @@ them all.
 |---|---|
 | Header | `ssync.version`, `ssync.type`, `ssync.flags`, `ssync.payload_length` |
 | Shared | `ssync.transfer_id`, `ssync.token` |
-| METADATA | `ssync.metadata.file_name`, `.file_size`, `.chunk_size`, `.total_chunks`, `.checksum_type`, `.digest`, `.digest_pending`, and one per tagged field: `.mission_tag`, `.user_note`, `.source_mtime_ns`, `.reply_port`, `.primary_frontier`, `.in_reply_to`, `.content_kind`, `.block_chunks`, `.block_crc` |
+| METADATA | `ssync.metadata.file_name`, `.file_size`, `.chunk_size`, `.total_chunks`, `.checksum_type`, `.digest`, `.digest_pending`, and one per tagged field: `.mission_tag`, `.user_note`, `.source_mtime_ns`, `.reply_port`, `.primary_frontier`, `.in_reply_to`, `.content_kind`, `.block_chunks`, `.block_crc`, `.destination`, `.fec.scheme`, `.fec.data_shards`, `.fec.parity_shards` |
 | DATA | `ssync.data.chunk_index`, `.length`, `.payload` |
-| REQUEST | `ssync.request.op`, `.flags.now`, `.path`, `.include_checksum`, `.recursive`, `.pattern`, `.save_as` |
+| FEC | `ssync.fec.block_start_chunk`, `.scheme`, `.block_k`, `.parity_index`, `.length`, `.payload` |
+| REQUEST | `ssync.request.op`, `.flags.now`, `.flags.want_binding`, `.path`, `.include_checksum`, `.recursive`, `.pattern`, `.save_as`, `.rate_limit_bps`, `.rate_limit_group` |
 | STATUS | `ssync.status.kind`, `.state`, `.result`, `.range_count`, `.range.start`, `.range.end`, `.missing_chunks`, and `ssync.status.file_info.*` |
-| BEACON | `ssync.beacon.node_id`, `.capabilities`, `.peer_age_ms`, `.sending_transfers` |
+| BEACON | `ssync.beacon.node_id`, `.capabilities`, `.capabilities.calling`, `.peer_age_ms`, `.sending_transfers` |
 
 A STATUS of kind REQUEST_RESULT carries either a request token or a transfer
 ID, and the frame does not say which, so it matches both `ssync.token` and

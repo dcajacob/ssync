@@ -3,13 +3,24 @@ from __future__ import annotations
 import hashlib
 import math
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import field
 from pathlib import Path
 
-from .types import ChecksumType, Range
+from .compat import slotted_dataclass
+from .types import TRANSFER_ID_SIZE, ChecksumType, MetadataType, Range
 
 
-@dataclass(slots=True)
+def fetch_prefix(token: bytes) -> str:
+    return f"ssync-fetch-{token.hex()}/"
+
+
+def fetch_landing(name: str, token: bytes | None) -> str:
+    if token is None or len(token) != TRANSFER_ID_SIZE:
+        return name
+    return name.removeprefix(fetch_prefix(token))
+
+
+@slotted_dataclass
 class TransferManifest:
     transfer_id: bytes
     file_name: str
@@ -20,6 +31,10 @@ class TransferManifest:
     sha256: bytes
     metadata: dict[int, bytes] = field(default_factory=dict)
     checksum_type: ChecksumType = ChecksumType.SHA256
+
+    @property
+    def published_name(self) -> str:
+        return fetch_landing(self.file_name, self.metadata.get(int(MetadataType.IN_REPLY_TO)))
 
     @property
     def digest_pending(self) -> bool:
@@ -64,7 +79,7 @@ class TransferManifest:
         )
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class RepairRequest:
     transfer_id: bytes
     missing_ranges: list[Range]

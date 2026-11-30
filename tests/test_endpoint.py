@@ -508,7 +508,9 @@ def test_a_rate_limit_has_a_floor() -> None:
         rate_limit_bps("0.0001")  # not rounded down to 0, which would mean no limit
 
 
-def test_a_socket_error_does_not_stop_a_node_sending_for_good(tmp_path: Path) -> None:
+def test_a_socket_error_does_not_stop_a_node_sending_for_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import errno
 
     during, after = tmp_path / "during.bin", tmp_path / "after.bin"
@@ -522,12 +524,12 @@ def test_a_socket_error_does_not_stop_a_node_sending_for_good(tmp_path: Path) ->
         assert a.sock is not None
         real, down = a.sock.sendto, [True]
 
-        def sendto(data: bytes, *args: object) -> int:
+        def sendto(data: bytes, addr: tuple[str, int]) -> int:
             if down[0]:
                 raise OSError(errno.ENETUNREACH, "Network is unreachable")
-            return real(data, *args)  # type: ignore[arg-type]
+            return real(data, addr)
 
-        a.sock.sendto = sendto  # type: ignore[method-assign]
+        monkeypatch.setattr(a.sock, "sendto", sendto)
         assert session.submit(during).wait(10).outcome == "network_error"
         down[0] = False  # the route is back
         # The same session carries on: it was not closed by one bad moment.
@@ -543,16 +545,19 @@ def test_a_session_whose_writer_died_is_replaced(tmp_path: Path) -> None:
         peer = ("127.0.0.1", b.bind_port)
         broken = a.session_for(peer)
 
-        def explode(*_args: object) -> bool:
+        def explode(primary_bytes: int, repair_bytes: int) -> bool:
             raise RuntimeError("a bug in the writer")
 
         broken.scheduler.choose = explode  # type: ignore[method-assign]
-        assert broken.submit(source).wait(10).outcome == "failed"
+        abandoned = broken.submit(source)
+        assert abandoned.wait(10).outcome == "failed"
         assert broken.failed
+        assert b.receiver is not None
         # Left in place it would refuse every file from now on.
         fresh = a.session_for(peer)
         assert fresh is not broken
         assert fresh.submit(source).wait(20).outcome == "verified_complete"
+        assert b.receiver.withdrawn_since(source.name, 0.0)
     assert (tmp_path / "b" / "file.bin").read_bytes() == source.read_bytes()
 
 
@@ -580,3 +585,39 @@ def test_a_sender_offering_a_file_the_receiver_dropped_is_told_so(tmp_path: Path
             source, remote_name="pass/big.bin", transfer_id=handle.manifest.transfer_id
         )
         assert again.wait(4).outcome == "refused"
+
+
+def test_cross_device_placement_keeps_staging_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.types import MetadataType
+
+    endpoint = node(tmp_path / "rx")
+    endpoint.allow_anywhere = True
+    source = tmp_path / "received" / "file"
+    source.parent.mkdir()
+    source.write_bytes(b"fresh")
+    target = tmp_path / "report"
+    collision = tmp_path / ".report.ssync-part"
+    collision.write_bytes(b"independent")
+    offer = TransferManifest.from_bytes(
+        raw=b"fresh",
+        file_name="file",
+        chunk_size=10,
+        metadata={int(MetadataType.DESTINATION): os.fsencode(target)},
+    )
+    replace = os.replace
+
+    def cross_device(src: Path, dst: Path) -> None:
+        if src == source:
+            raise OSError(errno.EXDEV, "cross device")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", cross_device)
+    endpoint._place(offer, source)
+    assert target.read_bytes() == b"fresh"
+    assert collision.read_bytes() == b"independent"
+    assert not source.exists()

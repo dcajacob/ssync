@@ -148,10 +148,12 @@ apply_direction() {
   tc -n "${ns}" qdisc del dev "${iface}" root 2>/dev/null || true
   tc -n "${ns}" qdisc add dev "${iface}" root handle 1: htb default 10
   tc -n "${ns}" class add dev "${iface}" parent 1: classid 1:10 htb rate "${rate}" ceil "${rate}"
-  tc -n "${ns}" qdisc add dev "${iface}" parent 1:10 handle 10: netem \
-    delay "${delay}" "${jitter}" distribution normal \
-    loss "${loss}" \
-    corrupt "${corrupt}"
+  local -a netem_args=(delay "${delay}")
+  if [[ -n "${jitter}" && "${jitter}" != "0" && "${jitter}" != "0ms" && "${jitter}" != "0us" && "${jitter}" != "0s" ]]; then
+    netem_args+=("${jitter}" distribution normal)
+  fi
+  netem_args+=(loss "${loss}" corrupt "${corrupt}")
+  tc -n "${ns}" qdisc add dev "${iface}" parent 1:10 handle 10: netem "${netem_args[@]}"
 }
 
 # Resolve the selected profile before applying defaults, then apply explicit overrides.

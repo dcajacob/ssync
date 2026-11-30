@@ -3,7 +3,6 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import shutil
 import stat
 import time
 import uuid
@@ -156,6 +155,21 @@ def consume_clear_request(output_dir: Path) -> bool:
     return True
 
 
+def _rmtree_at(parent_fd: int, name: str) -> None:
+    """Remove a directory tree relative to ``parent_fd`` without following symlinks."""
+    child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        for entry in os.listdir(child_fd):
+            info = os.stat(entry, dir_fd=child_fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                _rmtree_at(child_fd, entry)
+            else:
+                os.unlink(entry, dir_fd=child_fd)
+    finally:
+        os.close(child_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
 def clear_output_dir(output_dir: Path, *, preserve_paths: tuple[Path, ...] = ()) -> tuple[int, int]:
     """Clear payloads, preserving the private state directory and receiver lock.
 
@@ -196,7 +210,7 @@ def clear_output_dir(output_dir: Path, *, preserve_paths: tuple[Path, ...] = ())
                         continue
                     os.rmdir(name, dir_fd=fd)
                 else:
-                    shutil.rmtree(name, dir_fd=fd)
+                    _rmtree_at(fd, name)
                 directories += 1
             else:
                 os.unlink(name, dir_fd=fd)

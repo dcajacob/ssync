@@ -1,7 +1,7 @@
-include Makefile LICENSE README.md ssync.example.toml
+include Makefile LICENSE README.md ssync.example.toml uv.lock
 include CONTRIBUTING.md SECURITY.md CHANGELOG.md
 recursive-include docs *.md conf.py requirements.txt
 recursive-include scripts *.py *.sh
 recursive-include tests *.py
-exclude docs/announcement-readiness-2026-09-28.md
+include tools/wireshark/ssync.lua
 recursive-include packaging *.service *.conf *.toml

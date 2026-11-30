@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import field
 from enum import IntEnum, IntFlag
 from pathlib import Path
+
+from .compat import slotted_dataclass
 
 PROTOCOL_MAGIC = b"SS"
 PROTOCOL_VERSION = 2
@@ -44,6 +46,7 @@ class FrameType(IntEnum):
     DATA = 2
     REQUEST = 3
     STATUS = 4
+    FEC = 5
     BEACON = 10
 
 
@@ -73,6 +76,7 @@ class StatusKind(IntEnum):
     FILE_INFO_RESPONSE = 1
     # The STATUS ID is a request token; the state byte holds a ResultCode.
     REQUEST_RESULT = 2
+    FETCH_BINDING = 3  # FETCH_STATUS token followed by the actual file transfer ID
 
 
 class RequestOp(IntEnum):
@@ -85,10 +89,12 @@ class RequestOp(IntEnum):
     # requester has confirmed it. A node may refuse both (NOT_PERMITTED).
     DELETE = 6
     TAKE = 7
+    FETCH_STATUS = 8  # query an earlier GET or TAKE by request token
 
 
 class RequestFlag(IntEnum):
     NOW = 0x01
+    WANT_BINDING = 0x02  # FETCH_STATUS can return FETCH_BINDING
 
 
 class RequestField(IntEnum):
@@ -152,12 +158,14 @@ class MetadataType(IntEnum):
     # An absolute path on the receiver to move the finished file to. A receiver
     # that does not allow that refuses the transfer.
     DESTINATION = 10
+    # Optional packet-level FEC scheme: 4 bytes (!BBBB: scheme, data_shards, parity_shards, 0).
+    FEC_SCHEME = 11
 
 
 Range = tuple[int, int]
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class SenderConfig:
     chunk_size: int = DEFAULT_CHUNK_SIZE
     manifest_repeats: int = DEFAULT_MANIFEST_REPEATS
@@ -214,6 +222,9 @@ class SenderConfig:
     hash_while_sending: bool = True
     # Block size for per-block CRC-32s (rounded down to whole chunks); 0 disables.
     block_digest_bytes: int = 4 * 1024 * 1024
+    # Optional packet-level FEC ("none", "xor", "light", "medium", "heavy",
+    # "extreme", "rs:K+M", or "xor:K"). Off by default.
+    fec: str = "none"
     max_live_files: int = 64
     max_live_bytes: int = 32 * 1024**3
 
@@ -222,7 +233,7 @@ class SenderConfig:
         return self.manifest_repeats
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class ReceiverConfig:
     output_dir: Path
     enable_feedback: bool = False
@@ -260,6 +271,8 @@ class ReceiverConfig:
     monitor_ipc_socket: Path | None = None
     adaptive_repair_timeout: bool = True
     streaming_repairs: bool = True
+    fec_max_pending_bytes: int = 8 * 1024 * 1024
+    fec_max_pending_bytes_per_transfer: int = 2 * 1024 * 1024
 
     def __post_init__(self) -> None:
         if not 1 <= self.repair_pipeline_batches <= 64:
@@ -278,7 +291,7 @@ class ReceiverConfig:
             raise ValueError("receiver resource limits and retention must be positive")
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class SendResult:
     transfer_id_hex: str
     total_chunks: int
@@ -287,6 +300,7 @@ class SendResult:
     completed: bool = True
     outcome: str = ""
     repeated_chunks: int = 0
+    fec_packets_sent: int = 0
     # Why the receiver refused the transfer, when it did (a ResultCode name).
     reason: str = ""
 
@@ -299,7 +313,7 @@ class SendResult:
         return self.completed or self.outcome == "sent_unconfirmed"
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class ReceivedTransferInfo:
     transfer_id_hex: str
     file_name: str
@@ -308,7 +322,7 @@ class ReceivedTransferInfo:
     hash_mismatch: bool = False
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class RemoteFileInfo:
     path: str
     exists: bool

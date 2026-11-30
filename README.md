@@ -13,17 +13,29 @@ intermittent links**, such as one spacecraft and one ground station.
 - **No runtime dependencies** for the transport. The optional ground profile
   adds a terminal monitor.
 
-It runs on **Linux with Python 3.13 or 3.14**.
+It runs on **Linux** with **Python 3.9–3.15** for nodes and the CLI (`space`
+profile, zero dependencies), and **Python 3.11–3.15** for the monitor and local
+lab (`ground` profile).
 
 > **Experimental, and not secure on its own.** There is no authentication,
-> encryption, congestion control or FEC. A peer can read a node's outbox and,
+> encryption, or congestion control. Protocol-level packet FEC is available as
+> an optional setting (`--fec`). A peer can read a node's outbox and,
 > by default, delete files in it. Use it only on a private,
 > access-controlled network; never expose it to the public Internet. It is not
 > flight-qualified. See [SECURITY.md](SECURITY.md).
 
 ## How it works
 
-Run a node, `ssyncd`, at each end of the link:
+Run a node, `ssyncd`, at each end of the link. Each node manages an `outbox/`
+and `inbox/` and talks to its local `ssync` client over a private Unix socket:
+
+```text
+  craft (ssyncd)                         ground (ssyncd)
+   outbox/ ─────────── UDP ───────────►   inbox/
+   inbox/  ◄────────── UDP ────────────   outbox/
+                                             ▲
+                                       ssync / ssync monitor
+```
 
 ```bash
 ssyncd --peer ground.example      # on the spacecraft
@@ -87,8 +99,9 @@ it) and put a file in the spacecraft's outbox:
 ```bash
 ssync --port 9001 pass start
 head -c 2000000 /dev/urandom > craft/outbox/pass-001.bin
-sleep 5
+sleep 8
 cmp craft/outbox/pass-001.bin ground/inbox/pass-001.bin && echo delivered
+ssync monitor --node-port 9001    # optional: watch live transfers and browse the peer
 ```
 
 The [getting started guide](docs/getting-started.md) continues from here.
@@ -111,11 +124,13 @@ No sudo is needed on most hosts. See [the local link lab](docs/local-lab.md).
 | [Installation](docs/installation.md) | Space and ground profiles, building a wheel |
 | [The node](docs/nodes.md) | `ssyncd`: directories, the outbox, link settings |
 | [Moving files](docs/client.md) | `ssync`: every form of the command, and the prompt |
+| [The monitor](docs/monitor.md) | `ssync monitor`: watching transfers and acting on peer files |
 | [Transfer outcomes](docs/outcomes.md) | What each outcome means |
 | [Recovery and limits](docs/recovery.md) | Restart behaviour, quotas, clearing |
 | [Configuration](docs/configuration.md) | Every setting and its default |
 | [Deployment](docs/deployment.md) | Running as a service; sharing the link with SSH and other traffic |
 | [Protocol specification](docs/draft-space-sync-transport-00.md) | The version 2 wire format |
+| [Wireshark dissector](docs/wireshark.md) | Decoding version 2 packets in Wireshark and `tshark` |
 | [Development](docs/development.md) | Running the checks, troubleshooting |
 
 The same pages build into a site for Read the Docs; see

@@ -25,18 +25,35 @@ import argparse
 import cmd
 import fnmatch
 import json
+import math
 import os
 import posixpath
 import shlex
-import shutil
+import stat
 import sys
 import time
+import uuid
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .node_control import ControlError, call, find_control_socket
-from .node_requests import MIN_RATE_LIMIT_BPS
+from .node_requests import MAX_RATE_LIMIT_BPS, MIN_RATE_LIMIT_BPS
+from .storage import (
+    ReceiptDigest,
+    check_file_version,
+    copy_file_atomic,
+    copy_file_atomic_in_dir,
+)
+from .types import ChecksumType
+
+_T = TypeVar("_T")
+
+
+def _batched(items: Sequence[_T], size: int) -> Iterator[Sequence[_T]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
 
 PROMPT_COMMANDS = (
     "ls [PATH]            list the peer's files",
@@ -103,7 +120,10 @@ def rate_limit_bps(text: str) -> int:
         amount = -1.0
     if not (0 <= amount < float("inf")):
         raise argparse.ArgumentTypeError(f"{text!r} is not a rate such as 500, 1.5m or 0")
-    bps = int(amount * (scale or 1024) * 8)
+    scaled = amount * (scale or 1024) * 8
+    if scaled > MAX_RATE_LIMIT_BPS:
+        raise argparse.ArgumentTypeError("rate exceeds the 64-bit wire limit")
+    bps = int(scaled)
     if amount > 0 and bps < MIN_RATE_LIMIT_BPS:
         # Not rounded down to 0, which would mean no limit at all.
         raise argparse.ArgumentTypeError(
@@ -228,6 +248,9 @@ class Client:
     def __init__(self, control_socket: Path) -> None:
         self.control_socket = control_socket
         self._limit: dict[str, Any] = {}
+        self.arrival_identity: tuple[int, ...] | None = None
+        self.arrival_digest: ReceiptDigest | None = None
+        self._fetch_ids: dict[str, str] = {}
         # Give up waiting on a file that has made no progress for this long (0: never).
         self.stall_timeout_s = 0.0
 
@@ -254,10 +277,16 @@ class Client:
         answer = self.call("push", source=str(source.resolve()), now=now, **where, **self._limit)
         return str(answer["transfer_id"])
 
-    def fetch(self, path: str, *, now: bool = False, take: bool = False) -> str:
+    def fetch(
+        self, path: str, *, now: bool = False, take: bool = False, save_as: str | None = None
+    ) -> str:
         """Ask for a file; returns where it lands, relative to the inbox."""
-        answer = self.call("take" if take else "get", path=path, now=now, **self._limit)
-        return str(answer["landing"])
+        fields = {"save_as": save_as} if save_as else {}
+        answer = self.call("take" if take else "get", path=path, now=now, **fields, **self._limit)
+        landing = str(answer["landing"])
+        if "request_id" in answer:
+            self._fetch_ids[landing] = answer["request_id"]
+        return landing
 
     def wait_arrival(self, landing: str, out: Output | None = None, poll_s: float = 0.2) -> bool:
         """Block until the file has arrived; True when it was verified."""
@@ -265,11 +294,19 @@ class Client:
         size = 0
         stall = _Stall(self.stall_timeout_s)
         while True:
-            answer = self.call("arrived", path=landing)
+            receipt = {"request_id": self._fetch_ids[landing]} if landing in self._fetch_ids else {}
+            answer = self.call("arrived", path=landing, include_identity=True, **receipt)
             if answer["arrived"]:
                 size = int(answer.get("size", size))
                 if out is not None:
                     out.meter_done(size, started, "" if answer["verified"] else "failed its check")
+                self.arrival_identity = tuple(answer["identity"]) if "identity" in answer else None
+                self.arrival_digest = (
+                    (ChecksumType(answer["checksum_type"]), bytes.fromhex(answer["digest"]))
+                    if "digest" in answer
+                    else None
+                )
+                self._fetch_ids.pop(landing, None)
                 return bool(answer["verified"])
             if answer.get("withdrawn"):
                 raise ControlError(f"the peer stopped sending :{landing}; it will not arrive")
@@ -444,7 +481,11 @@ def local_files(source_text: str, recursive: bool, select: Selection) -> list[tu
             for name in sorted(names):
                 full = Path(root) / name
                 below = full.relative_to(source).as_posix()
-                if not name.startswith(".") and full.is_file() and select.wants(below):
+                try:
+                    is_regular = stat.S_ISREG(os.lstat(full).st_mode)
+                except OSError:
+                    is_regular = False
+                if not name.startswith(".") and is_regular and select.wants(below):
                     found.append((full, prefix + below))
         return found
     if not source.is_file():
@@ -471,36 +512,57 @@ def push_sources(
     """
     items = [item for source in sources for item in local_files(source, recursive, select)]
     as_directory = remote == "" or remote.endswith("/") or len(items) > 1
-    queued: list[tuple[Path, str, str]] = []
+    planned: list[tuple[Path, str]] = []
+    seen_destinations: set[str] = set()
     for full, relative in items:
         if remote.startswith("/"):
             name = posixpath.join(remote, relative) if as_directory else remote
         else:
             name = remote_join(remote, relative) if as_directory else remote_join("", remote)
+        if name in seen_destinations:
+            raise UsageError(f"two sources would both be sent as :{name}; send them separately")
+        seen_destinations.add(name)
+        planned.append((full, name))
+    ok = True
+    for full, name in planned:
         if select.dry_run:
             out.line(f"would send {full} -> :{name}")
             continue
-        queued.append((full, name, client.push(full, name, now=now)))
+        transfer_id = client.push(full, name, now=now)
         if not wait:
             out.line(f"queued {full} -> :{name}")
-    ok = True
-    for full, name, transfer_id in queued if wait else []:
+            continue
         out.line(f"{full} -> :{name}")
         outcome, reason = client.wait_sent(transfer_id, out)
-        out.count(full.stat().st_size if full.exists() else 0)
+        if outcome in {"verified_complete", "sent_unconfirmed"}:
+            out.count(full.stat().st_size if full.exists() else 0)
         if outcome == "sent_unconfirmed":
             out.detail("  sent; nobody confirmed it")
         elif outcome != "verified_complete":
             ok = False
             why = f" ({reason})" if reason else ""
             print(f"ssync: {full} was not delivered: {outcome}{why}", file=sys.stderr)
-    return len(items), ok
+    return len(planned), ok
 
 
 def _stays_below(relative: str) -> bool:
     """Whether a name from a listing is a plain path below where it is put."""
     parts = relative.split("/")
     return bool(relative) and not any(part in ("", ".", "..") for part in parts)
+
+
+def _has_path_conflict(paths: list[Path]) -> bool:
+    """Whether any two paths are identical or one is an ancestor of another."""
+    seen: set[Path] = set()
+    for path in paths:
+        if path in seen:
+            return True
+        seen.add(path)
+    for path in seen:
+        for parent in path.parents:
+            if parent in seen:
+                return True
+    return False
 
 
 def remote_files(
@@ -515,7 +577,9 @@ def remote_files(
     if recursive:
         try:
             listed = client.listing(path)
-        except ControlError:
+        except ControlError as exc:
+            if exc.result != "not_found":
+                raise
             listed = None  # not a directory: fetch it as a file
         if listed is not None:
             name = posixpath.basename(path)
@@ -559,17 +623,35 @@ def get_sources(
     def target_for(name: str) -> Path:
         return destination / name if into_directory else destination
 
-    names = [name for _, name, _ in items]
-    twice = sorted({name for name in names if names.count(name) > 1})
-    if into_directory and twice:
-        # Each would overwrite the last here, and on the peer both would be
-        # sent under the one name.
-        raise UsageError(f"two sources would both be saved as {twice[0]}; get them separately")
+    inside: Path | None = None
     if into_directory:
         inside = destination.resolve()
-        for name in names:
-            if not target_for(name).resolve().is_relative_to(inside):
+        resolved_targets: set[Path] = set()
+        for _, name, _ in items:
+            resolved = target_for(name).resolve()
+            if not resolved.is_relative_to(inside):
                 raise UsageError(f"{name} would be saved outside {destination}")
+            if resolved in resolved_targets:
+                raise UsageError(f"two sources would both be saved as {name}; get them separately")
+            resolved_targets.add(resolved)
+        for target in resolved_targets:
+            if target.is_dir():
+                raise UsageError(f"cannot save a file over the directory {target}")
+            for parent in target.parents:
+                if parent in resolved_targets:
+                    raise UsageError(f"a file and a directory would both be saved at {parent}")
+                if parent == inside:
+                    break
+                if parent.exists() and not parent.is_dir():
+                    raise UsageError(f"cannot create directory {parent}: a file is already there")
+    elif items:
+        single_target = destination.resolve()
+        if single_target.is_dir():
+            raise UsageError(f"cannot save a file over the directory {single_target}")
+        if single_target.parent.exists() and not single_target.parent.is_dir():
+            raise UsageError(
+                f"cannot create directory {single_target.parent}: a file is already there"
+            )
 
     if select.dry_run:
         for path, name, size in items:
@@ -579,27 +661,140 @@ def get_sources(
     inbox = client.inbox()
     if inbox is None:
         raise ControlError("this node has no inbox, so it cannot receive files")
-    landings = [(path, name, client.fetch(path, now=now, take=take)) for path, name, _ in items]
+
+    # Plan incoming inbox landings and final targets together before issuing
+    # any GET or TAKE so neither inbox paths nor destination copies can collide
+    # (exact duplicates, file-vs-directory prefixes, or destination inside inbox).
+    inbox_resolved = inbox.resolve()
+    planned_save_as: list[str | None] = [
+        name if path.startswith("/") else None for path, name, _ in items
+    ]
+    planned_landings = [
+        save_as if save_as is not None else path
+        for (path, _, _), save_as in zip(items, planned_save_as)
+    ]
+    if _has_path_conflict([Path(p) for p in planned_landings]):
+        planned_save_as = [name for _, name, _ in items]
+        planned_landings = list(planned_save_as)  # type: ignore[arg-type]
+
+    def _landings_conflict_with_targets_or_inbox(landings: list[str]) -> bool:
+        resolved_landings = [(inbox_resolved / landing).resolve() for landing in landings]
+        if _has_path_conflict(resolved_landings):
+            return True
+        for arrived_path in resolved_landings:
+            if arrived_path.is_dir():
+                return True
+            for parent in arrived_path.parents:
+                if parent == inbox_resolved:
+                    break
+                if parent.exists() and not parent.is_dir():
+                    return True
+        if not wait:
+            return False
+        resolved_finals = [target_for(name).resolve() for _, name, _ in items]
+        for idx, final_path in enumerate(resolved_finals):
+            for other_idx, arrived_path in enumerate(resolved_landings):
+                if idx == other_idx:
+                    continue
+                if (
+                    final_path == arrived_path
+                    or final_path in arrived_path.parents
+                    or arrived_path in final_path.parents
+                ):
+                    return True
+        return False
+
+    isolated_batch_dir: Path | None = None
+    if items and _landings_conflict_with_targets_or_inbox(planned_landings):
+        batch_prefix = f"ssync-batch-{uuid.uuid4().hex[:12]}"
+        isolated_batch_dir = inbox / batch_prefix
+        planned_save_as = [
+            f"{batch_prefix}/{idx:06d}/{posixpath.basename(name) or 'file'}"
+            for idx, (_, name, _) in enumerate(items)
+        ]
+
+    ok = True
+    planned_items = [
+        (path, name, save_as)
+        for (path, name, _), save_as in zip(items, planned_save_as)
+    ]
+
+    def queued_files() -> Iterator[tuple[str, str, str]]:
+        # Keep several requests in flight, and collect each batch's receipts
+        # before a very large directory can age them out of the node's history.
+        for batch in _batched(planned_items, 256):
+            if not ok:
+                break
+            requests = [
+                (
+                    path,
+                    name,
+                    client.fetch(path, now=now, take=take, save_as=save_as),
+                )
+                for path, name, save_as in batch
+            ]
+            yield from requests
+
     if not wait:
-        for _, _, landing in landings:
+        for _, _, landing in queued_files():
             out.line(f"asked for :{landing}; it will arrive in {inbox / landing}")
         return True
-    ok = True
-    for path, name, landing in landings:
-        target = target_for(name)
-        out.line(f":{path} -> {target}")
-        out.detail(f"  arriving in {inbox / landing} (Ctrl-C leaves it to arrive there)")
-        if not client.wait_arrival(landing, out):
-            print(f"ssync: :{path} arrived but failed its check", file=sys.stderr)
-            ok = False
-            continue
-        arrived = inbox / landing
-        if target.resolve() != arrived.resolve():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(arrived, target)
-        out.count(arrived.stat().st_size)
-        if not out.progress:
-            out.detail(f"  {out.amount(arrived.stat().st_size)}")
+    try:
+        for path, name, landing in queued_files():
+            target = target_for(name)
+            out.line(f":{path} -> {target}")
+            out.detail(f"  arriving in {inbox / landing} (Ctrl-C leaves it to arrive there)")
+            try:
+                if not client.wait_arrival(landing, out):
+                    print(f"ssync: :{path} arrived but failed its check", file=sys.stderr)
+                    ok = False
+                    continue
+                arrived = inbox / landing
+                if into_directory:
+                    assert inside is not None
+                    if target.resolve() != arrived.resolve():
+                        copy_file_atomic_in_dir(
+                            arrived,
+                            inside,
+                            Path(name).parts,
+                            client.arrival_identity,
+                            client.arrival_digest,
+                        )
+                    else:
+                        check_file_version(arrived, client.arrival_identity, client.arrival_digest)
+                else:
+                    resolved_target = target.resolve()
+                    if resolved_target != arrived.resolve():
+                        resolved_target.parent.mkdir(parents=True, exist_ok=True)
+                        copy_file_atomic(
+                            arrived,
+                            resolved_target,
+                            client.arrival_identity,
+                            client.arrival_digest,
+                        )
+                    else:
+                        check_file_version(arrived, client.arrival_identity, client.arrival_digest)
+                size_bytes = arrived.stat().st_size
+                out.count(size_bytes)
+                if not out.progress:
+                    out.detail(f"  {out.amount(size_bytes)}")
+                if isolated_batch_dir is not None:
+                    arrived.unlink(missing_ok=True)
+                    try:
+                        arrived.parent.rmdir()
+                    except OSError:
+                        pass
+            except (ControlError, OSError, ValueError) as exc:
+                if not take:
+                    raise
+                print(f"ssync: :{path} could not be saved: {exc}", file=sys.stderr)
+                ok = False
+    finally:
+        if isolated_batch_dir is not None:
+            try:
+                isolated_batch_dir.rmdir()
+            except OSError:
+                pass
     return ok
 
 
@@ -907,6 +1102,8 @@ def _run(args: argparse.Namespace, client: Client) -> int:
             raise UsageError("-c takes the whole command in quotes")
         return run_prompt(client, args.command)
     if not paths:
+        if args.rm:
+            raise UsageError("--rm deletes files on the peer; name them as :PATH")
         return run_prompt(client)
     if paths[0] == "pass" and len(paths) <= 3 and not any(p.startswith(":") for p in paths):
         return run_prompt(client, shlex.join(paths))  # ssync pass start, as at the prompt
@@ -924,10 +1121,10 @@ def _run(args: argparse.Namespace, client: Client) -> int:
             raise UsageError("--rm deletes files on the peer; name them as :PATH")
         for path in paths:
             if args.dry_run:
-                print(f"would delete {path}")
+                out.line(f"would delete {path}")
                 continue
             client.call("rm", path=remote_path(path[1:]))
-            print(f"deleted {path}")
+            out.line(f"deleted {path}")
         return 0
     if len(paths) == 1:
         if not remote[0]:
@@ -941,7 +1138,7 @@ def _run(args: argparse.Namespace, client: Client) -> int:
         return 0
     sources, destination = paths[:-1], paths[-1]
     client.limit_rate(args.bwlimit)
-    if args.timeout < 0:
+    if not math.isfinite(args.timeout) or args.timeout < 0:
         raise UsageError("--timeout is a number of seconds, or 0 to wait as long as it takes")
     client.stall_timeout_s = args.timeout
     if all(remote[:-1]) and not remote[-1]:

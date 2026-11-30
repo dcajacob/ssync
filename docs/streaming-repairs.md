@@ -13,10 +13,10 @@ uv run ssync lab --streaming-repairs --repair-policy weighted --repair-share .10
 uv run ssync lab --no-streaming-repairs  # comparison with the older sender
 ```
 
-The same streaming switch is available on `send`, normal batch synchronization,
-`receive`, and the daemon. The receiver only applies streaming rules when it
-receives a valid progress TLV, so older senders retain their existing behavior.
-The wire version and four frame types are unchanged.
+The node daemon (`ssyncd`) always uses streaming sessions. The receiver only
+applies streaming rules when it receives a valid progress TLV (`PRIMARY_FRONTIER`),
+so older senders retain their existing behavior. The version 2 wire format uses
+six frame types (`METADATA`, `DATA`, `REQUEST`, `STATUS`, optional `FEC`, `BEACON`).
 
 ## DATA scheduling
 
@@ -85,8 +85,8 @@ repair deadline is measured from the first original DATA attempt and never cuts
 short the original pass. Round limits count logical requests, once on first
 successful service, rather than scheduling slices or duplicate requests.
 
-`max_repair_rounds` separately limits requests that first start after EOF (64
-normally, 256 in the lab). At a round limit an already started request may finish;
+`max_repair_rounds` separately limits requests that first start after EOF (`0`
+/ unlimited in `ssyncd`, `64` in `SenderConfig`, `256` in the lab). At a round limit an already started request may finish;
 a hard time deadline or cancellation stops it. A bounded confirmation wait follows
 round exhaustion. A transfer waiting after EOF also has a 60-second silence limit,
 reset only by its own matching feedback or DATA service. This silence limit is
@@ -119,10 +119,11 @@ recovers, and the per-outage pass count starts again at the next outage. No
 per-chunk sender retry ledger or exponential backoff is added.
 
 `--uplink-loss-timeout-s` (5), `--uplink-repeat-after-s` (30), and
-`--uplink-recovery-hold-s` (2) are available on send, sync and lab;
-`--uplink-max-repeat-passes` (3) on send and sync. The repeat
-threshold must be at least the loss threshold. `--no-adaptive-feedback` disables
-this session policy; the legacy sender remains a comparison implementation.
+`--uplink-recovery-hold-s` (2) are available on `ssync lab` (and via
+`SenderConfig` alongside `uplink_max_repeat_passes` (3) and
+`adaptive_feedback`). The repeat threshold must be at least the loss threshold.
+`--no-adaptive-feedback` disables this session policy in the lab; the legacy
+sender remains a comparison implementation.
 
 Explicit `--no-feedback` or the lab's `open_loop_harsh` profile performs one
 unconfirmed pass with tail redundancy. It does not activate automatic outage

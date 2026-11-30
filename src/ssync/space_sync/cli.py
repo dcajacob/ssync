@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -22,6 +23,20 @@ from typing import Any
 from .config_file import load_cli_config_defaults
 
 TOOLS = ("monitor", "lab", "bench", "config", "term")
+_GROUND_MIN_PYTHON = (3, 11)
+
+
+def _check_ground_python(tool: str) -> int | None:
+    if sys.version_info < _GROUND_MIN_PYTHON:
+        found = f"{sys.version_info[0]}.{sys.version_info[1]}"
+        req = f"{_GROUND_MIN_PYTHON[0]}.{_GROUND_MIN_PYTHON[1]}"
+        print(
+            f"{tool} error: ssync {tool} requires Python {req} or newer "
+            f"(running Python {found}). ssyncd and the ssync client work on Python 3.9+.",
+            file=sys.stderr,
+        )
+        return 2
+    return None
 
 
 def _default_monitor_ipc_socket_for_dir(base_dir: Path) -> Path:
@@ -36,17 +51,22 @@ def _configure_logging(level_name: str) -> None:
 
 
 def build_monitor_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentParser:
-    from .daemon_cli import DEFAULT_PORT, default_root
+    from .daemon_cli import DEFAULT_PORT
 
     d = defaults or {}
     parser = argparse.ArgumentParser(
         prog="ssync monitor", description="Watch the node's transfers and the peer's files"
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        help="Read only this TOML config file instead of default locations",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
-        default=d.get("output_dir", default_root() / "inbox"),
-        help="The node's inbox (default: the default root's inbox)",
+        default=d.get("output_dir"),
+        help="Inbox to watch (default: the selected node's inbox)",
     )
     parser.add_argument(
         "--refresh-interval-s",
@@ -94,6 +114,9 @@ def _monitor_control_socket(args: argparse.Namespace) -> Path | None:
 
 
 def _run_monitor(args: argparse.Namespace) -> int:
+    blocked = _check_ground_python("monitor")
+    if blocked is not None:
+        return blocked
     try:
         from .monitor import run_monitor_tui
     except ModuleNotFoundError as exc:
@@ -106,14 +129,41 @@ def _run_monitor(args: argparse.Namespace) -> int:
         )
         return 2
 
+    if not math.isfinite(args.refresh_interval_s) or args.refresh_interval_s <= 0:
+        print(
+            "monitor error: --refresh-interval-s must be a positive finite number",
+            file=sys.stderr,
+        )
+        return 2
+    from .daemon_cli import default_root
+    from .node_control import ControlError, call
+
+    control = _monitor_control_socket(args)
+    output_dir = args.output_dir
+    ipc = args.monitor_ipc_socket
+    if output_dir is None and control is not None:
+        try:
+            status = call(control, {"op": "status"}, timeout=3)["status"]
+            if not status.get("inbox_dir"):
+                raise ControlError("the selected node has no inbox")
+            output_dir = Path(status["inbox_dir"])
+            if ipc is None and status.get("monitor_ipc_socket"):
+                ipc = Path(status["monitor_ipc_socket"])
+        except ControlError as exc:
+            print(f"monitor error: {exc}. Use --output-dir to select an inbox.", file=sys.stderr)
+            return 2
+    if output_dir is None:
+        output_dir = default_root() / "inbox"
     try:
         return run_monitor_tui(
-            output_dir=args.output_dir,
+            output_dir=output_dir,
             refresh_interval_s=args.refresh_interval_s,
-            monitor_ipc_socket=(
-                args.monitor_ipc_socket or _default_monitor_ipc_socket_for_dir(args.output_dir)
-            ),
-            control_socket=_monitor_control_socket(args),
+            monitor_ipc_socket=ipc or _default_monitor_ipc_socket_for_dir(output_dir),
+            control_socket=control,
+            follow_node_inbox=args.output_dir is None and control is not None,
+            follow_node_ipc=args.monitor_ipc_socket is None
+            and args.output_dir is None
+            and control is not None,
         )
     except KeyboardInterrupt:
         return 0
@@ -127,8 +177,9 @@ def _print_config(argv: list[str]) -> int:
     pre.add_argument("--config", type=Path, help="Read only this TOML file")
     known = pre.parse_args(argv)
     parser = build_parser(load_cli_config_defaults("node", explicit=known.config))
+    parsed = parser.parse_args([])
     values = {
-        action.dest: action.default
+        action.dest: getattr(parsed, action.dest)
         for action in parser._actions
         if action.option_strings and action.dest not in {"help", "version", "config"}
     }
@@ -154,13 +205,21 @@ def _main(argv: list[str] | None = None) -> int:
 
         return bench_main(argv[1:])
     if command == "lab":
+        blocked = _check_ground_python("lab")
+        if blocked is not None:
+            return blocked
         from .lab import main as lab_main
 
         return lab_main(argv[1:])
     if command == "config":
         return _print_config(argv[1:])
     if command == "monitor":
-        args = build_monitor_parser(load_cli_config_defaults("monitor")).parse_args(argv[1:])
+        pre = argparse.ArgumentParser(add_help=False)
+        pre.add_argument("--config", type=Path)
+        known, _ = pre.parse_known_args(argv[1:])
+        args = build_monitor_parser(
+            load_cli_config_defaults("monitor", explicit=known.config)
+        ).parse_args(argv[1:])
         _configure_logging(args.log_level)
         return _run_monitor(args)
     from .client_cli import main as client_main

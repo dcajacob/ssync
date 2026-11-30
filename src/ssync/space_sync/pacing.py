@@ -93,8 +93,13 @@ class DataPacing:
 
     def _budget(self, destination: Hashable, rate_bps: int, now: float) -> _Budget:
         budget = self._budgets.get(destination)
-        if budget is None or budget.rate != rate_bps:
+        if budget is None:
             budget = self._budgets[destination] = _Budget(rate_bps, now)
+        elif budget.rate != rate_bps:
+            # Preserve accrued credit across rate updates rather than wiping to
+            # zero, which would livelock concurrent handles sharing a group.
+            budget.rate = rate_bps
+            budget.updated = now
         return budget
 
     @staticmethod

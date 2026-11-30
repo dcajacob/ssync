@@ -1,6 +1,8 @@
 # Installation
 
-The supported runtime is Linux with Python 3.13 or 3.14.
+The supported runtime is Linux with **Python 3.9–3.15** for nodes and the CLI
+(`space` profile, zero third-party runtime dependencies), and **Python 3.11–3.15**
+for the terminal monitor and local link lab (`ground` profile).
 
 ## Space or ground profile
 

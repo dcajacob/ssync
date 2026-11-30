@@ -17,6 +17,7 @@ from textual.binding import Binding
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label, RichLog, Select, Static
 
+from .fec import FEC_PRESET_LABELS, FEC_PRESETS, parse_fec_spec
 from .lab import PROFILES, LabConfig, _profile_name, _request, _write_json, ground_request
 from .lab_link import validate_change
 from .lab_pacing import link_rate_bps
@@ -82,15 +83,17 @@ def _form_values(options: list[str]) -> tuple[str, str, str, str, str, str]:
 class LabApp(MonitorApp, inherit_bindings=False):
     TITLE = "Space Sync · Link Lab"
     DETAIL_CHROME_ROWS = 23  # no finished panel or rate line here
+    CHUNK_MAP_ROWS = 18  # the lab is for looking at holes, so its map is a panel
     BINDINGS = [
-        Binding("f5", "send_trial", "Send trial", priority=True),
-        Binding("f4", "focus_link", "Link controls", priority=True),
+        Binding("f5", "send_trial", "Send one", priority=True),
+        Binding("f4", "focus_link", "Link", priority=True),
         Binding("f6", "focus_payload", "Payload", priority=True),
         Binding("f7", "toggle_cycle", "Cycle", priority=True),
-        Binding("f8", "cancel_transfer", "Stop transfer", priority=True),
-        Binding("f9", "get_now", "Get file now", priority=True),
-        Binding("f10", "refresh_listing", "Refresh spacecraft files", priority=True),
-        Binding("f12,ctrl+q,ctrl+c", "quit_lab", "Stop lab", priority=True),
+        Binding("f8", "cancel_transfer", "Cancel", priority=True),
+        Binding("f9", "get_now", "Get file", priority=True),
+        Binding("f10", "refresh_listing", "Refresh files", priority=True),
+        Binding("f11", "reset_test", "Reset test", priority=True),
+        Binding("f12,ctrl+q,ctrl+c", "quit_lab", "Quit lab", priority=True),
     ]
     CSS = (
         _CHUNK_MAP_CSS
@@ -121,6 +124,7 @@ class LabApp(MonitorApp, inherit_bindings=False):
     .link-fields Input, .link-fields Select { width: 1fr; }
     .apply-link { width: auto; height: 1; margin-top: 1; }
     .effective { height: auto; min-height: 1; color: $text-muted; }
+    #outage-label { height: 1; }
     #outage-buttons { layout: grid; grid-size: 2; grid-columns: 1fr 1fr;
                       grid-rows: 1 1; grid-gutter: 0 1; height: 2; }
     #outage-buttons Button { width: auto; min-width: 10; }
@@ -129,6 +133,10 @@ class LabApp(MonitorApp, inherit_bindings=False):
     #profile-controls { height: 1; margin-bottom: 1; }
     #profile-select { width: 1fr; margin-right: 1; }
     #apply-profile { width: 16; min-width: 16; }
+    #fec-label { height: 1; }
+    #fec-controls { height: 1; margin-bottom: 1; }
+    #fec-select { width: 1fr; margin-right: 1; }
+    #apply-fec { width: 16; min-width: 16; }
     #control-feedback { height: auto; min-height: 2; padding: 0 1; }
     #event-logs { height: 10; min-height: 5; padding: 0 1; }
     .log-box { width: 1fr; border: round $secondary; }
@@ -147,6 +155,8 @@ class LabApp(MonitorApp, inherit_bindings=False):
         self._both_pending: set[str] = set()
         self._effective = {"down": _form_values(config.down), "up": _form_values(config.up)}
         self._profile_effective = _profile_name(config.down, config.up, config.profile)
+        self._fec_effective = parse_fec_spec(getattr(config, "fec", "none")).name
+        self._reset_seq = 0
         self._last_finished_trial = 0
         self._cycle_enabled = False
         self._stopping = False
@@ -159,11 +169,40 @@ class LabApp(MonitorApp, inherit_bindings=False):
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal(id="toolbar"):
-            yield Button("Send trial", id="send-trial", variant="success", compact=True)
             yield Button(
-                "Stop transfer", id="stop-transfer", variant="warning", compact=True, disabled=True
+                "Send one",
+                id="send-trial",
+                variant="success",
+                tooltip="Send the selected payload once (F5)",
+                compact=True,
             )
-            yield Button("Stop lab", id="stop-lab", variant="error", compact=True)
+            yield Button(
+                "Cancel",
+                id="stop-transfer",
+                variant="warning",
+                tooltip=(
+                    "Cancel the active single transfer; keeps received files "
+                    "and link settings (F8)"
+                ),
+                compact=True,
+                disabled=True,
+            )
+            yield Button(
+                "Reset test",
+                id="reset-test",
+                tooltip=(
+                    "Stop transfers, delete received files, clear ledger & zero counters; "
+                    "keeps link profile and FEC (F11)"
+                ),
+                compact=True,
+            )
+            yield Button(
+                "Quit lab",
+                id="stop-lab",
+                variant="error",
+                tooltip="Stop all workers and close the lab (F12 / Ctrl-Q)",
+                compact=True,
+            )
             yield Static("Receiver ready", id="trial-state", markup=False)
         with Horizontal(id="workspace"):
             with VerticalScroll(id="monitor-column"):
@@ -201,14 +240,17 @@ class LabApp(MonitorApp, inherit_bindings=False):
                 if self.config.node_mode:
                     yield DataTable(id="peer-files", cursor_type="row", zebra_stripes=True)
                 yield Button(
-                    "Reset backfill counter",
+                    "Zero backfills",
                     id="reset-counters",
-                    tooltip="Counts late or retransmitted chunks across trials; not packet loss",
+                    tooltip=(
+                        "Zero only the backfill counter; use Reset test in the toolbar "
+                        "to wipe received files, ledger, and all counters"
+                    ),
                     compact=True,
                 )
             with VerticalScroll(id="link-controls"):
                 yield Static("Link active", id="link-mode", markup=False)
-                yield Label("Profile · applies both directions", id="profile-label")
+                yield Label("Link profile · sets both directions & feedback", id="profile-label")
                 with Horizontal(id="profile-controls"):
                     yield Select(
                         [(_PROFILE_LABELS[name], name) for name in (*PROFILES, "custom")],
@@ -222,6 +264,30 @@ class LabApp(MonitorApp, inherit_bindings=False):
                         id="apply-profile",
                         variant="primary",
                         tooltip="Replace both forms with this profile while the transfer continues",
+                        compact=True,
+                    )
+                fec_options: list[tuple[str, str]] = [
+                    (label, FEC_PRESETS[key].name) for key, label in FEC_PRESET_LABELS
+                ]
+                if all(value != self._fec_effective for _, value in fec_options):
+                    fec_options.append((f"Custom · {self._fec_effective}", self._fec_effective))
+                yield Label("Protocol FEC · applies to next transfer", id="fec-label")
+                with Horizontal(id="fec-controls"):
+                    yield Select(
+                        fec_options,
+                        value=self._fec_effective,
+                        allow_blank=False,
+                        id="fec-select",
+                        compact=True,
+                    )
+                    yield Button(
+                        "Apply FEC",
+                        id="apply-fec",
+                        variant="primary",
+                        tooltip=(
+                            "Set packet-level FEC for subsequent transfers "
+                            "(useful for small antennas and open-loop links)"
+                        ),
                         compact=True,
                     )
                 for side, title in (
@@ -293,14 +359,39 @@ class LabApp(MonitorApp, inherit_bindings=False):
                             compact=True,
                         )
                         yield Static(id=f"{side}-effective", classes="effective", markup=False)
+                yield Label("Outages & link defaults", id="outage-label")
                 with Grid(id="outage-buttons"):
-                    yield Button("Both off", id="blackout", variant="warning", compact=True)
-                    yield Button("Return off", id="uplink-off", variant="warning", compact=True)
-                    yield Button("Restore", id="restore", compact=True)
                     yield Button(
-                        "Reset link",
+                        "Cut both",
+                        id="blackout",
+                        variant="warning",
+                        tooltip="Simulate blackout: drop 100% of packets in both directions",
+                        compact=True,
+                    )
+                    yield Button(
+                        "Cut return",
+                        id="uplink-off",
+                        variant="warning",
+                        tooltip=(
+                            "Simulate return-link outage: "
+                            "drop 100% of receiver → sender feedback"
+                        ),
+                        compact=True,
+                    )
+                    yield Button(
+                        "Resume link",
+                        id="restore",
+                        variant="success",
+                        tooltip="End outage and restore your current edited link settings",
+                        compact=True,
+                    )
+                    yield Button(
+                        "Startup link",
                         id="reset-link",
-                        tooltip="Restore the lab's startup settings",
+                        tooltip=(
+                            "Revert link impairments back to startup defaults "
+                            "(does not clear received files or test ledger)"
+                        ),
                         compact=True,
                     )
                 yield Static(
@@ -435,6 +526,7 @@ class LabApp(MonitorApp, inherit_bindings=False):
         )
 
     def _set_fields(self, side: str, values: tuple[str, str, str, str, str, str]) -> None:
+        self._effective[side] = values
         rate, unit, delay, loss, jitter, corrupt = values
         self.query_one(f"#{side}-rate", Input).value = rate
         self.query_one(f"#{side}-unit", Select).value = unit
@@ -467,6 +559,9 @@ class LabApp(MonitorApp, inherit_bindings=False):
         self.query_one("#apply-profile", Button).disabled = (
             controls_pending or self._stopping or selection not in PROFILES
         )
+        self.query_one("#fec-select", Select).disabled = controls_pending or self._stopping
+        self.query_one("#apply-fec", Button).disabled = controls_pending or self._stopping
+        self.query_one("#reset-test", Button).disabled = controls_pending or self._stopping
         for name in ("blackout", "uplink-off", "restore", "reset-link"):
             self.query_one(f"#{name}", Button).disabled = busy
 
@@ -487,7 +582,8 @@ class LabApp(MonitorApp, inherit_bindings=False):
                 "send": "Preparing test file…",
                 "cycle-start": "Starting cycle…",
                 "cycle-stop": "Stopping cycle and cancelling active transfers…",
-                "cancel-transfers": "Cancelling active transfers…",
+                "cancel-transfers": "Cancelling active transfer…",
+                "reset-test": "Resetting test (clearing files, ledger & counters)…",
             }.get(action, "Applying…")
         )
 
@@ -502,6 +598,30 @@ class LabApp(MonitorApp, inherit_bindings=False):
         if not button.disabled and not self._stopping:
             button.disabled = True
             self._submit("cancel-transfers")
+
+    def action_reset_test(self) -> None:
+        button = self.query_one("#reset-test", Button)
+        if not button.disabled and not self._stopping:
+            button.disabled = True
+            self._clear_requested_s = time.monotonic()
+            self._reset_local_ledger()
+            self._submit("reset-test")
+
+    def _update_completed_replays(self, events: list[dict[str, object]], now: float) -> None:
+        # In the lab, keep the active Transfers table strictly for in-flight
+        # transfers rather than flashing transient "Verified repeat" rows
+        # between files when tail-redundancy or open-loop repeat packets arrive.
+        self._completed_replays.clear()
+
+    def _reset_local_ledger(self) -> None:
+        self._reset_transfer_metrics()
+        self._last_finished_trial = 0
+        self._forward_sample = None
+        self._downlink_bps = None
+        self.backfill_baseline_by_id.clear()
+        self.last_backfill_by_id.clear()
+        self.last_completed_scan_s = 0.0
+        self.refresh_transfers()
 
     # The ground node: the spacecraft's files, and asking for one now.
 
@@ -531,8 +651,11 @@ class LabApp(MonitorApp, inherit_bindings=False):
         files = listing.get("files")
         if not isinstance(files, list) or files == self._spacecraft_files:
             return
-        self._spacecraft_files = files
         row = table.cursor_row
+        if 0 <= row < len(self._spacecraft_files):
+            selected = self._spacecraft_files[row].get("path")
+            row = next((i for i, entry in enumerate(files) if entry.get("path") == selected), row)
+        self._spacecraft_files = files
         table.clear()
         for entry in files:
             table.add_row(
@@ -589,6 +712,8 @@ class LabApp(MonitorApp, inherit_bindings=False):
             self.action_send_trial()
         elif name == "stop-transfer":
             self.action_cancel_transfer()
+        elif name == "reset-test":
+            self.action_reset_test()
         elif name == "stop-lab":
             self.action_quit_lab()
         elif name == "reset-counters":
@@ -599,20 +724,29 @@ class LabApp(MonitorApp, inherit_bindings=False):
             profile = self.query_one("#profile-select", Select).value
             if isinstance(profile, str) and profile in PROFILES:
                 self._submit("profile", profile=profile)
+        elif name == "apply-fec":
+            fec_value = self.query_one("#fec-select", Select).value
+            if isinstance(fec_value, str):
+                self._submit("fec", fec=fec_value)
         elif name in {"apply-down", "apply-up"}:
             side = name.removeprefix("apply-")
-            rate, unit, delay, loss, jitter, corrupt = self._fields(side)
-            changes = {
-                key: value
-                for key, value in (
-                    ("rate", f"{rate}{unit}" if rate else ""),
-                    ("delay", f"{delay}ms" if delay else ""),
-                    ("loss", f"{loss}%" if loss else ""),
-                    ("jitter", f"{jitter}ms" if jitter else ""),
-                    ("corrupt", f"{corrupt}%" if corrupt else ""),
-                )
-                if value
-            }
+            fields = self._fields(side)
+            previous = self._effective[side]
+            changes = {}
+            if fields[:2] != previous[:2] and fields[0]:
+                changes["rate"] = fields[0] + fields[1]
+            for key, unit, value, old in zip(
+                ("delay", "loss", "jitter", "corrupt"),
+                ("ms", "%", "ms", "%"),
+                fields[2:],
+                previous[2:],
+                strict=True,
+            ):
+                if value and value != old:
+                    changes[key] = value + unit
+            if not changes:
+                self._feedback("No link settings changed")
+                return
             try:
                 _, changes = validate_change(side, changes)
             except ValueError as exc:
@@ -659,6 +793,10 @@ class LabApp(MonitorApp, inherit_bindings=False):
         if self.config.node_mode:
             self._poll_ground()
         state = _json(self.root / "lab-status.json")
+        remote_reset_seq = int(state.get("reset_seq", 0) or 0)
+        if remote_reset_seq > self._reset_seq:
+            self._reset_seq = remote_reset_seq
+            self._reset_local_ledger()
         if isinstance(state.get("source"), dict):
             self._update_source_title(state["source"])
         running = bool(state.get("primary_running", state.get("sender_running")))
@@ -671,9 +809,10 @@ class LabApp(MonitorApp, inherit_bindings=False):
         cycle_button.label = "Stop cycle" if self._cycle_enabled else "Start cycle"
         cycle_button.variant = "warning" if self._cycle_enabled else "success"
         cycle_button.tooltip = (
-            "Stop repeating and cancel all active transfers; keep the lab running"
+            "Stop the cycle and cancel all active transfers; keep the lab running"
             if self._cycle_enabled
-            else "Repeat all six file sizes and the nested-folder test"
+            else "Send all six file sizes and the nested-folder test "
+            "(stops once confirmed in bidirectional mode; repeats in unidirectional mode)"
         )
         active = cycle.get("active")
         if self._cycle_enabled:
@@ -687,6 +826,9 @@ class LabApp(MonitorApp, inherit_bindings=False):
                     cycle_text = f"Current pass sent · replay in {due:.0f}s"
                 else:
                     cycle_text = "Replaying current pass"
+            elif cycle.get("confirming_pass"):
+                sent_pass = max(1, int(cycle.get("next_pass", 2)) - 1)
+                cycle_text = f"Pass {sent_pass} sent · confirming transfers"
             else:
                 info = active or {
                     "pass": cycle.get("next_pass", 1),
@@ -704,7 +846,13 @@ class LabApp(MonitorApp, inherit_bindings=False):
                 if active and payload in {*PAYLOADS, "nested"}:
                     self.query_one("#payload-select", Select).value = payload
         else:
-            cycle_text = "Cancelling transfers" if state.get("cancelling") else "Cycle stopped"
+            cycle_text = (
+                "Cancelling transfers"
+                if state.get("cancelling")
+                else "Cycle complete"
+                if cycle.get("finished")
+                else "Cycle stopped"
+            )
         if cycle.get("completed", 0):
             cycle_text += f"\n{cycle.get('passed', 0)} passed · {cycle.get('failed', 0)} failed"
         if cycle.get("cancelled"):
@@ -719,6 +867,8 @@ class LabApp(MonitorApp, inherit_bindings=False):
                     if cycle.get("failed") or cycle.get("error")
                     else "yellow"
                     if self._cycle_enabled
+                    else "green"
+                    if cycle.get("finished")
                     else "grey62"
                 ),
             )
@@ -809,6 +959,16 @@ class LabApp(MonitorApp, inherit_bindings=False):
                 f" · DATA {session.get('primary_chunks', 0)}/"
                 f"{session.get('repair_chunks', 0)} new/repair"
             )
+            fec_name = str(state.get("fec") or session.get("fec") or "none")
+            fec_sent = int(session.get("fec_packets_sent", 0) or 0)
+            if fec_name != "none" or fec_sent:
+                text += f" · FEC {fec_name} ({fec_sent} parity)"
+        if state.get("fec"):
+            live_fec = parse_fec_spec(state["fec"]).name
+            fec_selector = self.query_one("#fec-select", Select)
+            if fec_selector.value == self._fec_effective:
+                fec_selector.value = live_fec
+            self._fec_effective = live_fec
         if session.get("uplink_mode") == "uplink_lost":
             due = session.get("repeat_due_in_s", 0) or 0
             text += (
@@ -847,9 +1007,9 @@ class LabApp(MonitorApp, inherit_bindings=False):
         for side in ("down", "up"):
             options = link.get(f"{side}_netem", getattr(self.config, side))
             values = _form_values(options)
+            # Compare edits to the settings actually displayed when editing began.
             if self._fields(side) == self._effective[side]:
                 self._set_fields(side, values)
-            self._effective[side] = values
             offline = mode == "blackout" or (mode == "uplink-off" and side == "up")
             effective = f"{'Saved' if offline else 'Live'} netem: {shlex.join(options)}"
             if side == "down" and self.config.rate_bps > 0:

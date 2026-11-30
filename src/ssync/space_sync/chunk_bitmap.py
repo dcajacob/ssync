@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass
 
 from rich.style import Style
 from rich.text import Text
+
+from .compat import slotted_dataclass
 
 RECEIVED = "green"
 MISSING = "red"
@@ -14,7 +15,7 @@ PENDING = "grey23"
 LAST_ARRIVAL = "cyan"
 
 
-@dataclass(frozen=True, slots=True)
+@slotted_dataclass(frozen=True)
 class ChunkPage:
     start: int
     stop: int

@@ -528,7 +528,9 @@ def test_repeat_cycle_wraps_and_stops_without_another_trial(
         str(source),
         str(tmp_path / "cycle-monitor.sock"),
         "clean",
-        ["rate", "500mbit"],
+        # Exercise cycle transitions without overwhelming a Python UDP
+        # receiver during the 256 MiB leg on a shared test runner.
+        ["rate", "80mbit"],
         ["rate", "50mbit"],
         42,
         0,
@@ -589,34 +591,34 @@ def test_repeat_cycle_wraps_and_stops_without_another_trial(
             response = root / "control-responses" / f"{request_id}.json"
             await wait_for(response.exists)
             assert json.loads(response.read_text())["success"]
-            # Trials overlap after primary EOF, so a large one can still be
-            # verifying when later small ones finish; Stop would cancel it.
+            # Bidirectional cycles send one pass and stop automatically once
+            # every payload in that pass is confirmed down.
             first_results = [
-                root / f"result-{number:03d}.json" for number in range(1, len(CYCLE_PAYLOADS) + 2)
+                root / f"result-{number:03d}.json" for number in range(1, len(CYCLE_PAYLOADS) + 1)
             ]
             await wait_for(
                 lambda: (
                     all(path.exists() for path in first_results)
-                    and status()["cycle"]["completed"] >= len(first_results)
+                    and not status()["cycle"]["enabled"]
+                    and not status()["sender_running"]
                 )
             )
-            await pilot.press("f7")
-            await wait_for(
-                lambda: not status()["cycle"]["enabled"] and not status()["sender_running"]
-            )
+            assert status()["cycle"]["finished"] is True
             stopped_at = status()["trial"]
+            assert stopped_at == len(CYCLE_PAYLOADS)
             await pilot.pause(1.1)
             assert status()["trial"] == stopped_at
-            for trial, payload in enumerate((*CYCLE_PAYLOADS, CYCLE_PAYLOADS[0]), 1):
+            for trial, payload in enumerate(CYCLE_PAYLOADS, 1):
                 result = json.loads((root / f"result-{trial:03d}.json").read_text())
                 assert result["success"] and result["source"]["payload"] == payload
-                assert result["cycle"]["pass"] == (1 if trial <= 7 else 2)
-                assert result["cycle"]["step"] == (trial - 1) % 7 + 1
+                assert result["cycle"]["pass"] == 1
+                assert result["cycle"]["step"] == trial
                 if payload in PAYLOADS:
                     assert result["source"]["size"] == PAYLOADS[payload][1]
                 else:
                     assert len(result["files"]) == 5 and all(f["success"] for f in result["files"])
-            assert status()["cycle"]["passed"] >= 8 and status()["cycle"]["failed"] == 0
+            assert status()["cycle"]["passed"] == len(CYCLE_PAYLOADS)
+            assert status()["cycle"]["failed"] == 0
             assert json.loads((root / "network.json").read_text())["receiver_pid"] == receiver_pid
             assert not app.query_one("#send-trial", Button).disabled
             (tmp_path / "cycle-dashboard.svg").write_text(app.export_screenshot())
@@ -1804,9 +1806,15 @@ def test_feedback_recovery_credits_retained_cycle_transaction_once(
             first = read("trial-001-source.json")
             prefix = first["receiver_prefix"]
             request("profile", profile="clean")
-            # Feedback heals the retained transaction once, then starts fresh
-            # ones. Wait until that handoff has occurred before inspecting it.
-            wait_for(lambda: any("receiver_prefix" not in source for source in sources()))
+            # Feedback heals the retained transaction once, then stops the
+            # bidirectional cycle once confirmed.
+            wait_for(
+                lambda: (
+                    not read("lab-status.json")["cycle"]["enabled"]
+                    and read("lab-status.json")["cycle"]["finished"]
+                    and not read("lab-status.json")["sender_running"]
+                )
+            )
             repeated = [
                 (number, source)
                 for number, source in enumerate(sources(), 1)
@@ -1821,7 +1829,15 @@ def test_feedback_recovery_credits_retained_cycle_transaction_once(
             assert healed["sender"]["settings"]["enable_feedback"]
             assert healed["already_received"] and not healed["success"]
             assert sum(result["success"] for result in results) == 1
-            request("cycle-stop")
+            # A subsequent bidirectional cycle starts a fresh transaction.
+            request("cycle-start")
+            wait_for(lambda: any("receiver_prefix" not in source for source in sources()))
+            wait_for(
+                lambda: (
+                    not read("lab-status.json")["cycle"]["enabled"]
+                    and read("lab-status.json")["cycle"]["finished"]
+                )
+            )
             request("stop")
             process.wait(timeout=10)
         finally:
@@ -2119,10 +2135,19 @@ def test_cycle_replays_original_transfers_until_uplink_recovers(
             else:
                 request("configure", direction="up", changes={"loss": "0%"})
             wait_for((root / "result-001.json").exists)
+            wait_for((root / "result-002.json").exists)
             first = read("result-001.json")
             assert first["success"] and first["sender"]["repeated_chunks"] > 0
-            wait_for((root / "trial-003-source.json").exists)
-            assert read("trial-003-source.json")["cycle"]["pass"] == 2
+            # Once Pass 1 is confirmed down on the bidirectional link, the cycle
+            # stops automatically without starting a second pass.
+            wait_for(
+                lambda: (
+                    not read("lab-status.json")["cycle"]["enabled"]
+                    and read("lab-status.json")["cycle"]["finished"]
+                    and not read("lab-status.json")["sender_running"]
+                )
+            )
+            assert not (root / "trial-003-source.json").exists()
             assert not read("lab-status.json")["cycle"]["outage_replay"]
             request("stop")
             process.wait(timeout=10)

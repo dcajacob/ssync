@@ -213,19 +213,24 @@ def test_take_removes_the_file_only_after_it_has_arrived(
     wait_for(lambda: not (export / "logs" / "a.bin").exists())
 
 
-@pytest.mark.parametrize("case", ["unconfirmed", "changed", "confirmed"])
+@pytest.mark.parametrize("case", ["unconfirmed", "changed", "preserved_mtime", "confirmed"])
 def test_a_taken_file_is_removed_only_when_confirmed_and_unchanged(
     tmp_path: Path, case: str
 ) -> None:
     from types import SimpleNamespace
 
     from ssync.space_sync.node_requests import RequestServer
+    from ssync.space_sync.storage import file_identity
 
     source = tmp_path / "taken.bin"
     source.write_bytes(b"first")
     version = os.lstat(source)
     if case == "changed":
         source.write_bytes(b"written again while it was being sent")
+    if case == "preserved_mtime":
+        source.write_bytes(b"other")
+        os.utime(source, ns=(version.st_atime_ns, version.st_mtime_ns))
+        assert source.stat().st_ctime_ns != version.st_ctime_ns
     over = threading.Event()
     over.set()
 
@@ -233,12 +238,12 @@ def test_a_taken_file_is_removed_only_when_confirmed_and_unchanged(
         result = SimpleNamespace(completed=completed)
         return SimpleNamespace(done=over, carried=False, wait=lambda: result, **more)
 
-    handle = ended(case != "unconfirmed")
+    handle = ended(case != "unconfirmed", identity=file_identity(version))
     if case == "confirmed":
         # Cut short by silence, then carried on: the attempt that finished it counts.
         handle = ended(False, successor=handle)
         handle.carried, handle.resumed = True, over
-    RequestServer._remove_once_confirmed(handle, source, version)
+    RequestServer._remove_once_confirmed(handle, source)  # type: ignore[arg-type]
     assert source.exists() == (case != "confirmed")
 
 
@@ -562,3 +567,52 @@ def test_dot_names_are_not_offered_to_the_peer(tmp_path: Path) -> None:
             with pytest.raises(RequestRefused) as refused:
                 ground.requests.get(hidden)
             assert refused.value.result == ResultCode.NOT_FOUND
+
+
+def test_busy_at_deadline_remains_a_file_refusal(
+    link: tuple[Endpoint, Endpoint], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync.frames import (
+        decode_frame,
+        decode_request,
+        decode_status,
+        encode_request_result,
+    )
+
+    _, asking = link
+
+    def busy(raw: bytes, peer: tuple[str, int]) -> None:
+        request = decode_request(decode_frame(raw).payload)
+        status = decode_status(
+            decode_frame(encode_request_result(request.token, ResultCode.BUSY)).payload
+        )
+        asking.requests.resolve(status)
+
+    monkeypatch.setattr(asking, "send_control", busy)
+    with pytest.raises(RequestRefused) as refusal:
+        asking.requests.get("first", timeout=0.15)
+    assert refusal.value.result == ResultCode.BUSY
+
+
+def test_verified_listing_after_busy_is_still_accepted(
+    link: tuple[Endpoint, Endpoint], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync.frames import (
+        decode_frame,
+        decode_request,
+        decode_status,
+        encode_request_result,
+    )
+    from ssync.space_sync.types import ContentKind
+
+    _, asking = link
+
+    def answer(raw: bytes, peer: tuple[str, int]) -> None:
+        token = decode_request(decode_frame(raw).payload).token
+        asking.requests.resolve(
+            decode_status(decode_frame(encode_request_result(token, ResultCode.BUSY)).payload)
+        )
+        asking.requests.deliver(token, ContentKind.DIRECTORY_LISTING, b'{"path":"second"}')
+
+    monkeypatch.setattr(asking, "send_control", answer)
+    assert asking.requests.list_files(timeout=0.2) == [{"path": "second"}]

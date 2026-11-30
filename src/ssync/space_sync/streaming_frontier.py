@@ -1,10 +1,14 @@
 """Mature primary progress without mistaking a paused stream for its EOF."""
 
+from __future__ import annotations
+
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import field
+
+from .compat import slotted_dataclass
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class PrimaryFrontier:
     advertised: int = 0
     observed: int = 0

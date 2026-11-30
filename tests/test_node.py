@@ -128,8 +128,19 @@ def test_control_channel_drives_the_node(linked: tuple[Node, Node, Path], tmp_pa
     wait_for(lambda: ground.endpoint.link_state() == "two-way")
     status = call(sock, {"op": "status"})["status"]
     assert status["link"] == "two-way" and status["peer"].endswith(f":{craft.endpoint.bind_port}")
-    assert [f["path"] for f in call(sock, {"op": "ls"})["files"]] == ["log.txt"]
+    assert status["chunk_size"] == ground.config.sender.chunk_size
+    assert status["max_data_rate_bps"] == ground.config.sender.max_data_rate_bps
+    assert status["dscp"] == ground.config.sender.dscp and status["wait_for_pass"] is False
     wait_for(lambda: bool(call(sock, {"op": "ls", "cached": True})["files"]))
+    # A whole listing asked for by hand is what the cached one shows from then on;
+    # a narrowed one is not.
+    ground.endpoint.peer_listing = None
+    assert [f["path"] for f in call(sock, {"op": "ls"})["files"]] == ["log.txt"]
+    cached = call(sock, {"op": "ls", "cached": True})["files"]
+    assert [f["path"] for f in cached] == ["log.txt"]
+    assert call(sock, {"op": "status"})["status"]["peer_listing_age_s"] < 5
+    assert call(sock, {"op": "ls", "pattern": "*.nothing"})["files"] == []
+    assert call(sock, {"op": "ls", "cached": True})["files"] == cached
     call(sock, {"op": "get", "path": "log.txt", "now": True})
     wait_for(lambda: (tmp_path / "ground" / "in" / "log.txt").exists())
     upload = tmp_path / "command.bin"
@@ -220,7 +231,7 @@ def test_monitor_shows_peer_files_and_gets_one_now(
 ) -> None:
     import asyncio
 
-    from textual.widgets import DataTable
+    from textual.widgets import Static
 
     from ssync.space_sync.monitor import MonitorApp
 
@@ -235,9 +246,8 @@ def test_monitor_shows_peer_files_and_gets_one_now(
                 await pilot.pause(0.05)
                 if app.peer_files:
                     break
-            table = app.query_one("#peer-files", DataTable)
             assert [entry["path"] for entry in app.peer_files] == ["log.txt"]
-            assert "two-way" in str(table.border_subtitle)
+            assert "two-way" in str(app.query_one("#linkbar", Static).render())
             await pilot.press("g")
             for _ in range(100):
                 await pilot.pause(0.05)
@@ -251,7 +261,7 @@ def test_monitor_shows_peer_files_and_gets_one_now(
 def test_monitor_reports_an_unreachable_node(tmp_path: Path) -> None:
     import asyncio
 
-    from textual.widgets import DataTable
+    from textual.widgets import Static
 
     from ssync.space_sync.monitor import MonitorApp
 
@@ -260,8 +270,7 @@ def test_monitor_reports_an_unreachable_node(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(120, 60)) as pilot:
             await pilot.pause(0.3)
-            subtitle = str(app.query_one("#peer-files", DataTable).border_subtitle)
-            assert "node unreachable" in subtitle
+            assert "node unreachable" in str(app.query_one("#linkbar", Static).render())
             await pilot.press("g")
             await pilot.pause(0.1)
             assert app.status_message is not None and "No peer file" in app.status_message[0]
@@ -436,8 +445,10 @@ def test_outbox_completes_a_file_over_a_lossy_one_way_link_by_repeated_passes(
             outbox_open_loop_passes=12,
             outbox_pass_interval_s=0.2,
         )
+        # Suppress the return path before startup, including the first beacon
+        # and any automatic listing request it could otherwise start.
+        craft.endpoint._dispatch = lambda raw, addr: None  # type: ignore[method-assign]
         with craft:
-            craft.endpoint._dispatch = lambda raw, addr: None  # type: ignore[method-assign]
             wait_for(lambda: received.exists(), timeout=60)
             assert received.read_bytes() == payload.read_bytes()
             [row] = craft.outbox_status()
@@ -664,7 +675,10 @@ def test_outbox_retries_resume_under_the_same_identity(
     try:
         transfer_id, digest = os.urandom(16), os.urandom(32)
         craft._outbox["a.bin"] = _OutboxEntry(
-            (info.st_size, info.st_mtime_ns), "incomplete", transfer_id=transfer_id, digest=digest
+            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+            "incomplete",
+            transfer_id=transfer_id,
+            digest=digest,
         )
         monkeypatch.setattr(craft.endpoint, "link_state", lambda: "two-way")
         craft._scan_outbox()
@@ -674,7 +688,10 @@ def test_outbox_retries_resume_under_the_same_identity(
 
         # With nobody answering, the retry sends the whole file, still resuming.
         craft._outbox["a.bin"] = _OutboxEntry(
-            (info.st_size, info.st_mtime_ns), "incomplete", transfer_id=transfer_id, digest=digest
+            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+            "incomplete",
+            transfer_id=transfer_id,
+            digest=digest,
         )
         craft.session().cancel_transfer(craft.session().live_handles()[0])
         wait_for(lambda: not craft.session().live_handles())
@@ -1224,10 +1241,11 @@ def test_many_files_sent_at_once_are_queued_and_the_client_answered_at_once(
             assert waiting["queued"] and not waiting["done"] and waiting["size"] == 20_000
             assert len(craft.session().live_handles()) <= 4
             for transfer_id in pushed:
-                wait_for(
-                    lambda t=transfer_id: call(sock, {"op": "progress", "transfer_id": t})["done"],
-                    40,
-                )
+
+                def finished(t: str = transfer_id) -> bool:
+                    return bool(call(sock, {"op": "progress", "transfer_id": t})["done"])
+
+                wait_for(finished, 40)
                 done = call(sock, {"op": "progress", "transfer_id": transfer_id})
                 assert done["outcome"] == "verified_complete" and not done.get("queued")
             # What cannot be sent at all is still refused on the spot.
@@ -1337,3 +1355,526 @@ def test_packets_from_elsewhere_are_reported_not_dropped_in_silence(
     assert (
         f"ignored 3 packets from other addresses (last from {came_from})" in capsys.readouterr().out
     )
+
+
+@pytest.mark.parametrize("op", ["get", "take"])
+def test_accepted_fetch_reports_a_source_lost_in_the_queue(
+    ports: tuple[int, int],
+    tmp_path: Path,
+    op: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from threading import Event
+
+    from ssync.space_sync.client_cli import Client
+
+    export = tmp_path / "export"
+    export.mkdir()
+    source = export / "gone"
+    source.write_bytes(b"original")
+    (export / "next").write_bytes(b"next")
+    with (
+        make_node(*ports, tmp_path / "a", export_dir=export, allow_delete=True) as serving,
+        make_node(ports[1], ports[0], tmp_path / "b") as asking,
+        ControlServer(asking, tmp_path / "local.sock") as control,
+    ):
+        control.start()
+        release = Event()
+        try:
+            server = serving.endpoint._server
+            assert server is not None
+            server._files.submit(release.wait, 8)
+            client = Client(control.path)
+            client.stall_timeout_s = 6
+            landing = client.fetch("gone", take=op == "take")
+            if op == "get":
+                # Delay a real status response beyond the old one-second probe.
+                import threading
+
+                from ssync.space_sync.types import ResultCode
+
+                answer = server._answer
+
+                def delayed(token: bytes, result: ResultCode, addr: tuple[str, int]) -> None:
+                    if result == ResultCode.NOT_FOUND:
+                        threading.Timer(1.25, answer, args=(token, result, addr)).start()
+                    else:
+                        answer(token, result, addr)
+
+                monkeypatch.setattr(server, "_answer", delayed)
+            if op == "take":
+                # A partial from an earlier version can remain in the inbox.
+                receiver = asking.endpoint.receiver
+                assert receiver is not None
+                progress = receiver.transfer_progress
+                monkeypatch.setattr(
+                    receiver,
+                    "transfer_progress",
+                    lambda path: (3, 8) if path == landing else progress(path),
+                )
+            assert not client.call("arrived", path=landing)["arrived"]
+            source.unlink()
+            client.fetch("next")
+            release.set()
+            assert client.wait_arrival("next")
+            with pytest.raises(ControlError, match="NOT_FOUND") as failure:
+                client.wait_arrival(landing, poll_s=0.05)
+            assert failure.value.result == "not_found"
+            assert not (tmp_path / "b/in/gone").exists()
+        finally:
+            release.set()
+            control.stop()
+
+
+@pytest.mark.parametrize("op", ["push", "get"])
+def test_urgent_file_uses_a_reserved_slot_behind_blocked_bulk_work(
+    ports: tuple[int, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    op: str,
+) -> None:
+    from threading import Event
+    from typing import Any
+
+    from ssync.space_sync.sender_session import TransferHandle
+
+    export = tmp_path / "export"
+    export.mkdir()
+    for name in ("one", "two", "three", "four", "urgent"):
+        (export / name).write_bytes(b"x" * (20 if name == "urgent" else 300_000))
+    slow = SenderConfig(
+        chunk_size=1000,
+        feedback_wait_s=0.3,
+        max_data_rate_bps=400_000,
+        max_live_files=4,
+    )
+    with (
+        make_node(
+            *ports, tmp_path / "a", export_dir=export, sender=slow, auto_list=False
+        ) as sending,
+        make_node(ports[1], ports[0], tmp_path / "b", auto_list=False) as receiving,
+    ):
+        session = sending.session()
+        submit = session.submit
+        fourth = Event()
+
+        def observed(source: Path, **kwargs: Any) -> TransferHandle:
+            if source.name == "four":
+                fourth.set()
+            return submit(source, **kwargs)
+
+        monkeypatch.setattr(session, "submit", observed)
+        control = ControlServer(sending if op == "push" else receiving, tmp_path / "local.sock")
+        try:
+            for name in ("one", "two", "three", "four", "urgent"):
+                if name == "urgent":
+                    assert fourth.wait(4)
+                    assert len(session.live_handles()) == 3 and session.can_submit(20, name)
+                control.dispatch(
+                    {"op": op, "source": str(export / name), "path": name, "now": name == "urgent"}
+                )
+            target = tmp_path / "b/in/urgent"
+            wait_for(target.exists, timeout=4)
+            assert target.read_bytes() == (export / "urgent").read_bytes()
+            assert all(
+                not (tmp_path / "b/in" / n).exists() for n in ("one", "two", "three", "four")
+            )
+        finally:
+            sending.stop()
+            control.stop()
+
+
+def test_fetch_watches_survive_large_batches_and_ignore_old_completions(
+    ports: tuple[int, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssync.space_sync.manifest import TransferManifest
+    from ssync.space_sync.types import MetadataType, ReceivedTransferInfo
+
+    with make_node(*ports, tmp_path / "node") as node:
+        rx = node.endpoint.receiver
+        assert rx is not None
+        inbox = rx.config.output_dir
+        (inbox / "first").write_bytes(b"old")
+
+        def complete(path: str, data: bytes, token: str | None = None) -> None:
+            manifest = TransferManifest.from_bytes(raw=data, file_name=path, chunk_size=10)
+            if token is not None:
+                manifest.metadata[int(MetadataType.IN_REPLY_TO)] = bytes.fromhex(token)
+            with rx._lock:
+                rx._remember_terminal_locked(
+                    manifest,
+                    "127.0.0.1",
+                    ReceivedTransferInfo(manifest.transfer_id.hex(), path, True),
+                )
+
+        complete("first", b"old")
+        monkeypatch.setattr(node.endpoint.requests, "get", lambda *a, **kw: kw["token"])
+        with ControlServer(node, tmp_path / "local.sock") as control:
+            first = control.dispatch({"op": "get", "path": "first"})
+            for i in range(257):
+                control.dispatch({"op": "get", "path": str(i)})
+            query = {"op": "arrived", "path": "first", "request_id": first["request_id"]}
+            assert control.dispatch(query) == {"arrived": False}
+            (inbox / "first").write_bytes(b"new version")
+            complete("first", b"unsolicited")
+            assert control.dispatch(query) == {"arrived": False}
+            complete("first", b"new version", first["request_id"])
+            for i in range(1100):
+                complete(str(i), b"more")
+            assert control.dispatch(query) == {"arrived": True, "verified": True, "size": 11}
+            control.dispatch({"op": "get", "path": "first"})
+            with pytest.raises(ValueError, match="no current fetch record"):
+                control.dispatch(query)
+            assert control.dispatch({"op": "arrived", "path": "first"}) == {"arrived": False}
+
+
+def test_only_a_full_export_listing_updates_the_monitor_cache(
+    ports: tuple[int, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = make_node(*ports, tmp_path / "node", allow_anywhere=True)
+    files = [{"path": "outbox.bin"}]
+    monkeypatch.setattr(node.endpoint.requests, "list_files", lambda *a, **k: files)
+    with ControlServer(node, tmp_path / "local.sock") as control:
+        assert control.dispatch({"op": "ls"})["files"] == files
+        cached = files
+        for extra in ({"path": "/"}, {"path": "subdir"}, {"recursive": False}, {"pattern": "*"}):
+            files = [{"path": "other.bin"}]
+            assert control.dispatch({"op": "ls", **extra})["files"] == files
+            assert control.dispatch({"op": "ls", "cached": True})["files"] == cached
+
+
+def test_outbox_saves_changed_records_and_retries_failed_writes(
+    ports: tuple[int, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    outbox = tmp_path / "out"
+    outbox.mkdir()
+    source = outbox / "big"
+    source.write_bytes(b"too large")
+    node = make_node(*ports, tmp_path, outbox_dir=outbox, sender=SenderConfig(max_live_bytes=1))
+    path = node._state_file()
+    assert path is not None
+    with monkeypatch.context() as patch:
+
+        def fail(*args: object) -> None:
+            raise OSError("disk full")
+
+        patch.setattr(Path, "replace", fail)
+        # Size refusal happens at admission.
+        with make_node(ports[1], ports[0], tmp_path / "other"):
+            node.endpoint.start()
+            try:
+                node._scan_outbox()
+                assert node._outbox_dirty and not path.exists()
+            finally:
+                node.endpoint.stop()
+    node._scan_outbox()
+    assert json.loads(path.read_text())["big"]["outcome"] == "refused"
+    with path.open() as saved:
+        node._scan_outbox()
+        node._scan_outbox(walk=False)
+        assert path.stat().st_ino == os.fstat(saved.fileno()).st_ino
+    source.unlink()
+    node._scan_outbox()
+    assert json.loads(path.read_text()) == {}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_outbox_detects_same_timestamp_replacement(
+    ports: tuple[int, int], tmp_path: Path, legacy: bool
+) -> None:
+    import json
+
+    out = tmp_path / "out"
+    out.mkdir()
+    source = out / "same"
+    source.write_bytes(b"first")
+    dest = tmp_path / "b/in/same"
+    with make_node(ports[1], ports[0], tmp_path / "b"):
+        with make_node(*ports, tmp_path / "a", outbox_dir=out) as sender:
+            wait_for(lambda: outbox_states(sender).get("same") == "verified_complete")
+            state_file = sender._state_file()
+            assert state_file is not None and dest.read_bytes() == b"first"
+        if legacy:
+            data = json.loads(state_file.read_text())
+            for key in ("dev", "ino", "ctime_ns"):
+                del data["same"][key]
+            state_file.write_text(json.dumps(data))
+        original = source.stat()
+        new = out / ".new"
+        new.write_bytes(b"other")
+        os.utime(new, ns=(original.st_atime_ns, original.st_mtime_ns))
+        new.replace(source)
+        with make_node(*ports, tmp_path / "a", outbox_dir=out):
+            wait_for(lambda: dest.read_bytes() == b"other")
+
+
+def test_control_collision_preserves_file_and_parent(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    import stat
+
+    parent = tmp_path / "shared"
+    parent.mkdir(mode=0o755)
+    parent.chmod(0o755)
+    path = parent / "node.sock"
+    path.write_text("keep")
+    node = make_node(*ports, tmp_path / "node")
+    with pytest.raises(ValueError, match="not a socket"):
+        ControlServer(node, path)
+    assert path.read_text() == "keep"
+    path.unlink()
+    with ControlServer(node, path):
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+
+
+def test_instances_use_state_directory_and_config_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import daemon_cli
+
+    monkeypatch.delenv("SSYNC_ROOT", raising=False)
+    example = Path(__file__).resolve().parents[1] / "packaging/node.example.toml"
+    for name in ("first", "second"):
+        root = tmp_path / name
+        monkeypatch.setenv("STATE_DIRECTORY", str(root))
+        args = daemon_cli.parse_args(["--config", str(example)])
+        assert daemon_cli.resolve_directories(args)["inbox"] == root / "inbox"
+    monkeypatch.setenv("SSYNC_ROOT", str(tmp_path / "manual"))
+    assert daemon_cli.default_root() == tmp_path / "manual"
+
+
+@pytest.mark.parametrize("program", ["ssyncd", "ssync"])
+def test_invalid_toml_peer_is_configuration_error(tmp_path: Path, program: str) -> None:
+    import subprocess
+    import sys
+
+    config = tmp_path / "invalid.toml"
+    config.write_text('[node]\npeer = "localhost:not-a-port"\n')
+    args = ["config"] if program == "ssync" else []
+    result = subprocess.run(
+        [str(Path(sys.executable).with_name(program)), *args, "--config", str(config)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "peer" in result.stderr and "Traceback" not in result.stderr
+
+
+def test_fetch_propagates_receivers_terminal_refusal(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    from ssync.space_sync.client_cli import Client
+    from ssync.space_sync.types import ReceiverConfig
+
+    export = tmp_path / "export"
+    export.mkdir()
+    (export / "big").write_bytes(b"too big")
+    with (
+        make_node(*ports, tmp_path / "a", export_dir=export),
+        make_node(
+            ports[1],
+            ports[0],
+            tmp_path / "b",
+            receiver=ReceiverConfig(tmp_path / "b/in", enable_feedback=True, max_file_size_bytes=3),
+        ) as asking,
+        ControlServer(asking, tmp_path / "local.sock") as control,
+    ):
+        control.start()
+        client = Client(control.path)
+        client.stall_timeout_s = 6
+        landing = client.fetch("big")
+        with pytest.raises(ControlError) as error:
+            client.wait_arrival(landing)
+        assert error.value.result == "too_large"
+
+
+def test_get_joins_exact_transfer_and_counts_finished_data(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    from ssync.space_sync.client_cli import Client
+    from ssync.space_sync.monitor import MonitorApp
+
+    export = tmp_path / "export"
+    export.mkdir()
+    path = export / "shared"
+    path.write_bytes(os.urandom(9000))
+    with (
+        make_node(*ports, tmp_path / "a", export_dir=export, auto_list=False) as serving,
+        make_node(ports[1], ports[0], tmp_path / "b", auto_list=False) as asking,
+        ControlServer(asking, tmp_path / "local.sock") as control,
+    ):
+        control.start()
+        monitor = MonitorApp(tmp_path / "a/in")
+        start = serving.status()
+        assert not start["sending"]
+        monitor._update_outgoing_rate(start)
+        handle = serving.session().submit(path, max_rate_bps=24000)
+        client = Client(control.path)
+        client.stall_timeout_s = 12
+        landing = client.fetch("shared", now=True)
+        assert client.wait_arrival(landing)
+        assert handle.wait(5).completed
+        end = serving.status()
+        assert (
+            not end["sending"]
+            and end["sent_data_bytes"] >= start["sent_data_bytes"] + path.stat().st_size
+        )
+        monitor._update_outgoing_rate(end)
+        assert monitor.outgoing_bps is not None and monitor.outgoing_bps > 0
+        assert [h for h in serving.session().handles if h.manifest.file_name == "shared"] == [
+            handle
+        ]
+        assert (tmp_path / "b/in/shared").read_bytes() == path.read_bytes()
+
+
+def test_clear_is_bound_to_daemons_current_inbox(ports: tuple[int, int], tmp_path: Path) -> None:
+    from ssync.space_sync.output_dir import clear_request_path
+
+    old = tmp_path / "old"
+    old.mkdir()
+    with (
+        make_node(*ports, tmp_path / "new") as node,
+        ControlServer(node, tmp_path / "local.sock") as control,
+    ):
+        with pytest.raises(ValueError, match="changed"):
+            control.dispatch({"op": "clear_inbox", "expected": str(old)})
+        assert not clear_request_path(old).exists()
+        control.dispatch({"op": "clear_inbox", "expected": str(tmp_path / "new/in")})
+
+
+def test_control_group_restart_manages_only_its_own_directory(
+    ports: tuple[int, int], tmp_path: Path
+) -> None:
+    import grp
+
+    group = grp.getgrgid(os.getgid()).gr_name
+    path = tmp_path / "managed/node.sock"
+    with make_node(*ports, tmp_path / "node") as node:
+        with ControlServer(node, path):
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+        with ControlServer(node, path, group=group):
+            assert path.parent.stat().st_mode & 0o777 == 0o750
+            assert path.stat().st_mode & 0o777 == 0o660
+        custom = tmp_path / "existing"
+        custom.mkdir(mode=0o700)
+        with pytest.raises(ValueError, match="cannot traverse"):
+            ControlServer(node, custom / "node.sock", group=group)
+        assert custom.stat().st_mode & 0o777 == 0o700
+        assert list(custom.iterdir()) == []
+
+
+def test_unrelated_pushes_preserve_an_active_clients_receipt(
+    ports: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import node_control
+    from ssync.space_sync.client_cli import Client
+
+    monkeypatch.setattr(node_control, "_PUSHES_REMEMBERED", 1)
+    slow = tmp_path / "slow"
+    slow.write_bytes(b"s" * 9000)
+    with (
+        make_node(*ports, tmp_path / "sending", auto_list=False) as node,
+        make_node(ports[1], ports[0], tmp_path / "receiving", auto_list=False),
+        ControlServer(node, tmp_path / "client.sock") as server,
+    ):
+        server.start()
+        client, other = Client(server.path), Client(server.path)
+        client.limit_rate(24000)
+        receipt = client.push(slow, "slow")
+        wait_for(lambda: node.session().find_live("slow") is not None)
+        assert not client.call("progress", transfer_id=receipt)["done"]
+        for name in ("other-1", "other-2"):
+            source = tmp_path / name
+            source.write_text(name)
+            other.push(source, name, now=True)
+        wait_for(lambda: (tmp_path / "receiving/in/other-2").exists())
+        wait_for(lambda: client.call("progress", transfer_id=receipt)["done"])
+        assert client.call("progress", transfer_id=receipt)["outcome"] == "verified_complete"
+        assert (tmp_path / "receiving/in/slow").read_bytes() == slow.read_bytes()
+
+
+def test_get_reports_a_terminal_sender_network_failure_after_reconnection(
+    ports: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from ssync.space_sync.client_cli import Client
+    from ssync.space_sync.types import FrameType
+
+    export = tmp_path / "export"
+    export.mkdir()
+    (export / "data").write_bytes(b"x" * 4096)
+    with (
+        make_node(*ports, tmp_path / "a", export_dir=export, auto_list=False) as serving,
+        make_node(ports[1], ports[0], tmp_path / "b", auto_list=False) as asking,
+        ControlServer(asking, tmp_path / "client.sock") as server,
+    ):
+        server.start()
+        sock = serving.endpoint.sock
+        assert sock is not None
+        send = sock.sendto
+
+        def route_failure(data: bytes, address: tuple[str, int]) -> int:
+            if data[3] == FrameType.DATA:
+                raise OSError(errno.ENETUNREACH, "link down")
+            return send(data, address)
+
+        client = Client(server.path)
+        with monkeypatch.context() as patch:
+            patch.setattr(sock, "sendto", route_failure)
+            landing = client.fetch("data")
+            session = serving.session()
+            wait_for(lambda: bool(session.handles) and session.handles[-1].done.is_set())
+        assert session.handles[-1].wait().outcome == "network_error"
+        client.stall_timeout_s = 8
+        with pytest.raises(ControlError) as failure:
+            client.wait_arrival(landing, poll_s=0.05)
+        assert failure.value.result == "cancelled"
+
+
+def test_fetch_from_v2_peer_without_join_binding(
+    ports: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync.client_cli import Client
+    from ssync.space_sync.frames import Request
+    from ssync.space_sync.node_requests import RequestServer
+    from ssync.space_sync.types import RequestOp, ResultCode
+
+    # An earlier v2 responder honors SAVE_AS literally, and cannot report
+    # which transfer it joined. Exercise both properties over real sockets.
+    monkeypatch.setattr("ssync.space_sync.node_requests.fetch_landing", lambda name, token: name)
+    handle_request = RequestServer.handle
+
+    def legacy_status(self: RequestServer, req: Request, addr: tuple[str, int]) -> None:
+        if req.op == RequestOp.FETCH_STATUS:
+            self._answer(req.token, ResultCode.ACCEPTED, addr)
+        else:
+            handle_request(self, req, addr)
+
+    monkeypatch.setattr(RequestServer, "handle", legacy_status)
+    export = tmp_path / "export"
+    export.mkdir()
+    source = export / "shared"
+    source.write_bytes(b"payload" * 500)
+    with (
+        make_node(*ports, tmp_path / "a", auto_list=False, export_dir=export) as server,
+        make_node(ports[1], ports[0], tmp_path / "b", auto_list=False) as caller,
+        ControlServer(caller, tmp_path / "c.sock") as control,
+    ):
+        control.start()
+        first = server.session().submit(source, max_rate_bps=10000)
+        client = Client(control.path)
+        client.stall_timeout_s = 8
+        landing = client.fetch("shared", now=True)
+        assert client.wait_arrival(landing, poll_s=0.05)
+        assert first.wait(10).completed
+        assert (tmp_path / "b/in/shared").read_bytes() == source.read_bytes()
+        assert not list((tmp_path / "b/in").glob("ssync-fetch-*"))

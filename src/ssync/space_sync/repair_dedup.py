@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import field
 
+from .compat import slotted_dataclass
 from .ranges import merge_ranges
 from .types import Range
 
@@ -13,7 +14,7 @@ MAX_RECENT_REPAIR_REQUESTS = 1024
 Signature = tuple[Range, ...]
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class RepairRequestDeduplicator:
     """One instance per transfer; different missing-range requests remain distinct."""
 

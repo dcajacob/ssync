@@ -93,6 +93,11 @@ class CycleTransfers:
             }
         return source
 
+    def reset(self) -> None:
+        self.retained.clear()
+        self._verified_prefixes.clear()
+        self.run = 0
+
     def discard(self, prefix: str) -> None:
         self.retained = {
             key: state for key, state in self.retained.items() if state["prefix"] != prefix

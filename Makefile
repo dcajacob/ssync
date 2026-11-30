@@ -10,10 +10,26 @@ RSYNC ?= rsync
 RSYNC_FLAGS ?= -az --info=stats2,progress2
 RSYNC_FILTERS ?= \
 	--exclude ".git/" \
+	--exclude ".claude/" \
 	--exclude ".venv/" \
+	--exclude ".venv-lab/" \
+	--exclude ".profile-venv/" \
+	--exclude ".mypy_cache/" \
+	--exclude ".pytest_cache/" \
+	--exclude ".ruff_cache/" \
+	--exclude ".hypothesis/" \
 	--exclude "__pycache__/" \
 	--exclude "*.pyc" \
+	--exclude "*.egg-info/" \
+	--exclude "build/" \
+	--exclude "dist/" \
 	--exclude "artifacts/" \
+	--exclude "received/" \
+	--exclude "docs/_build/" \
+	--exclude ".aider*" \
+	--exclude ".ssync.toml" \
+	--exclude ".ssync-open-loop-state.json" \
+	--exclude "*.log" \
 	--exclude "ssync-loopback-*.pcap"
 
 .PHONY: help wheel build deploy deploy-dry-run deploy-delete

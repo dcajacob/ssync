@@ -4,13 +4,14 @@ import logging
 import math
 import queue
 import random
+import select
 import socket
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import field
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from .sender_session import SenderSession
 
 from .checksums import file_digest
+from .compat import SOCKET_NONBLOCKING, SOCKET_TIMEOUT, slotted_dataclass
+from .fec import encode_fec_metadata, encode_parity, parse_fec_spec
 from .frames import (
     BEACON_PEER_AGE_NEVER,
     NodeBeacon,
@@ -28,6 +31,7 @@ from .frames import (
     decode_frame,
     encode_beacon,
     encode_data_chunk,
+    encode_fec_parity,
     encode_metadata,
     encode_request,
     try_decode_status,
@@ -52,6 +56,7 @@ from .types import (
 )
 
 LOGGER = logging.getLogger(__name__)
+_REAL_SOCKET_TYPE = socket.socket
 
 
 class _PacingInterrupt(threading.Event):
@@ -77,12 +82,12 @@ class _PacingInterrupt(threading.Event):
         return True
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class _QueuedRepairRequest:
     missing_ranges: list[tuple[int, int]]
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class _ParallelRepairRuntime:
     queue: queue.Queue[_QueuedRepairRequest]
     stop_event: threading.Event
@@ -154,6 +159,7 @@ class SpaceSyncSender:
         max_feedback_seconds_override: float | None = None,
         max_feedback_total_rounds_override: int | None = None,
         local_sha256_override: bytes | None = None,
+        fec_parity_pass: int = 0,
     ) -> SendResult:
         if self.config.streaming_repairs:
             with self.open_session(destination_host, destination_port, stop_requested) as session:
@@ -166,6 +172,7 @@ class SpaceSyncSender:
                     max_feedback_seconds_override=max_feedback_seconds_override,
                     max_feedback_total_rounds_override=max_feedback_total_rounds_override,
                     local_sha256_override=local_sha256_override,
+                    fec_parity_pass=fec_parity_pass,
                 )
                 session.finish_fallbacks(
                     self.config.revisit_incomplete_passes, self.config.revisit_max_rounds_per_pass
@@ -184,11 +191,14 @@ class SpaceSyncSender:
         file_checksum = local_sha256_override if checksum_type == ChecksumType.SHA256 else None
         if file_checksum is None or len(file_checksum) != 32:
             file_checksum = file_digest(file_path, checksum_type)
+        fec_spec = parse_fec_spec(self.config.fec)
         metadata: dict[int, bytes] = {}
         if 0 <= file_stat.st_mtime_ns < 2**64:
             metadata[int(MetadataType.SOURCE_MTIME_NS)] = int(file_stat.st_mtime_ns).to_bytes(
                 8, "big"
             )
+        if fec_spec.enabled:
+            metadata[int(MetadataType.FEC_SCHEME)] = encode_fec_metadata(fec_spec)
         tid = transfer_id if transfer_id is not None else uuid.uuid4().bytes
         manifest = TransferManifest(
             transfer_id=tid,
@@ -203,6 +213,7 @@ class SpaceSyncSender:
         destination = (socket.gethostbyname(destination_host), destination_port)
         repaired_chunks = 0
         repair_rounds = 0
+        fec_packets_sent = 0
         feedback_budget_rounds = 0
         completed = False
         hash_mismatch = False
@@ -282,11 +293,9 @@ class SpaceSyncSender:
                 transfer_id_hex,
             )
 
-        with (
-            file_path.open("rb") as file_stream,
-            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx_sock,
-            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx_sock,
-        ):
+        with file_path.open("rb") as file_stream, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as tx_sock, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx_sock:
             set_send_buffer(tx_sock, self.config.socket_sndbuf_bytes, self.config.max_data_rate_bps)
             mark_packets(tx_sock, self.config.dscp)
             rx_sock.bind(("", 0))
@@ -371,7 +380,7 @@ class SpaceSyncSender:
                 for _ in range(max(1, max_packets)):
                     try:
                         response_raw, addr = rx_sock.recvfrom(65535)
-                    except (BlockingIOError, TimeoutError):
+                    except SOCKET_NONBLOCKING:
                         break
                     if addr[0] != destination[0]:
                         continue
@@ -423,7 +432,7 @@ class SpaceSyncSender:
                     while not parallel_runtime.stop_event.is_set():
                         try:
                             response_raw, _response_addr = _recv_response()
-                        except (BlockingIOError, TimeoutError):
+                        except SOCKET_NONBLOCKING:
                             time.sleep(self.config.repair_worker_poll_interval_s)
                             continue
                         if _response_addr[0] != destination[0]:
@@ -740,48 +749,116 @@ class SpaceSyncSender:
                         if should_drop:
                             dropped += 1
                             dropped_chunk_indexes.add(chunk_index)
-                            continue
-                        if not self._sendto_with_interrupt(
-                            sock=tx_sock,
-                            payload=encode_data_chunk(
-                                manifest.transfer_id, chunk_index, chunk_payload
-                            ),
-                            destination=destination,
-                            stop_requested=stop_requested,
-                            data_bytes=len(chunk_payload),
-                            stop_event=parallel_runtime.stop_event
-                            if parallel_runtime is not None
-                            else None,
-                        ):
-                            if parallel_runtime is not None:
-                                with parallel_runtime.state_lock:
-                                    if parallel_runtime.completed or parallel_runtime.hash_mismatch:
-                                        break
-                            return self._aborted_result(manifest.transfer_id.hex(), total_chunks)
-                        paced_data_bytes += len(chunk_payload)
-                        chunks_since_metadata += 1
-                        (
-                            last_metadata_s,
-                            chunks_since_metadata,
-                        ) = self._maybe_send_periodic_metadata(
-                            sock=tx_sock,
-                            destination=destination,
-                            manifest=manifest,
-                            last_metadata_s=last_metadata_s,
-                            chunks_since_metadata=chunks_since_metadata,
-                        )
-                        if self.config.inter_packet_delay_s > 0:
-                            if not self._wait_inter_packet(
-                                stop_requested,
-                                parallel_runtime.stop_event
+                        else:
+                            if not self._sendto_with_interrupt(
+                                sock=tx_sock,
+                                payload=encode_data_chunk(
+                                    manifest.transfer_id, chunk_index, chunk_payload
+                                ),
+                                destination=destination,
+                                stop_requested=stop_requested,
+                                data_bytes=len(chunk_payload),
+                                stop_event=parallel_runtime.stop_event
                                 if parallel_runtime is not None
                                 else None,
                             ):
-                                if self._should_stop(stop_requested):
-                                    return self._aborted_result(
-                                        manifest.transfer_id.hex(), total_chunks
+                                if parallel_runtime is not None:
+                                    with parallel_runtime.state_lock:
+                                        if (
+                                            parallel_runtime.completed
+                                            or parallel_runtime.hash_mismatch
+                                        ):
+                                            break
+                                return self._aborted_result(
+                                    manifest.transfer_id.hex(), total_chunks
+                                )
+                            paced_data_bytes += len(chunk_payload)
+                            chunks_since_metadata += 1
+                            (
+                                last_metadata_s,
+                                chunks_since_metadata,
+                            ) = self._maybe_send_periodic_metadata(
+                                sock=tx_sock,
+                                destination=destination,
+                                manifest=manifest,
+                                last_metadata_s=last_metadata_s,
+                                chunks_since_metadata=chunks_since_metadata,
+                            )
+                            if self.config.inter_packet_delay_s > 0:
+                                if not self._wait_inter_packet(
+                                    stop_requested,
+                                    parallel_runtime.stop_event
+                                    if parallel_runtime is not None
+                                    else None,
+                                ):
+                                    if self._should_stop(stop_requested):
+                                        return self._aborted_result(
+                                            manifest.transfer_id.hex(), total_chunks
+                                        )
+                                    break
+                        if fec_spec.enabled:
+                            k = fec_spec.data_shards
+                            block_start = (chunk_index // k) * k
+                            block_k = min(k, total_chunks - block_start)
+                            if chunk_index == block_start + block_k - 1:
+                                block_chunks = [
+                                    chunk_reader(block_start + off) for off in range(block_k)
+                                ]
+                                aborted_fec = False
+                                for parity_index in fec_spec.parity_indices_for_pass(
+                                    block_k, fec_parity_pass
+                                ):
+                                    parity_bytes = encode_parity(
+                                        fec_spec.scheme,
+                                        block_chunks,
+                                        parity_index,
+                                        manifest.chunk_size,
                                     )
-                                break
+                                    if not self._sendto_with_interrupt(
+                                        sock=tx_sock,
+                                        payload=encode_fec_parity(
+                                            manifest.transfer_id,
+                                            block_start,
+                                            fec_spec.scheme,
+                                            block_k,
+                                            parity_index,
+                                            parity_bytes,
+                                        ),
+                                        destination=destination,
+                                        stop_requested=stop_requested,
+                                        data_bytes=len(parity_bytes),
+                                        stop_event=parallel_runtime.stop_event
+                                        if parallel_runtime is not None
+                                        else None,
+                                    ):
+                                        if parallel_runtime is not None:
+                                            with parallel_runtime.state_lock:
+                                                if (
+                                                    parallel_runtime.completed
+                                                    or parallel_runtime.hash_mismatch
+                                                ):
+                                                    aborted_fec = True
+                                                    break
+                                        return self._aborted_result(
+                                            manifest.transfer_id.hex(), total_chunks
+                                        )
+                                    fec_packets_sent += 1
+                                    paced_data_bytes += len(parity_bytes)
+                                    if self.config.inter_packet_delay_s > 0:
+                                        if not self._wait_inter_packet(
+                                            stop_requested,
+                                            parallel_runtime.stop_event
+                                            if parallel_runtime is not None
+                                            else None,
+                                        ):
+                                            if self._should_stop(stop_requested):
+                                                return self._aborted_result(
+                                                    manifest.transfer_id.hex(), total_chunks
+                                                )
+                                            aborted_fec = True
+                                            break
+                                if aborted_fec:
+                                    break
                         if chunk_index > 0 and chunk_index % 4096 == 0:
                             LOGGER.debug(
                                 "transfer_id=%s sent_chunk_progress=%d/%d",
@@ -911,6 +988,7 @@ class SpaceSyncSender:
                     repair_rounds=0,
                     completed=False,
                     outcome="sent_unconfirmed" if open_loop_completed else "incomplete",
+                    fec_packets_sent=fec_packets_sent,
                 )
 
             if hash_mismatch:
@@ -919,6 +997,7 @@ class SpaceSyncSender:
                     total_chunks,
                     completed=False,
                     outcome="hash_mismatch",
+                    fec_packets_sent=fec_packets_sent,
                 )
             post_fin_repair_rounds = 0
             if not completed_by_receiver_signal:
@@ -932,6 +1011,7 @@ class SpaceSyncSender:
                     repaired_chunks=repaired_chunks,
                     repair_rounds=repair_rounds,
                     completed=True,
+                    fec_packets_sent=fec_packets_sent,
                 )
             rx_sock.setblocking(True)
             confirmation_deadline_s: float | None = None
@@ -1020,7 +1100,7 @@ class SpaceSyncSender:
                 )
                 try:
                     response_raw, _response_addr = _recv_response()
-                except (BlockingIOError, TimeoutError):
+                except SOCKET_NONBLOCKING:
                     continue
                 if _response_addr[0] != destination[0]:
                     continue
@@ -1123,6 +1203,7 @@ class SpaceSyncSender:
             else "sent_unconfirmed"
             if not feedback_active
             else "incomplete",
+            fec_packets_sent=fec_packets_sent,
         )
 
     @staticmethod
@@ -1185,10 +1266,23 @@ class SpaceSyncSender:
                 stop_event is not None and stop_event.is_set()
             )
 
+        # Real sockets can be shared across threads (e.g., Endpoint.sock).
+        # Use MSG_DONTWAIT + select rather than mutating sock.settimeout(),
+        # which would race with concurrent recvfrom() and sendto() callers.
+        use_nonblocking_flags = (
+            deadline is not None
+            and isinstance(sock, _REAL_SOCKET_TYPE)
+            and hasattr(socket, "MSG_DONTWAIT")
+        )
         get_timeout = getattr(sock, "gettimeout", None)
-        original_timeout = get_timeout() if deadline is not None and callable(get_timeout) else None
+        original_timeout = (
+            get_timeout()
+            if deadline is not None and not use_nonblocking_flags and callable(get_timeout)
+            else None
+        )
         can_bound_timeout = (
             deadline is not None
+            and not use_nonblocking_flags
             and callable(get_timeout)
             and (original_timeout is None or isinstance(original_timeout, (int, float)))
         )
@@ -1204,13 +1298,29 @@ class SpaceSyncSender:
                         timeout = min(timeout, original_timeout)
                     sock.settimeout(timeout)
                 try:
-                    sock.sendto(payload, destination)
+                    if use_nonblocking_flags:
+                        try:
+                            sock.sendto(payload, socket.MSG_DONTWAIT, destination)
+                        except TypeError:
+                            # Test doubles sometimes monkeypatch sock.sendto(data, addr).
+                            sock.sendto(payload, destination)
+                    else:
+                        sock.sendto(payload, destination)
                     return True
                 except BlockingIOError:
                     if cancelled():
                         return False
-                    time.sleep(0.001)
-                except TimeoutError:
+                    if use_nonblocking_flags and deadline is not None:
+                        wait = min(0.05, max(0.0, deadline - time.monotonic()))
+                        if wait <= 0:
+                            return False
+                        try:
+                            select.select([], [sock], [], wait)
+                        except (OSError, ValueError):
+                            return False
+                    else:
+                        time.sleep(0.001)
+                except SOCKET_TIMEOUT:
                     if cancelled():
                         return False
                     if stop_requested is None and stop_event is None and deadline is None:
@@ -1246,7 +1356,7 @@ class SpaceSyncSender:
                 ),
                 destination,
             )
-        except (BlockingIOError, TimeoutError):
+        except SOCKET_NONBLOCKING:
             return last_beacon_s
         return now
 
@@ -1271,7 +1381,7 @@ class SpaceSyncSender:
             return last_metadata_s, chunks_since_metadata
         try:
             sock.sendto(encode_metadata(manifest), destination)
-        except (BlockingIOError, TimeoutError):
+        except SOCKET_NONBLOCKING:
             return last_metadata_s, chunks_since_metadata
         return time.monotonic(), 0
 
@@ -1314,7 +1424,7 @@ class SpaceSyncSender:
                 sock.settimeout(max(0.001, min(deadline, next_send) - now))
                 try:
                     response_raw, _ = sock.recvfrom(65535)
-                except TimeoutError:
+                except SOCKET_TIMEOUT:
                     continue
                 try:
                     parsed = decode_frame(response_raw)
@@ -1481,7 +1591,7 @@ class SpaceSyncSender:
                 break
             try:
                 response_raw, _response_addr = rx_sock.recvfrom(65535)
-            except (BlockingIOError, TimeoutError):
+            except SOCKET_NONBLOCKING:
                 break
             if _response_addr[0] != destination[0]:
                 continue

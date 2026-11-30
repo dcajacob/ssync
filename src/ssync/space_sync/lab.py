@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
+from .fec import parse_fec_spec
 from .frames import DATA_FIXED_STRUCT, HEADER_STRUCT
 from .lab_catalog import (
     CycleTransfers,
@@ -42,6 +43,7 @@ from .lab_link import merge_options, parse_change, validate_change
 from .lab_pacing import WIRE_OVERHEAD_BYTES, link_rate_bps
 from .lab_payloads import random_file, select_payload, source_identity, tree_hash
 from .lab_tmux import TmuxLab
+from .output_dir import write_clear_request
 
 if TYPE_CHECKING:
     from .monitor import MonitorApp
@@ -109,6 +111,9 @@ class LabConfig:
     open_loop_repeat: bool = True
     # MTU of the simulated link, for trying packets larger than Ethernet's.
     mtu: int = 1500
+    # Optional packet-level FEC ("none", "xor", "light", "medium", "heavy",
+    # "extreme", "rs:K+M", or "xor:K").
+    fec: str = "none"
 
     @property
     def node_mode(self) -> bool:
@@ -174,6 +179,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Optional sender payload cap in bit/s (default: follow the live downlink; 0 = auto)",
     )
     parser.add_argument("--chunk-size", type=int, default=1200)
+    parser.add_argument(
+        "--fec",
+        default="none",
+        metavar="SPEC",
+        help="Optional packet-level FEC: none (default), xor (xor:16), "
+        "light (rs:32+4), medium (rs:32+8), heavy (rs:16+8), extreme (rs:16+16), "
+        "or custom rs:K+M / xor:K",
+    )
     parser.add_argument(
         "--mtu",
         type=int,
@@ -257,7 +270,7 @@ def _check_namespaces() -> None:
 
 
 def _write_json(path: Path, value: object) -> None:
-    temporary = path.with_suffix(".tmp")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     temporary.write_text(json.dumps(value, indent=2, default=str) + "\n")
     temporary.replace(path)
 
@@ -625,6 +638,7 @@ def _sender(config: LabConfig, trial: int) -> int:
         uplink_recovery_hold_s=config.uplink_recovery_hold_s,
         # Lab cycles hold files across long outages; trial timeouts bound replay.
         uplink_max_repeat_passes=0,
+        fec=config.fec,
     )
     stopped = False
 
@@ -651,6 +665,7 @@ def _sender(config: LabConfig, trial: int) -> int:
         name = source_path.name
         if directory:
             name += "/" + item["relative_path"]
+        cycle_pass = int(source.get("cycle", {}).get("pass", 1))
         result = sender.send_file(
             Path(item["path"]),
             RX_HOST,
@@ -658,6 +673,7 @@ def _sender(config: LabConfig, trial: int) -> int:
             remote_name=f"{source.get('receiver_prefix', f'trial-{trial:03d}')}/{name}",
             transfer_id=bytes.fromhex(item["transfer_id"]) if item.get("transfer_id") else None,
             stop_requested=lambda: stopped,
+            fec_parity_pass=max(0, cycle_pass - 1),
         )
         results.append({**dataclasses.asdict(result), "relative_path": name})
         if not result.transmission_complete:
@@ -878,6 +894,9 @@ def _supervise(config: LabConfig) -> int:
     legacy_cancelled = False
     cycle = LabCycle()
     active_cycle: dict[str, int] | None = None
+    bidirectional_pass_sent = False
+    reset_seq = 0
+    trial_at_reset = 0
     started = 0.0
     active_source = _trial_source(config, 0)
     trial_timeout = _trial_timeout(config, active_source, config.down)
@@ -903,6 +922,11 @@ def _supervise(config: LabConfig) -> int:
             and active_cycle["pass"] < cycle.round
         )
 
+    def waiting_for_bidirectional_pass() -> bool:
+        # On a bidirectional link, finish and confirm the current pass before
+        # deciding whether to stop (all confirmed) or retry an unconfirmed pass.
+        return cycle.enabled and live.effective_feedback and bidirectional_pass_sent
+
     def publish_status(sender_running: bool) -> None:
         session = (
             json.loads((root / "sender-state.json").read_text())
@@ -910,6 +934,7 @@ def _supervise(config: LabConfig) -> int:
             else {}
         )
         waiting_for_uplink = hold_cycle_for_uplink(session)
+        confirming_pass = waiting_for_bidirectional_pass() and not waiting_for_uplink
         _write_json(
             root / "lab-status.json",
             {
@@ -932,16 +957,21 @@ def _supervise(config: LabConfig) -> int:
                 "session": session,
                 "trial": trial,
                 "last_success": last_success
-                if trial and not sender_running and trial not in verifying
+                if trial > trial_at_reset and not sender_running and trial not in verifying
                 else None,
-                "last_cancelled": last_cancelled,
-                "last_already_received": last_already_received,
+                "last_cancelled": last_cancelled if trial > trial_at_reset else False,
+                "last_already_received": (
+                    last_already_received if trial > trial_at_reset else False
+                ),
                 "source": active_source,
                 "feedback": live.effective_feedback,
+                "fec": live.fec,
+                "reset_seq": reset_seq,
                 "cycle": {
                     **cycle.status(active_cycle if sender_running else None),
                     "waiting_for_uplink": waiting_for_uplink,
                     "outage_replay": waiting_for_uplink and bool(session.get("live_files")),
+                    "confirming_pass": confirming_pass,
                 },
                 "timeout_s": trial_timeout,
                 "timeout_auto": config.timeout == 0,
@@ -1164,6 +1194,8 @@ def _supervise(config: LabConfig) -> int:
                 elif action in {"cycle-start", "cycle-stop"}:
                     if action == "cycle-start":
                         already_running = cycle.enabled
+                        if not already_running:
+                            bidirectional_pass_sent = False
                         cycle.start(time.monotonic())
                         response["message"] = (
                             "Cycle already running"
@@ -1181,21 +1213,90 @@ def _supervise(config: LabConfig) -> int:
                         )
                     else:
                         cycle.stop()
+                        bidirectional_pass_sent = False
                         count = cancel_active_trials()
                         response["message"] = f"Cycle stopped; cancelling {count} active trial(s)"
-                    publish_status(sender is not None)
-                    response["cycle"] = cycle.status(active_cycle if sender is not None else None)
+                    running_now = bool(inflight) if config.streaming_repairs else sender is not None
+                    publish_status(running_now)
+                    response["cycle"] = cycle.status(active_cycle if running_now else None)
                     with (root / "events.jsonl").open("a") as events:
                         events.write(
                             json.dumps({"time": time.time(), **message, **response}) + "\n"
                         )
                 elif action == "cancel-transfers":
                     cycle.stop()
+                    bidirectional_pass_sent = False
                     count = cancel_active_trials()
-                    response["message"] = f"Cancelling {count} active trial(s)"
+                    response["message"] = f"Cancelled {count} active transfer(s); files & link kept"
                     publish_status(
                         bool(inflight) if config.streaming_repairs else sender is not None
                     )
+                elif action == "reset-test":
+                    cycle.reset()
+                    bidirectional_pass_sent = False
+                    cancel_active_trials()
+                    cycle_transfers.reset()
+                    if prepared is not None:
+                        prepared[2].cancel()
+                        prepared = None
+                    try:
+                        write_clear_request(root / "received")
+                    except OSError as exc:
+                        response = {
+                            "success": False,
+                            "message": f"Could not clear received directory: {exc}",
+                        }
+                    else:
+                        if config.streaming_repairs:
+                            (root / "sender-requests").mkdir(exist_ok=True)
+                            _write_json(
+                                root / "sender-requests" / f"reset-{time.monotonic_ns()}.json",
+                                {"action": "reset-counters"},
+                            )
+                        last_success = False
+                        last_cancelled = False
+                        last_already_received = False
+                        active_cycle = None
+                        trial_at_reset = trial
+                        reset_seq += 1
+                        response["reset_seq"] = reset_seq
+                        response["message"] = (
+                            "Test reset: cleared received files, ledger & counters "
+                            "(link profile & FEC kept)"
+                        )
+                    publish_status(
+                        bool(inflight) if config.streaming_repairs else sender is not None
+                    )
+                    with (root / "events.jsonl").open("a") as events:
+                        events.write(
+                            json.dumps({"time": time.time(), **message, **response}) + "\n"
+                        )
+                elif action == "fec":
+                    try:
+                        spec = parse_fec_spec(message.get("fec", "none"))
+                        live = dataclasses.replace(live, fec=spec.name)
+                        _write_json(root / "config.json", dataclasses.asdict(live))
+                        if config.streaming_repairs:
+                            (root / "sender-requests").mkdir(exist_ok=True)
+                            _write_json(
+                                root / "sender-requests" / f"fec-{time.monotonic_ns()}.json",
+                                {"action": "fec", "fec": spec.name},
+                            )
+                        response["fec"] = spec.name
+                        response["message"] = (
+                            f"FEC set to {spec.name} (applies to next transfer)"
+                            if spec.enabled
+                            else "FEC turned off (applies to next transfer)"
+                        )
+                    except ValueError as exc:
+                        response = {"success": False, "message": str(exc)}
+                    publish_status(
+                        bool(inflight) if config.streaming_repairs else sender is not None
+                    )
+                    with (root / "events.jsonl").open("a") as events:
+                        events.write(
+                            json.dumps({"time": time.time(), **message, **response}) + "\n"
+                        )
                 elif action in {
                     "blackout",
                     "uplink-off",
@@ -1266,10 +1367,10 @@ def _supervise(config: LabConfig) -> int:
                         _stats(live, rx.pid, mode)
                         if action not in {"configure", "profile"}:
                             response["message"] = {
-                                "blackout": "Both directions disabled",
-                                "uplink-off": "Return link disabled",
-                                "restore": "Latest link settings restored",
-                                "reset": "Startup link settings restored",
+                                "blackout": "Cut both directions (100% blackout)",
+                                "uplink-off": "Cut return link (100% feedback outage)",
+                                "restore": "Link resumed with current settings",
+                                "reset": "Startup link defaults restored (files & ledger kept)",
                             }[action]
                     except (ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                         response = {"success": False, "message": str(exc)}
@@ -1484,7 +1585,26 @@ def _supervise(config: LabConfig) -> int:
                 and (not inflight if config.streaming_repairs else sender is None)
             ):
                 stopping = True
-            if cycle.enabled:
+            if not live.effective_feedback:
+                bidirectional_pass_sent = False
+            if (
+                waiting_for_bidirectional_pass()
+                and not verifying
+                and (not inflight if config.streaming_repairs else sender is None)
+                and cycle.pass_failed == 0
+            ):
+                cycle.complete()
+                bidirectional_pass_sent = False
+                if prepared is not None:
+                    prepared[2].cancel()
+                    prepared = None
+                publish_status(False)
+            hold_for_confirmation = waiting_for_bidirectional_pass() and (
+                bool(verifying)
+                or (bool(inflight) if config.streaming_repairs else sender is not None)
+                or cycle.pass_failed == 0
+            )
+            if cycle.enabled and not hold_for_confirmation:
                 payload, info = cycle.upcoming()
                 if prepared is None or prepared[:2] != (info["run"], payload):
                     if prepared is not None:
@@ -1496,6 +1616,7 @@ def _supervise(config: LabConfig) -> int:
                 and manual_preparing is None
                 and (primary_trial is None if config.streaming_repairs else sender is None)
                 and not hold_cycle_for_uplink(session_state)
+                and not hold_for_confirmation
                 and len(inflight) < 32
                 and len(verifying) < 128
                 and prepared is not None
@@ -1507,11 +1628,19 @@ def _supervise(config: LabConfig) -> int:
                     assert prepared is not None
                     start_trial(payload, info, prepared[2].result())
                     cycle.started()
-                    prepared = prepare_upcoming() if cycle.enabled else None
+                    bidirectional_pass_sent = live.effective_feedback and cycle.index == 0
+                    prepared = (
+                        prepare_upcoming()
+                        if cycle.enabled and not waiting_for_bidirectional_pass()
+                        else None
+                    )
                     publish_status(True)
                 except (ValueError, OSError) as exc:
                     cycle.stop(f"Could not prepare cycle payload: {exc}")
-                    publish_status(sender is not None)
+                    bidirectional_pass_sent = False
+                    publish_status(
+                        bool(inflight) if config.streaming_repairs else sender is not None
+                    )
             if time.monotonic() - last_stats >= 1:
                 _stats(live, rx.pid, mode)
                 with (root / "link-history.jsonl").open("a") as history:
@@ -1787,6 +1916,7 @@ def run_lab(args: argparse.Namespace) -> int:
         )
     if args.source is not None and not args.source.is_file():
         raise ValueError(f"Source is not a file: {args.source}")
+    fec_name = parse_fec_spec(args.fec).name
     _check_namespaces()
     terminal = None
     tmux_binary = None
@@ -1875,6 +2005,7 @@ def run_lab(args: argparse.Namespace) -> int:
             args.nodes,
             args.open_loop_repeat,
             args.mtu,
+            fec_name,
         )
         _write_json(root / "config.json", dataclasses.asdict(config))
         print(

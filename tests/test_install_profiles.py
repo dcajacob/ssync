@@ -88,7 +88,9 @@ def test_ground_monitor_dispatch(
         refresh_interval_s: float,
         monitor_ipc_socket: Path | None,
         control_socket: Path | None = None,
+        **following: bool,
     ) -> int:
+        assert not any(following.values())
         assert output_dir == Path("received")
         assert refresh_interval_s == 0.2
         assert monitor_ipc_socket == (ipc_path or Path("received/.ssync-monitor.sock"))
@@ -123,3 +125,64 @@ def test_monitor_does_not_hide_unrelated_import_errors(monkeypatch: pytest.Monke
     with pytest.raises(ModuleNotFoundError) as exc_info:
         cli._run_monitor(args)
     assert exc_info.value.name == "ssync.space_sync.monitor"
+
+
+@pytest.mark.parametrize("selection", ["port", "socket", "default"])
+def test_monitor_uses_selected_nodes_inbox_and_ipc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from ssync.space_sync import monitor, node_control
+
+    chosen = tmp_path / "node.sock"
+    chosen.touch()
+    monkeypatch.setattr(node_control, "find_control_socket", lambda port: chosen)
+    args = {
+        "port": ["--node-port", "9100"],
+        "socket": ["--control-socket", str(chosen)],
+        "default": [],
+    }
+    inbox = tmp_path / "custom-inbox"
+    ipc = tmp_path / "events.sock"
+    status = Mock(
+        return_value={"status": {"inbox_dir": str(inbox), "monitor_ipc_socket": str(ipc)}}
+    )
+    monkeypatch.setattr(node_control, "call", status)
+    tui = Mock(return_value=0)
+    monkeypatch.setattr(monitor, "run_monitor_tui", tui)
+    assert cli._run_monitor(cli.build_monitor_parser().parse_args(args[selection])) == 0
+    status.assert_called_once_with(chosen, {"op": "status"}, timeout=3)
+    assert tui.call_args.kwargs["output_dir"] == inbox
+    assert tui.call_args.kwargs["monitor_ipc_socket"] == ipc
+    assert tui.call_args.kwargs["control_socket"] == chosen
+    assert tui.call_args.kwargs["follow_node_inbox"] and tui.call_args.kwargs["follow_node_ipc"]
+    status.reset_mock()
+    configured = {"output_dir": str(tmp_path / "explicit")}
+    assert cli._run_monitor(cli.build_monitor_parser(configured).parse_args(args[selection])) == 0
+    status.assert_not_called()
+    assert tui.call_args.kwargs["output_dir"] == tmp_path / "explicit"
+
+
+def test_monitor_wont_clear_another_inbox_if_selected_node_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from unittest.mock import Mock
+
+    from ssync.space_sync import monitor, node_control
+
+    tui = Mock()
+    monkeypatch.setattr(monitor, "run_monitor_tui", tui)
+    selected = cli.build_monitor_parser().parse_args(["--control-socket", str(tmp_path / "gone")])
+    for lookup in (
+        Mock(side_effect=node_control.ControlError("offline")),
+        Mock(return_value={"status": {"inbox_dir": None}}),
+    ):
+        monkeypatch.setattr(node_control, "call", lookup)
+        assert cli._run_monitor(selected) == 2
+        assert "--output-dir" in capsys.readouterr().err
+        tui.assert_not_called()

@@ -31,3 +31,9 @@ def test_wheel_target_uses_sdist_pipeline_and_honors_overrides(
     assert shlex.split(commands[0]) == [
         "test-uv", "build", "--offline", "--out-dir", output_dir,
     ]
+
+
+def test_packaged_documentation_and_dissector_inputs() -> None:
+    assert (_ROOT / "uv.lock").is_file()
+    assert (_ROOT / "tools/wireshark/ssync.lua").is_file()
+    assert (_ROOT / "docs/announcement-readiness-2026-09-28.md").is_file()

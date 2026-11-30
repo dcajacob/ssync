@@ -1,8 +1,9 @@
 # Getting started
 
 This page takes you from a checkout to files moving both ways between two
-nodes on one machine, in about five minutes. You need Linux and Python 3.13 or
-3.14.
+nodes on one machine, in about five minutes. You need Linux with Python
+3.9–3.15 for nodes and the CLI, or Python 3.11–3.15 if you also run the
+monitor.
 
 ## Install
 
@@ -57,7 +58,7 @@ asked:
 
 ```bash
 head -c 2000000 /dev/urandom > craft/outbox/pass-001.bin
-sleep 5
+sleep 8
 cmp craft/outbox/pass-001.bin ground/inbox/pass-001.bin && echo delivered
 ```
 
@@ -94,14 +95,13 @@ With the default port (9000) on a real host, `--port` is not needed.
 ## Watch transfers
 
 ```bash
-ssync monitor --output-dir ./ground/inbox --node-port 9001
+ssync monitor --node-port 9001
 ```
 
-The monitor shows incoming transfers with a chunk map, and the peer's files.
-Press `g` to get the selected peer file and `q` to quit. Its header shows the
-current data rate in each direction, and files that end while it is open stay
-listed in the Recently finished panel with their result, duration and average
-rate. If it cannot open its live-update socket it says why in the header.
+The monitor has three screens: the files arriving, the peer's files, and the
+link. Click a peer file and then **Get** to fetch it, and use **Start pass** on
+the top line to let the node transmit. The top line also shows the data rate in
+each direction. **More** has Quit (or press `q`). See [the monitor](monitor.md).
 
 ## Next steps
 

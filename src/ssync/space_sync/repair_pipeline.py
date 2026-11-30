@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import field
 
+from .compat import slotted_dataclass
 from .frames import HEADER_STRUCT, STATUS_FIXED_STRUCT
 from .ranges import RANGE_STRUCT, iter_range_chunks, merge_ranges, ranges_from_indexes
 from .repair_window import RepairWindow
@@ -16,7 +17,7 @@ MAX_BATCH_CHUNKS = (
 ) // RANGE_STRUCT.size
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class _Batch:
     pending: set[int]
     retry_at: float
@@ -28,7 +29,7 @@ class _Batch:
     queued_s: float = 0
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class RepairPipeline:
     """The receiver owns synchronization; request state is deliberately ephemeral."""
 

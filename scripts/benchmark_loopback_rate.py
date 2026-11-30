@@ -226,7 +226,7 @@ def _read_received_bytes(receiver_dir: Path) -> tuple[int | None, int | None, st
         size = target.stat().st_size
         return size, size, None
 
-    journal_path = receiver_dir / ".ssync-journal.json"
+    journal_path = receiver_dir / ".ssync-state" / "journal.json"
     if not journal_path.exists():
         return None, None, None
     try:

@@ -177,7 +177,9 @@ def test_lost_feedback_and_repair_data_do_not_block_other_batches(
             periodic_repair_request_s=0.05,
             forward_stream_quiet_s=0.05,
             adaptive_repair_timeout=False,
-            repair_request_inflight_timeout_s=0.4,
+            # Give the two delivered batches time to drain before the lost
+            # feedback and the deliberately dropped repair are requested again.
+            repair_request_inflight_timeout_s=2.0,
         ),
     )
     requests: list[tuple[float, set[int], int]] = []
@@ -241,7 +243,8 @@ def test_lost_feedback_and_repair_data_do_not_block_other_batches(
         assert requests[1][1].isdisjoint(first_indexes)
         assert requests[2][1].isdisjoint(first_indexes | requests[1][1])
         assert any(
-            first_time <= ts < first_time + 0.4 and chunk in requests[1][1]
+            first_time <= ts < first_time + receiver.config.repair_request_inflight_timeout_s
+            and chunk in requests[1][1]
             for ts, chunk in accepted
         )
         assert all(size <= MAX_REPAIR_STATUS_BYTES for _, _, size in requests)
@@ -330,7 +333,12 @@ def test_repeated_ground_requests_do_not_replay_work_or_consume_repair_budget(
             streaming_repairs=False,
             adaptive_repair_window=False,
             periodic_repair_request_s=0.03,
-            forward_stream_quiet_s=0.05,
+            adaptive_repair_timeout=False,
+            repair_request_inflight_timeout_s=2.0,
+            # This test duplicates one post-primary repair request. A short
+            # scheduling gap in the paced primary must not solicit the tail.
+            # The final primary chunk is delivered and triggers feedback itself.
+            forward_stream_quiet_s=30.0,
         ),
     )
     first_missing: list[int] = []

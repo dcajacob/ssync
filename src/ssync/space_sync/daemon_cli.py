@@ -3,7 +3,7 @@
     ssyncd --peer HOST[:PORT] [--root DIR]
 
 With nothing but a peer, the node uses two directories under its root
-(``~/ssync`` unless ``--root`` or ``$SSYNC_ROOT`` says otherwise):
+(under ``--root``, ``$SSYNC_ROOT``, ``$STATE_DIRECTORY``, or ``~/ssync``):
 
     outbox/   every file here is sent to the peer, with no client needed;
               the peer may also list it, and get, take and delete files in it
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import signal
 import socket
@@ -27,6 +28,7 @@ from typing import Any
 
 from .checksums import checksum_type_named
 from .config_file import load_cli_config_defaults
+from .fec import parse_fec_spec
 from .node_control import ControlServer, default_control_socket
 from .types import DEFAULT_CHUNK_SIZE, DEFAULT_DSCP, SenderConfig, dscp_named
 
@@ -35,13 +37,29 @@ DIRECTORIES = ("inbox", "outbox")
 
 
 def default_root() -> Path:
-    return Path(os.environ.get("SSYNC_ROOT") or Path.home() / "ssync")
+    return Path(
+        os.environ.get("SSYNC_ROOT") or os.environ.get("STATE_DIRECTORY") or Path.home() / "ssync"
+    )
 
 
 def parse_peer(value: str) -> tuple[str, int]:
-    host, colon, port = value.rpartition(":")
-    if not colon:
+    if value.startswith("["):
+        host, sep, rest = value[1:].partition("]")
+        if not sep or not host:
+            raise argparse.ArgumentTypeError("expected HOST or HOST:PORT")
+        if rest == "":
+            port = str(DEFAULT_PORT)
+        elif rest.startswith(":"):
+            port = rest[1:]
+        else:
+            raise argparse.ArgumentTypeError("expected HOST or HOST:PORT")
+    elif value.count(":") > 1:
+        # Bare IPv6 address with no port.
         host, port = value, str(DEFAULT_PORT)
+    else:
+        host, colon, port = value.rpartition(":")
+        if not colon:
+            host, port = value, str(DEFAULT_PORT)
     if not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise argparse.ArgumentTypeError("expected HOST or HOST:PORT")
     return host, int(port)
@@ -50,6 +68,13 @@ def parse_peer(value: str) -> tuple[str, int]:
 def _dscp(text: str) -> int:
     try:
         return dscp_named(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _fec(text: str) -> str:
+    try:
+        return parse_fec_spec(text).name
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
@@ -70,7 +95,7 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
     parser.add_argument(
         "--peer",
         type=parse_peer,
-        default=parse_peer(peer_default) if isinstance(peer_default, str) else None,
+        default=peer_default,
         help=f"The node at the other end of the link, HOST or HOST:PORT (port {DEFAULT_PORT})",
     )
     parser.add_argument("--bind-host", default=d.get("bind_host", "0.0.0.0"))
@@ -79,7 +104,7 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         "--root",
         type=Path,
         default=d.get("root"),
-        help="Directory holding inbox/ and outbox/ (default: $SSYNC_ROOT or ~/ssync)",
+        help="Directory holding inbox/ and outbox/ ($SSYNC_ROOT, $STATE_DIRECTORY, or ~/ssync)",
     )
     purposes = {
         "inbox": "Files from the peer land here",
@@ -173,8 +198,17 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
         default=d.get("checksum_type", "sha256"),
     )
     parser.add_argument(
+        "--fec",
+        type=_fec,
+        default=d.get("fec", "none"),
+        metavar="SPEC",
+        help="Optional packet-level FEC: none (default), xor (xor:16), "
+        "light (rs:32+4), medium (rs:32+8), heavy (rs:16+8), extreme (rs:16+16), "
+        "or custom rs:K+M / xor:K",
+    )
+    parser.add_argument(
         "--hash-first",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=d.get("hash_first", False),
         help="Hash each file before sending it rather than while sending",
     )
@@ -207,7 +241,7 @@ def build_parser(defaults: dict[str, Any] | None = None) -> argparse.ArgumentPar
 
 
 def resolve_directories(args: argparse.Namespace) -> dict[str, Path | None]:
-    """The node's three directories: given, defaulted under the root, or off."""
+    """The node's directories (inbox, outbox): given, defaulted under the root, or off."""
     root = args.root if args.root is not None else default_root()
     chosen: dict[str, Path | None] = {}
     for name in DIRECTORIES:
@@ -232,6 +266,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if "--version" in argv:
+        from importlib.metadata import version
+
+        print(f"ssync {version('ssync')}")
+        return 0
     try:
         args = parse_args(argv)
     except ValueError as exc:
@@ -258,16 +297,31 @@ def run(args: argparse.Namespace) -> int:
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    if args.open_loop_passes < 0 or args.pass_interval_s < 0 or args.max_repair_rounds < 0:
+    if (
+        args.open_loop_passes < 0
+        or not math.isfinite(args.pass_interval_s)
+        or args.pass_interval_s < 0
+        or args.max_repair_rounds < 0
+    ):
         print(
             "ssyncd: --open-loop-passes, --pass-interval-s and --max-repair-rounds must be >= 0",
             file=sys.stderr,
         )
         return 2
+    if not 0 <= args.bind_port <= 65535:
+        print("ssyncd: --bind-port must be between 0 and 65535", file=sys.stderr)
+        return 2
+    if not 1 <= args.chunk_size <= 65475:
+        print("ssyncd: --chunk-size must be between 1 and 65475", file=sys.stderr)
+        return 2
+    if args.max_data_rate_bps < 0:
+        print("ssyncd: --max-data-rate-bps must be >= 0", file=sys.stderr)
+        return 2
     stop = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
     node: Node | None = None
+    control: ControlServer | None = None
     # Exit status tells a supervisor what to do: 0 stopped on request, 1 failed
     # and is worth restarting, 2 misconfigured (restarting will not help).
     try:
@@ -293,29 +347,38 @@ def run(args: argparse.Namespace) -> int:
                 max_repair_rounds=args.max_repair_rounds,
                 checksum_type=checksum_type_named(args.checksum_type),
                 hash_while_sending=not args.hash_first,
+                fec=args.fec,
             ),
         )
         node = Node(config)  # resolves the peer's name
         node.start()
         control_path = args.control_socket or default_control_socket(node.endpoint.bind_port)
         control = ControlServer(node, control_path, group=args.control_group)
+        control.start()
     except ValueError as exc:
+        if control is not None:
+            control.stop()
         if node is not None:
             node.stop()
         print(f"ssyncd: {exc}", file=sys.stderr)
         return 2
     except socket.gaierror as exc:  # may clear up (name service not ready yet): retry
+        if control is not None:
+            control.stop()
+        if node is not None:
+            node.stop()
         print(
             f"ssyncd: cannot resolve the peer {args.peer[0]}: {exc.strerror or exc}",
             file=sys.stderr,
         )
         return 1
     except OSError as exc:
+        if control is not None:
+            control.stop()
         if node is not None:
             node.stop()
         print(f"ssyncd: {exc}", file=sys.stderr)
         return 1
-    control.start()
     print(
         f"node on port {node.endpoint.bind_port}, peer {args.peer[0]}:{args.peer[1]}, "
         f"control {control_path}",

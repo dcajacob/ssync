@@ -8,7 +8,8 @@ bind_port = 9000
 
 # The node's two directories default to inbox/ and outbox/ under the root.
 # Each can be put elsewhere, or set to false to run without it.
-root = "/var/lib/ssync"
+# systemd supplies the root for each instance. The supervisord example supplies SSYNC_ROOT.
+# root = "/var/lib/ssync"
 # inbox = "/var/lib/ssync/inbox"      # files from the peer land here
 # outbox = "/var/lib/ssync/outbox"    # everything here is sent to the peer
 
@@ -26,6 +27,9 @@ max_data_rate_bps = 0
 # Fit the link MTU: 1200 for 1500-byte paths, 8940 for 9000-byte jumbo frames.
 chunk_size = 1200
 checksum_type = "sha256"
+# Optional packet-level FEC: "none" (default), "xor", "light", "medium", "heavy",
+# "extreme", or custom "rs:K+M" / "xor:K".
+fec = "none"
 
 # Let members of this group use `ssync` against this node.
 control_group = "ssync"

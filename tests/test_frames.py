@@ -216,3 +216,21 @@ def test_request_result_round_trip() -> None:
     assert status.kind == StatusKind.REQUEST_RESULT
     assert status.transfer_id == b"\x09" * 16
     assert status.result == ResultCode.NOT_SUPPORTED
+
+
+def test_fetch_binding_round_trip_and_malformed_tail() -> None:
+    import pytest
+
+    token, transfer_id = bytes(range(16)), bytes(reversed(range(16)))
+    status = TransferStatus(
+        token,
+        StatusKind.FETCH_BINDING,
+        TransferState.INCOMPLETE,
+        [],
+        related_transfer_id=transfer_id,
+    )
+    payload = decode_frame(encode_status(status)).payload
+    assert decode_status(payload) == status
+    for invalid in (payload[:-1], payload + b"x", payload[:17] + b"\x01" + payload[18:]):
+        with pytest.raises(ValueError):
+            decode_status(invalid)

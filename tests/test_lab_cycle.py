@@ -57,3 +57,18 @@ def test_cancelled_cycle_trials_are_separate_from_failures() -> None:
     assert cycle.completed == cycle.cancelled == 1
     assert cycle.passed == cycle.failed == 0
     assert cycle.status(None)["cancelled"] == 1
+
+
+def test_cycle_complete_marks_finished_and_resets_pass_failures() -> None:
+    cycle = LabCycle()
+    cycle.start(0)
+    _, info = cycle.upcoming()
+    cycle.started()
+    cycle.finished(info, False, 1)
+    assert cycle.pass_failed == 1
+    cycle.complete()
+    assert not cycle.enabled
+    assert cycle.status(None)["finished"] is True
+    cycle.start(2)
+    assert cycle.enabled and cycle.pass_failed == 0
+    assert cycle.status(None)["finished"] is False

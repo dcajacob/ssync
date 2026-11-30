@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import field
 
+from .compat import slotted_dataclass
+from .fec import FecScheme
 from .manifest import TransferManifest
 from .ranges import decode_ranges, encode_ranges
 from .types import (
@@ -29,6 +31,7 @@ HEADER_STRUCT = struct.Struct("!2sBBBBI")
 MANIFEST_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sQIIBB")
 METADATA_FIXED_STRUCT = MANIFEST_FIXED_STRUCT
 DATA_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sIH")
+FEC_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sIBBBH")
 STATUS_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sBBH")
 TLV_HEADER_STRUCT = struct.Struct("!BH")
 REQUEST_FIXED_STRUCT = struct.Struct(f"!{TRANSFER_ID_SIZE}sBBH")
@@ -41,7 +44,7 @@ BEACON_PEER_AGE_NEVER: int = 0xFFFFFFFF
 KNOWN_FRAME_TYPE_VALUES = {item.value for item in FrameType}
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class ParsedFrame:
     frame_type: FrameType | None
     frame_type_raw: int
@@ -49,14 +52,24 @@ class ParsedFrame:
     payload: bytes
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class DataChunk:
     transfer_id: bytes
     chunk_index: int
     payload: bytes
 
 
-@dataclass(slots=True)
+@slotted_dataclass
+class FecParity:
+    transfer_id: bytes
+    block_start_chunk: int
+    scheme: FecScheme
+    block_k: int
+    parity_index: int
+    payload: bytes
+
+
+@slotted_dataclass
 class Request:
     """A peer's request. ``op`` stays an int so an unknown one can be refused."""
 
@@ -66,7 +79,7 @@ class Request:
     fields: dict[int, bytes] = field(default_factory=dict)
 
 
-@dataclass(slots=True, frozen=True)
+@slotted_dataclass(frozen=True)
 class NodeBeacon:
     """Liveness and capabilities of a node, not tied to any one transfer."""
 
@@ -78,7 +91,7 @@ class NodeBeacon:
     sending_transfers: int = 0
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class TransferStatus:
     transfer_id: bytes
     kind: StatusKind
@@ -86,6 +99,7 @@ class TransferStatus:
     missing_ranges: list[tuple[int, int]]
     file_info: RemoteFileInfo | None = None
     result: ResultCode | None = None
+    related_transfer_id: bytes | None = None
 
 
 def encode_frame(frame_type: FrameType, payload: bytes, flags: int = 0) -> bytes:
@@ -165,6 +179,8 @@ def encode_manifest(manifest: TransferManifest) -> bytes:
         raise ValueError("file_name must not be empty")
     if len(file_name_bytes) > MAX_FILE_NAME_BYTES:
         raise ValueError("file_name too long")
+    if len(manifest.transfer_id) != TRANSFER_ID_SIZE:
+        raise ValueError("transfer_id must be 16 bytes")
     if len(manifest.sha256) not in {0, CHECKSUM_DIGEST_SIZES[ChecksumType(manifest.checksum_type)]}:
         raise ValueError("digest size does not match checksum type")
     tlv_bytes = encode_tlvs(manifest.metadata)
@@ -254,6 +270,8 @@ def decode_metadata(payload: bytes) -> TransferManifest:
 
 
 def encode_data_chunk(transfer_id: bytes, chunk_index: int, chunk_payload: bytes) -> bytes:
+    if len(transfer_id) != TRANSFER_ID_SIZE:
+        raise ValueError("transfer_id must be 16 bytes")
     if len(chunk_payload) > 65535:
         raise ValueError("Chunk payload too large")
     fixed = DATA_FIXED_STRUCT.pack(transfer_id, chunk_index, len(chunk_payload))
@@ -274,7 +292,78 @@ def decode_data_chunk(payload: bytes) -> DataChunk:
     )
 
 
+def encode_fec_parity(
+    transfer_id: bytes,
+    block_start_chunk: int,
+    scheme: FecScheme,
+    block_k: int,
+    parity_index: int,
+    parity_payload: bytes,
+) -> bytes:
+    if len(transfer_id) != TRANSFER_ID_SIZE:
+        raise ValueError("transfer_id must be 16 bytes")
+    if block_start_chunk < 0 or block_start_chunk > 0xFFFFFFFF:
+        raise ValueError("block_start_chunk out of range")
+    if scheme not in {FecScheme.RS_GF256, FecScheme.XOR}:
+        raise ValueError(f"Unsupported FEC parity scheme: {scheme!r}")
+    if not 1 <= block_k <= 255:
+        raise ValueError("block_k must be between 1 and 255")
+    if scheme == FecScheme.XOR and parity_index != 0:
+        raise ValueError("XOR parity_index must be 0")
+    if scheme == FecScheme.RS_GF256 and not 0 <= parity_index < 256 - block_k:
+        raise ValueError(f"RS parity_index {parity_index} out of range for block_k={block_k}")
+    if not 1 <= len(parity_payload) <= 65535:
+        raise ValueError("FEC parity payload size out of range")
+    fixed = FEC_FIXED_STRUCT.pack(
+        transfer_id,
+        block_start_chunk,
+        int(scheme),
+        block_k,
+        parity_index,
+        len(parity_payload),
+    )
+    return encode_frame(FrameType.FEC, fixed + parity_payload)
+
+
+def decode_fec_parity(payload: bytes) -> FecParity:
+    if len(payload) < FEC_FIXED_STRUCT.size:
+        raise ValueError("FEC payload too short")
+    (
+        transfer_id,
+        block_start_chunk,
+        scheme_raw,
+        block_k,
+        parity_index,
+        payload_size,
+    ) = FEC_FIXED_STRUCT.unpack_from(payload, 0)
+    try:
+        scheme = FecScheme(scheme_raw)
+    except ValueError:
+        raise ValueError(f"Unknown FEC scheme: {scheme_raw}") from None
+    if scheme not in {FecScheme.RS_GF256, FecScheme.XOR}:
+        raise ValueError(f"Unsupported FEC scheme: {scheme_raw}")
+    if block_k < 1:
+        raise ValueError("FEC block_k must be positive")
+    if scheme == FecScheme.XOR and parity_index != 0:
+        raise ValueError("XOR parity_index must be 0")
+    if scheme == FecScheme.RS_GF256 and parity_index >= 256 - block_k:
+        raise ValueError("RS parity_index out of range")
+    parity_payload = payload[FEC_FIXED_STRUCT.size :]
+    if payload_size == 0 or payload_size != len(parity_payload):
+        raise ValueError("FEC payload size mismatch")
+    return FecParity(
+        transfer_id=transfer_id,
+        block_start_chunk=block_start_chunk,
+        scheme=scheme,
+        block_k=block_k,
+        parity_index=parity_index,
+        payload=parity_payload,
+    )
+
+
 def encode_status(status: TransferStatus) -> bytes:
+    if len(status.transfer_id) != TRANSFER_ID_SIZE:
+        raise ValueError("transfer_id must be 16 bytes")
     if status.kind == StatusKind.TRANSFER:
         if len(status.missing_ranges) > MAX_RANGES_PER_FRAME:
             raise ValueError("Too many ranges in STATUS")
@@ -285,6 +374,16 @@ def encode_status(status: TransferStatus) -> bytes:
             raise ValueError("file_info required for FILE_INFO_RESPONSE status")
         # The STATUS ID is the request token; the body is the file info alone.
         tail = encode_file_info_response(status.file_info)
+        ranges_payload = b""
+    elif status.kind == StatusKind.FETCH_BINDING:
+        if status.state != TransferState.INCOMPLETE or status.missing_ranges:
+            raise ValueError("Fetch binding requires zero state and range count")
+        if (
+            status.related_transfer_id is None
+            or len(status.related_transfer_id) != TRANSFER_ID_SIZE
+        ):
+            raise ValueError("Fetch binding requires a transfer ID")
+        tail = status.related_transfer_id
         ranges_payload = b""
     elif status.kind == StatusKind.REQUEST_RESULT:
         if status.result is None:
@@ -321,6 +420,12 @@ def decode_status(payload: bytes) -> TransferStatus:
             kind=kind,
             state=TransferState(raw_state),
             missing_ranges=decode_ranges(ranges_payload),
+        )
+    if kind == StatusKind.FETCH_BINDING:
+        if range_count or raw_state or len(payload) != cursor + TRANSFER_ID_SIZE:
+            raise ValueError("Malformed fetch binding")
+        return TransferStatus(
+            transfer_id, kind, TransferState.INCOMPLETE, [], related_transfer_id=payload[cursor:]
         )
     if kind == StatusKind.REQUEST_RESULT:
         if range_count or len(payload) != cursor:

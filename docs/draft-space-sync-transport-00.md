@@ -23,7 +23,7 @@ is not a recommended packet size. The default DATA payload is 1200 bytes.
 |---|---:|---|
 | 0 | 2 | Magic `SS` (`53 53`) |
 | 2 | 1 | Version `2` |
-| 3 | 1 | Type: METADATA=1, DATA=2, REQUEST=3, STATUS=4, BEACON=10 |
+| 3 | 1 | Type: METADATA=1, DATA=2, REQUEST=3, STATUS=4, FEC=5, BEACON=10 |
 | 4 | 1 | Flags, zero when sending |
 | 5 | 1 | Reserved, zero when sending |
 | 6 | 4 | Payload byte count |
@@ -72,6 +72,7 @@ ordinary operation should stay well below it and within path MTU.
 | 7 | Content kind, one byte: FILE=0, DIRECTORY_LISTING=1, QUEUE_LISTING=2; absent means FILE |
 | 8 | Block size for block CRCs, 4-byte count of chunks per block |
 | 9 | Block CRCs: 4-byte first block index, then a 4-byte CRC-32 per block |
+| 10 | Optional absolute destination path (UTF-8) when both nodes permit `--allow-anywhere` |
 
 The whole-file digest is SHA-256 by default; CRC-32 (zlib, big-endian) and none
 are selectable. With none, the receiver checks only that every chunk arrived,
@@ -108,16 +109,17 @@ Source mtimes outside the unsigned range are omitted rather than preventing
 byte delivery.
 
 Matching transfer identity is `(file_size, chunk_size, checksum type, digest,
-file_name)`. While the digest is pending, the source mtime stands in for it, so
-only the same source version can resume coverage under a new transfer ID; with
-no mtime, nothing can.
+file_name)`. While the digest is pending or checksum-free transport is in use,
+only the same transfer ID can resume coverage. A fresh ID can reuse staged
+chunks once the manifests identify the same content by digest.
 Conflicting metadata for an active transfer ID is ignored. Matching identity
 under a fresh ID can resume coverage and replay DATA buffered for that ID.
 A different active identity cannot own the same final path concurrently. It
 supersedes an incomplete transfer when it carries a newer source mtime, or when
 that transfer has been idle for the receiver's inactivity timeout; the superseded
-ID is tombstoned and its staged data discarded. A fully received transfer is
-never superseded.
+ID is tombstoned and its staged data discarded. A completed bitmap still
+awaiting its final digest can yield to a new transfer with the same source
+mtime. The new transfer receives its own DATA and verifies its own digest.
 
 `TransferMetadata` and codec wrappers are Python naming aliases. They do not add
 legacy wire frame types or a capability-negotiation protocol.
@@ -139,13 +141,38 @@ Unknown-transfer DATA may enter the bounded, expiring pre-metadata buffer; it
 is validated against the manifest before replay. This is deliberate buffering,
 not permission to publish unknown or unverified data.
 
+## FEC (type 5)
+
+Optional systematic packet-level erasure parity. Original `DATA` frames are
+unchanged so receivers that do not implement FEC ignore `FEC` frames cleanly.
+`METADATA` may advertise the sender's FEC configuration in TLV tag 11
+(`FEC_SCHEME`, 4 bytes: `scheme`, `data_shards`, `parity_shards`, `0`).
+
+| Bytes | Field |
+|---:|---|
+| 16 | Transfer ID |
+| 4 | Block start chunk index (`uint32`) |
+| 1 | Scheme (`1 = RS_GF256` Cauchy Reed-Solomon over GF(2^8), `2 = XOR`) |
+| 1 | `block_k` — data chunks in this block (`1..255`, handles short tail blocks) |
+| 1 | `parity_index` (`0` for `XOR`; `0..255 - block_k` for `RS_GF256`) |
+| 2 | Payload length (must equal `chunk_size`) |
+| variable | Parity bytes |
+
+Each chunk in `[block_start_chunk, block_start_chunk + block_k)` is zero-padded
+to `chunk_size` when computing or recovering parity, and trimmed to the exact
+chunk length when written. For `RS_GF256`, GF(2^8) uses primitive polynomial
+`0x11D` with Cauchy coefficients `C[r, j] = inv((block_k + r) ^ j)`. Across
+multiple open-loop passes, a sender may advance `parity_index` modulo
+`256 - block_k` to provide incremental redundancy. Recovered chunks remain
+subject to whole-file digest verification.
+
 ## REQUEST (type 3)
 
 | Bytes | Field |
 |---:|---|
 | 16 | Token, chosen at random by the requester |
 | 1 | Operation |
-| 1 | Flags: bit 0 = NOW (pre-empt current work) |
+| 1 | Flags: bit 0 = NOW (pre-empt current work), bit 1 = WANT_BINDING (return transfer ID on FETCH_STATUS) |
 | 2 | Field byte count |
 | variable | Fields, encoded as METADATA TLVs |
 
@@ -158,6 +185,28 @@ not permission to publish unknown or unverified data.
 | 5 | QUEUE_INFO | none | ACCEPTED, then a listing transfer | implemented |
 | 6 | DELETE | PATH | STATUS kind 2 | implemented |
 | 7 | TAKE | PATH, SAVE_AS, RATE_LIMIT; flag NOW | ACCEPTED, then the file | implemented |
+| 8 | FETCH_STATUS | TRANSFER_ID holding the original GET or TAKE token | STATUS kind 2 or negotiated kind 3 | implemented |
+
+A waiting client can query a previously accepted fetch when it sees no new
+file data. The responder returns ACCEPTED while queued or after successful
+handover, NOT_FOUND for a missing source or expired record, and NOT_PERMITTED
+for other handover failures. This query can be repeated without resending or
+removing the file. Older nodes answer NOT_SUPPORTED and the client continues
+waiting for the transfer.
+
+A requester that sets flag bit 1 (WANT_BINDING) on FETCH_STATUS accepts
+STATUS kind 3 (FETCH_BINDING). Its header ID is the probe token, its state
+and range count are zero, and its 16-byte body is the file transfer ID.
+This also identifies an existing transfer joined by GET or TAKE. A terminal
+refusal is returned as the original result code in kind 2. A pending probe
+keeps its token across local polls so delayed replies can be collected.
+
+A requester can prefix SAVE_AS with `ssync-fetch-<32 hex digits>/` using its
+own request token. A responder supporting bindings strips that exact prefix
+and can join a matching live transfer. Earlier v2 responders send a separate
+transfer under the unique wire name. The requester strips the prefix for
+publication when the transfer's IN_REPLY_TO matches, which correlates the
+received file even when the responder cannot report a binding.
 
 Field tags: PATH=1 (UTF-8), INCLUDE_CHECKSUM=2 (first byte nonzero means yes),
 RECURSIVE=3, PATTERN=4, SAVE_AS=5, TRANSFER_ID=6, RATE_LIMIT=7.
@@ -229,7 +278,12 @@ Both travel as ordinary transfers with IN_REPLY_TO and CONTENT_KIND set, ahead
 of other files, so they are repaired and verified like any file. A receiver
 accepts such a transfer only while a request with that token is waiting for it,
 keeps it out of its published files, and refuses any other with NOT_PERMITTED.
-A GET answer is the file itself, with IN_REPLY_TO set, published normally.
+A GET answer is the file itself, with IN_REPLY_TO set. A requester can prefix
+SAVE_AS with `ssync-fetch-<token>/`, using the 32 hexadecimal digits of its
+request token. Updated peers remove that prefix from the landing name. An
+older v2 responder sends the file under the literal SAVE_AS name, which keeps
+its reply distinct from an automatic transfer already in flight. The receiving
+node strips the prefix only when it matches the reply token.
 
 A listing requested with NOW also goes ahead of other listings. A requester
 that stops waiting drops what it holds of the listing and answers
@@ -251,7 +305,7 @@ node's own queue runs unchanged when none arrive.
 | Bytes | Field |
 |---:|---|
 | 16 | Transfer ID |
-| 1 | Kind: TRANSFER=0, FILE_INFO_RESPONSE=1, RESULT=2 |
+| 1 | Kind: TRANSFER=0, FILE_INFO_RESPONSE=1, RESULT=2, FETCH_BINDING=3 |
 | 1 | State, or a result code for kind 2 |
 | 2 | Range count |
 | variable | Kind-specific tail |
@@ -275,7 +329,7 @@ zero, and the tail is:
 | 1 | Exists flag |
 | 1 | Has-SHA-256 flag |
 | 8 | File size |
-| 8 | Unsigned mtime in nanoseconds; zero also means unavailable |
+| 8 | Unsigned mtime in nanoseconds; `0` or `0xffffffffffffffff` means unavailable |
 | 32 | SHA-256, or zero bytes when absent |
 | 2 | UTF-8 path length |
 | variable | UTF-8 path |
@@ -310,6 +364,10 @@ supersedes a partial transfer, the old transfer's sender is sent SUPERSEDED,
 and its late METADATA repeats are answered the same way. Receivers without
 feedback send nothing. A sender ends a transfer on any refusal except BUSY,
 which only means not yet.
+
+A FETCH_STATUS query also returns CANCELLED if the sending node has abandoned
+the requested delivery following a terminal local failure. A transfer scheduled
+to resume in a later pass remains pending.
 
 CANCELLED travels the other way. A sender that cancels a transfer on purpose
 sends it, keyed by the transfer ID, three times at once, and again (at most once
@@ -408,4 +466,4 @@ cannot address. A root lock permits one writer. Incomplete transfers have admiss
 and retention limits. Finalizing transfers remain recoverable across process
 interruption; this is not a power-loss durability guarantee. Whole-file hashes
 are not peer authentication; spoofing, replay, and confidentiality require an
-external authenticated channel. Congestion control and FEC remain future work.
+external authenticated channel. Congestion control remains future work.

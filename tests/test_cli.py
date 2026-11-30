@@ -580,3 +580,187 @@ def test_a_file_that_cannot_be_placed_is_not_reported_as_delivered(
         assert (tmp_path / "open" / "up.bin").read_bytes() == b"uplink"
     finally:
         locked.chmod(0o700)
+
+
+@pytest.mark.parametrize("link", [(True, True)], indirect=True)
+@pytest.mark.parametrize("inside", [True, False])
+def test_absolute_tree_preserves_distinct_logs(link: Link, tmp_path: Path, inside: bool) -> None:
+    source = (link.craft / "export" if inside else tmp_path) / "tree"
+    for name in ("A", "B"):
+        (source / name).mkdir(parents=True)
+        (source / name / "log").write_text(name)
+    destination = tmp_path / "restored"
+    assert link.run("-r", f":{source}/", str(destination)) == 0
+    assert [(destination / name / "log").read_text() for name in ("A", "B")] == ["A", "B"]
+
+
+def test_failed_final_copy_preserves_destination(
+    link: Link, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import storage
+
+    destination = tmp_path / "keep"
+    destination.write_bytes(b"previous")
+
+    def fail(source: Path, staged: Path) -> None:
+        staged.write_bytes(b"partial")
+        raise OSError("full disk")
+
+    monkeypatch.setattr(storage.shutil, "copy2", fail)
+    assert link.run(":top.txt", str(destination)) != 0
+    assert destination.read_bytes() == b"previous"
+    assert not list(tmp_path.glob(".ssync-copy-*"))
+
+
+def test_waited_push_retains_every_receipt(
+    link: Link, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import node_control
+
+    monkeypatch.setattr(node_control, "_PUSHES_REMEMBERED", 2)
+    sources = []
+    for name in ("one", "two", "three"):
+        source = tmp_path / name
+        source.write_text(name)
+        sources.append(str(source))
+    assert link.run("--wait", *sources, ":batch/") == 0
+    assert [(link.craft / "inbox/batch" / Path(path).name).read_text() for path in sources] == [
+        "one",
+        "two",
+        "three",
+    ]
+
+
+def test_get_rejects_replaced_inbox_file_before_local_publication(
+    link: Link, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wait = Client.wait_arrival
+
+    def replace(client: Client, landing: str, *args: object, **kwargs: object) -> bool:
+        confirmed = wait(client, landing)
+        assert confirmed
+        (link.ground / "inbox" / landing).write_bytes(b"new")
+        return confirmed
+
+    monkeypatch.setattr(Client, "wait_arrival", replace)
+    destination = tmp_path / "saved"
+    destination.write_bytes(b"keep")
+    assert link.run(":top.txt", str(destination)) != 0
+    assert destination.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_get_to_a_symlink_preserves_the_link_and_updates_its_target(
+    link: Link, tmp_path: Path, dangling: bool
+) -> None:
+    target = tmp_path / "target"
+    if not dangling:
+        target.write_bytes(b"old")
+    alias = tmp_path / "alias"
+    alias.symlink_to(target.name)
+    assert link.run(":top.txt", str(alias)) == 0
+    assert alias.readlink() == Path(target.name)
+    assert target.read_bytes() == b"top"
+
+
+def test_final_copy_reads_the_verified_inode_during_a_directory_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync import storage
+
+    inbox, replacement, parked = (tmp_path / name for name in ("in", "new", "old"))
+    inbox.mkdir()
+    replacement.mkdir()
+    source = inbox / "file"
+    source.write_bytes(b"verified")
+    (replacement / "file").write_bytes(b"unrelated")
+    expected = storage.file_identity(source.stat())
+    copy = storage.shutil.copy2
+
+    def swap_during_copy(opened: Path, staged: Path) -> None:
+        inbox.rename(parked)
+        replacement.rename(inbox)
+        try:
+            copy(opened, staged)
+        finally:
+            inbox.rename(replacement)
+            parked.rename(inbox)
+
+    monkeypatch.setattr(storage.shutil, "copy2", swap_during_copy)
+    target = tmp_path / "copy"
+    storage.copy_file_atomic(source, target, expected)
+    assert target.read_bytes() == b"verified"
+
+
+@pytest.mark.parametrize("link", [(True, True)], indirect=True)
+@pytest.mark.parametrize("take", [False, True])
+def test_mixed_absolute_and_relative_fetch_keep_both_versions(
+    link: Link, tmp_path: Path, take: bool
+) -> None:
+    relative = link.craft / "export/logs/a.bin"
+    relative.write_bytes(b"relative contents")
+    outside = tmp_path / "external/logs"
+    outside.mkdir(parents=True)
+    absolute = outside / "a.bin"
+    absolute.write_bytes(b"absolute contents")
+    target = tmp_path / "received"
+    flags = ["--remove-source"] if take else []
+    assert link.run("-r", *flags, ":logs/a.bin", f":{outside}", str(target)) == 0
+    assert (target / "a.bin").read_bytes() == b"relative contents"
+    assert (target / "logs/a.bin").read_bytes() == b"absolute contents"
+    if take:
+        wait_for(lambda: not relative.exists() and not absolute.exists())
+    else:
+        assert relative.exists() and absolute.exists()
+
+
+def test_take_refuses_destination_aliases_before_requesting_either_source(
+    link: Link, tmp_path: Path
+) -> None:
+    here = tmp_path / "here"
+    here.mkdir()
+    (here / "top.txt").symlink_to("a.bin")
+    assert link.run("--remove-source", ":top.txt", ":logs/a.bin", str(here)) == 2
+    assert (link.craft / "export/top.txt").read_bytes() == b"top"
+    assert (link.craft / "export/logs/a.bin").is_file()
+    assert not (here / "a.bin").exists()
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_get_detects_same_inode_rewrite_during_publication(
+    link: Link, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_place: bool
+) -> None:
+    from ssync.space_sync.storage import ReceiverStorage
+
+    inbox = link.ground / "inbox"
+    arrived = inbox / "top.txt"
+    original = ReceiverStorage.replace
+
+    def rewrite(
+        self: ReceiverStorage, source: str, destination: str, *, destination_internal: bool = False
+    ) -> None:
+        original(self, source, destination, destination_internal=destination_internal)
+        if self.root == inbox and destination == "top.txt":
+            # This runs before the receiver can sample its final ctime.
+            st = arrived.stat()
+            arrived.write_bytes(b"BAD")
+            os.utime(arrived, ns=(st.st_atime_ns, st.st_mtime_ns))
+            assert arrived.stat().st_ino == st.st_ino
+
+    monkeypatch.setattr(ReceiverStorage, "replace", rewrite)
+    target = arrived if in_place else tmp_path / "saved"
+    target.write_bytes(b"keep")
+    assert link.run(":top.txt", str(target)) != 0
+    assert arrived.read_bytes() == b"BAD"
+    if not in_place:
+        assert target.read_bytes() == b"keep"
+
+
+def test_recursive_take_refuses_a_file_that_would_be_another_files_parent(
+    link: Link, tmp_path: Path
+) -> None:
+    exported = link.craft / "export"
+    (exported / "old").write_bytes(b"file")
+    assert link.run("--remove-source", "-r", ":old", ":logs/", str(tmp_path / "copies")) == 2
+    assert (exported / "old").read_bytes() == b"file"
+    assert (exported / "logs/old/c.bin").is_file()

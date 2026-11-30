@@ -9,7 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ["3.13", "3.14"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,34 +23,67 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          allow-prereleases: true
 
       - name: Install optional legacy layout test dependency
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tmux tshark
 
       - name: Sync dependencies
-        run: uv sync --locked --dev
+        run: |
+          uv sync --locked --dev
+          uv run --locked python -c 'import os, sys; assert "%d.%d" % sys.version_info[:2] == os.environ["UV_PYTHON"], sys.version'
 
       - name: Ruff
         run: uv run --locked ruff check .
 
-      - name: Mypy
+      - name: Mypy (full ground/dev target: Python 3.11+)
         run: uv run --locked mypy
 
-      - name: Pytest
-        run: uv run --locked pytest -q
+      - name: Mypy (space core target: Python 3.9+)
+        run: |
+          mapfile -t space_files < <(find src -name '*.py' ! -name 'monitor.py' ! -name 'chunk_bitmap.py' ! -name 'lab.py' ! -name 'lab_*.py' | sort)
+          uv run --locked mypy --python-version 3.9 --follow-imports=silent "${space_files[@]}"
 
-      - name: Source archive contract
+      - name: Test the source archive
         run: |
           make wheel
-          mkdir /tmp/ssync-sdist
-          tar -xzf dist/ssync-*.tar.gz -C /tmp/ssync-sdist
-          uv run --locked pytest -q /tmp/ssync-sdist/ssync-*/tests/test_makefile.py
+          scratch=$(mktemp -d)
+          tar -xzf dist/ssync-*.tar.gz -C "$scratch"
+          cd "$scratch"/ssync-*/
+          uv sync --locked --dev
+          uv run --locked python -c 'import os, sys; assert "%d.%d" % sys.version_info[:2] == os.environ["UV_PYTHON"], sys.version'
+          uv run --locked pytest -q
+          uv run --locked --with-requirements docs/requirements.txt sphinx-build -W -b html docs "$scratch/html"
 
   install-profiles:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        profile: [space, ground]
+        include:
+          - profile: space
+            python: "3.9"
+          - profile: space
+            python: "3.10"
+          - profile: space
+            python: "3.11"
+          - profile: space
+            python: "3.12"
+          - profile: space
+            python: "3.13"
+          - profile: space
+            python: "3.14"
+          - profile: space
+            python: "3.15"
+          - profile: ground
+            python: "3.11"
+          - profile: ground
+            python: "3.12"
+          - profile: ground
+            python: "3.13"
+          - profile: ground
+            python: "3.14"
+          - profile: ground
+            python: "3.15"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -59,12 +94,13 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version-file: ".python-version"
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
 
       - name: Build and install profile in isolation
         run: |
           make wheel
-          uv venv .profile-venv
+          uv venv --python "${{ matrix.python }}" .profile-venv
           wheels=(dist/*.whl)
           uv pip install --python .profile-venv/bin/python "${wheels[0]}[${{ matrix.profile }}]"
 
@@ -75,14 +111,28 @@ jobs:
           .profile-venv/bin/python - <<'PY'
           import importlib.util
           import os
+          import subprocess
+          import sys
 
           is_ground = os.environ["SSYNC_PROFILE"] == "ground"
           assert (importlib.util.find_spec("textual") is not None) == is_ground
           if is_ground:
               from ssync.space_sync.monitor import run_monitor_tui
+          elif sys.version_info < (3, 11):
+              for subcmd in ("monitor", "lab"):
+                  res = subprocess.run(
+                      [os.path.join(os.path.dirname(sys.executable), "ssync"), subcmd],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert res.returncode == 2, (subcmd, res.returncode, res.stderr)
+                  assert "Python 3.11 or newer" in res.stderr, (subcmd, res.stderr)
           PY
           .profile-venv/bin/ssync --help
           .profile-venv/bin/ssyncd --help
+          .profile-venv/bin/ssync config --config ssync.example.toml > /dev/null
+          .profile-venv/bin/ssync config --config packaging/node.example.toml > /dev/null
 
       - name: Installed CLI transfer and failure checks
         run: .profile-venv/bin/python scripts/smoke_installed.py

@@ -19,15 +19,20 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
+from weakref import WeakValueDictionary
 
 from .checksums import stream_digest
+from .compat import SOCKET_TIMEOUT, slotted_dataclass
+from .fec import FecScheme, decode_block
 from .frames import (
     BEACON_PEER_AGE_NEVER,
+    FecParity,
     NodeBeacon,
     Request,
     TransferStatus,
     decode_beacon,
     decode_data_chunk,
+    decode_fec_parity,
     decode_frame,
     decode_manifest,
     decode_request,
@@ -50,7 +55,13 @@ from .pacing import mark_packets
 from .ranges import ChunkTracker, limit_ranges_to_chunk_budget, summarize_ranges
 from .repair_pipeline import MAX_BATCH_CHUNKS, MAX_REPAIR_STATUS_BYTES, RepairPipeline
 from .repair_window import RepairLink
-from .storage import STATE_DIR, ReceiverStorage, payload_parts, unix_socket_path_problem
+from .storage import (
+    STATE_DIR,
+    ReceiptDigest,
+    ReceiverStorage,
+    payload_parts,
+    unix_socket_path_problem,
+)
 from .streaming_frontier import PrimaryFrontier
 from .types import (
     CHECKSUM_DIGEST_SIZES,
@@ -76,12 +87,13 @@ _COMPLETED_HASH_CACHE_MAX_ENTRIES = 4096
 _REPAIR_PROGRESS_EARLY_RELEASE_RATIO = 0.75
 _MONITOR_IPC_MIN_UPDATE_INTERVAL_S = 0.05
 _TERMINAL_TRANSFER_LIMIT = 1024
+_ARRIVAL_CANDIDATE_LIMIT = 16
 _CANCELLATION_TOMBSTONE_LIMIT = 4096
 _JOURNAL_SAVE_COST_MULTIPLE = 20
 _BLOCK_REPAIR_LIMIT = 3
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class _TransferStateData:
     manifest: TransferManifest
     part_path: Path
@@ -102,6 +114,7 @@ class _TransferStateData:
     requested_chunks_at_last_request: int = 0
     repair_pipeline: RepairPipeline = field(default_factory=RepairPipeline)
     last_activity_s: float = 0.0
+    last_peer_activity_s: float = 0.0
     last_activity_wall_s: float = 0.0
     last_data_s: float = 0.0
     mapped_stream: BinaryIO | None = None
@@ -130,9 +143,27 @@ class _TransferStateData:
     # duration and average rate of a finished file.
     started_s: float = 0.0
     received_at_start: int = 0
+    # Bounded FEC parity buffer: (block_start, block_k, scheme) -> {parity_index: bytes}.
+    fec_blocks: dict[tuple[int, int, int], dict[int, bytes]] = field(default_factory=dict)
+    fec_buffered_bytes: int = 0
+    fec_recovered_chunks: int = 0
 
 
-@dataclass(slots=True)
+@dataclass
+class Arrival:
+    """Outcome of the next incoming transfer of a requested path."""
+
+    verified: bool | None = None
+    size: int = 0
+    withdrawn: bool = False
+    identity: tuple[int, ...] | None = None
+    digest: ReceiptDigest | None = None
+    # A late FETCH_BINDING may identify any publication since this GET began.
+    candidates: dict[bytes, _TerminalTransfer] = field(default_factory=dict)
+    candidates_lost: bool = False
+
+
+@slotted_dataclass
 class _TerminalTransfer:
     info: ReceivedTransferInfo
     source_host: str
@@ -143,16 +174,19 @@ class _TerminalTransfer:
     # The file arrived and verified but could not be put where its sender asked:
     # the sender is told this, not that all is well.
     refusal: ResultCode | None = None
+    identity: tuple[int, ...] | None = None
+    digest: ReceiptDigest | None = None
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class _PendingPreMetadata:
     chunks: dict[int, bytes]
+    fec: list[FecParity] = field(default_factory=list)
     buffered_bytes: int = 0
     last_update_s: float = 0.0
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class _ChecksumQuery:
     sock: socket.socket
     request: Request
@@ -213,6 +247,10 @@ class SpaceSyncReceiver:
         self._completed: dict[bytes, _TerminalTransfer] = {}
         # File name -> when its sender last cancelled a transfer of it.
         self._withdrawn_files: dict[str, float] = {}
+        self._pending_landings: dict[str, WeakValueDictionary[int, Arrival]] = {}
+        self._arrival_watches: WeakValueDictionary[tuple[str, bytes], Arrival] = (
+            WeakValueDictionary()
+        )
         self._thread: threading.Thread | None = None
         self._maintenance_thread: threading.Thread | None = None
         self._finalize_thread: threading.Thread | None = None
@@ -239,6 +277,8 @@ class SpaceSyncReceiver:
         self._superseded_ids: dict[bytes, None] = {}
         self._pending_pre_metadata: dict[bytes, _PendingPreMetadata] = {}
         self._pending_pre_metadata_total_bytes = 0
+        self._fec_total_buffered_bytes = 0
+        self.fec_recovered_chunks = 0
         self._monitor_ipc_send_sock: socket.socket | None = None
         self._monitor_ipc_unusable = False
         self._clear_pending = False
@@ -253,12 +293,91 @@ class SpaceSyncReceiver:
         with self._lock:
             return [entry.info for entry in self._completed.values()]
 
+    def watch_arrival(self, path: str, token: bytes) -> Arrival:
+        watch = Arrival()
+        with self._lock:
+            self._arrival_watches[path, token] = watch
+            watches = self._pending_landings.get(path)
+            if watches is None:
+                watches = self._pending_landings[path] = WeakValueDictionary()
+            watches[id(watch)] = watch
+        return watch
+
+    def unwatch_arrival(self, path: str, token: bytes, watch: Arrival) -> None:
+        with self._lock:
+            if self._arrival_watches.get((path, token)) is watch:
+                self._arrival_watches.pop((path, token), None)
+            watches = self._pending_landings.get(path)
+            if watches is not None:
+                watches.pop(id(watch), None)
+                if not watches:
+                    self._pending_landings.pop(path, None)
+
+    def bind_arrival(self, path: str, transfer_id: bytes, watch: Arrival) -> ResultCode | None:
+        """A peer may join a file already in flight under another request token."""
+        with self._lock:
+            if watch.verified is not None:
+                return None
+            entry = self._completed.get(transfer_id) or watch.candidates.get(transfer_id)
+            if entry is not None and entry.info.file_name == path:
+                watch.size = entry.file_size
+                watch.identity = entry.identity
+                watch.digest = entry.digest
+                watch.verified = entry.info.completed
+                watch.candidates.clear()
+            elif watch.candidates_lost and transfer_id not in self._transfers:
+                # More versions crossed this path than the unbound watch could
+                # retain. There is no remaining proof of this transfer or an
+                # active receiver to finish it. Let the requester retry.
+                return ResultCode.SUPERSEDED
+            else:
+                self._arrival_watches[path, transfer_id] = watch
+            return None
+
+    def _matching_watches_locked(self, manifest: TransferManifest) -> list[Arrival]:
+        watches = []
+        for key in (manifest.transfer_id, manifest.metadata.get(int(MetadataType.IN_REPLY_TO))):
+            if key is not None:
+                watch = self._arrival_watches.pop((manifest.published_name, key), None)
+                if watch is not None:
+                    watches.append(watch)
+        return watches
+
     def _remember_terminal_locked(
-        self, manifest: TransferManifest, source_host: str, info: ReceivedTransferInfo
+        self,
+        manifest: TransferManifest,
+        source_host: str,
+        info: ReceivedTransferInfo,
+        identity: tuple[int, ...] | None = None,
+        digest: ReceiptDigest | None = None,
     ) -> None:
-        self._completed[manifest.transfer_id] = _TerminalTransfer(
-            info, source_host, manifest.file_size, manifest.chunk_size, manifest.total_chunks
+        entry = _TerminalTransfer(
+            info,
+            source_host,
+            manifest.file_size,
+            manifest.chunk_size,
+            manifest.total_chunks,
+            identity=identity,
+            digest=digest
+            or ((manifest.checksum_type, manifest.sha256) if manifest.sha256 else None),
         )
+        self._completed[manifest.transfer_id] = entry
+        pending_watches = self._pending_landings.get(info.file_name)
+        if pending_watches is not None:
+            for pending in list(pending_watches.values()):
+                if pending.verified is None:
+                    pending.candidates[manifest.transfer_id] = entry
+                    if len(pending.candidates) > _ARRIVAL_CANDIDATE_LIMIT:
+                        pending.candidates.pop(next(iter(pending.candidates)))
+                        pending.candidates_lost = True
+            if not pending_watches:
+                self._pending_landings.pop(info.file_name, None)
+        for watch in self._matching_watches_locked(manifest):
+            watch.identity = entry.identity
+            watch.digest = entry.digest
+            watch.size = manifest.file_size
+            watch.verified = info.completed
+            watch.candidates.clear()
         if len(self._completed) > _TERMINAL_TRANSFER_LIMIT:
             self._completed.pop(next(iter(self._completed)))
 
@@ -324,6 +443,8 @@ class SpaceSyncReceiver:
                 return False
             if transfer.finalized and not transfer.repair_suspended:
                 return False  # already being verified: let it finish
+            for watch in self._matching_watches_locked(transfer.manifest):
+                watch.withdrawn = True
             self._tombstone_locked(transfer_id, transfer)
             self._mark_journal_dirty_locked()
             self._retry_cancelled_transfers_locked()
@@ -422,15 +543,31 @@ class SpaceSyncReceiver:
             holder.cancelled
             or holder.finalized
             or holder.done
-            or holder.tracker.received_count() >= holder.manifest.total_chunks
+            or (holder.tracker.is_complete() and not holder.manifest.digest_pending)
         ):
             return False
         key = int(MetadataType.SOURCE_MTIME_NS)
         held, offered = holder.manifest.metadata.get(key), manifest.metadata.get(key)
-        if held and offered and int.from_bytes(offered, "big") > int.from_bytes(held, "big"):
+        if (
+            held
+            and offered
+            and len(held) == 8
+            and len(offered) == 8
+            and int.from_bytes(offered, "big") > int.from_bytes(held, "big")
+        ):
+            return True
+        if holder.manifest.digest_pending and holder.tracker.is_complete() and offered == held:
+            # The previous sender left all chunks but no proof of their
+            # contents. A new offer starts with clean coverage.
             return True
         # Without a newer source time, a live transfer keeps its path.
-        idle_s = time.monotonic() - holder.last_activity_s
+        # Measure inactivity against real peer frames, not internal stale ticks.
+        last_seen = (
+            min(holder.last_peer_activity_s, holder.last_activity_s)
+            if holder.last_peer_activity_s
+            else holder.last_activity_s
+        )
+        idle_s = time.monotonic() - last_seen
         return idle_s >= self.config.transfer_inactivity_timeout_s
 
     def _refuse_transfer_locked(
@@ -615,12 +752,35 @@ class SpaceSyncReceiver:
             stream.write(node_id)
         return node_id
 
-    def transfer_progress(self, file_name: str) -> tuple[int, int] | None:
+    def transfer_progress(
+        self,
+        file_name: str,
+        *,
+        token: bytes | None = None,
+        transfer_id: bytes | None = None,
+    ) -> tuple[int, int] | None:
         """Bytes held and file size for a file still arriving, if there is one."""
         with self._lock:
+            if transfer_id is not None:
+                transfer = self._transfers.get(transfer_id)
+                if transfer is not None and transfer.manifest.published_name == file_name:
+                    held = transfer.tracker.received_count() * transfer.manifest.chunk_size
+                    return min(held, transfer.manifest.file_size), transfer.manifest.file_size
+                return None
+            if token is not None:
+                prefix = f"ssync-fetch-{token.hex()}/"
+                for transfer in self._transfers.values():
+                    manifest = transfer.manifest
+                    if manifest.published_name == file_name and (
+                        manifest.metadata.get(int(MetadataType.IN_REPLY_TO)) == token
+                        or manifest.file_name.startswith(prefix)
+                    ):
+                        held = transfer.tracker.received_count() * manifest.chunk_size
+                        return min(held, manifest.file_size), manifest.file_size
+                return None
             for transfer in self._transfers.values():
                 manifest = transfer.manifest
-                if manifest.file_name == file_name:
+                if manifest.published_name == file_name:
                     held = transfer.tracker.received_count() * manifest.chunk_size
                     return min(held, manifest.file_size), manifest.file_size
         return None
@@ -738,7 +898,7 @@ class SpaceSyncReceiver:
             while not self._stop_event.is_set():
                 try:
                     raw, source_addr = sock.recvfrom(65535)
-                except TimeoutError:
+                except SOCKET_TIMEOUT:
                     try:
                         self._tick_periodic_repairs(sock)
                     except OSError:
@@ -790,7 +950,7 @@ class SpaceSyncReceiver:
             if (
                 not transfer.finalized
                 and time.time() - transfer.last_activity_wall_s > self.config.incomplete_retention_s
-                and not transfer.tracker.is_complete()
+                and (not transfer.tracker.is_complete() or transfer.manifest.digest_pending)
             ):
                 self._close_transfer_mmap(transfer)
                 self._storage.unlink(str(transfer.part_path.relative_to(self.config.output_dir)))
@@ -830,6 +990,14 @@ class SpaceSyncReceiver:
                 chunk.payload,
                 source_addr=source_addr,
             )
+            return
+        if frame_type == FrameType.FEC:
+            try:
+                parity = decode_fec_parity(payload)
+            except ValueError:
+                self.rejected_packets += 1
+                return
+            self._accept_fec(sock, parity, source_addr=source_addr)
             return
         if frame_type == FrameType.BEACON:
             try:
@@ -954,9 +1122,11 @@ class SpaceSyncReceiver:
         total = transfer.manifest.total_chunks
         if not 0 < block_chunks < total:
             return
+        blocks = -(-total // block_chunks)
+        if blocks > 65536:
+            return
         if block_chunks != transfer.block_chunks:
             transfer.block_chunks, transfer.block_crcs = block_chunks, {}
-        blocks = -(-total // block_chunks)
         first = int.from_bytes(page[:4], "big")
         crcs = [page[i : i + 4] for i in range(4, len(page), 4)]
         if first + len(crcs) > blocks:
@@ -1005,7 +1175,10 @@ class SpaceSyncReceiver:
     ) -> None:
         reply_addr = self._reply_addr_for(manifest, source_addr)
         final_path = self._safe_destination_path(manifest.file_name)
-        if final_path is None:
+        if final_path is None or (
+            manifest.published_name != manifest.file_name
+            and self._safe_destination_path(manifest.published_name) is None
+        ):
             self._refuse_transfer_locked(
                 sock, manifest.transfer_id, ResultCode.NOT_PERMITTED, reply_addr
             )
@@ -1052,7 +1225,7 @@ class SpaceSyncReceiver:
                         self._reply_addr_for(manifest, source_addr),
                         reason="terminal_metadata_retry",
                     )
-            elif self.config.enable_feedback and terminal.file_name == manifest.file_name:
+            elif self.config.enable_feedback and terminal.file_name == manifest.published_name:
                 self._sendto_best_effort(
                     sock,
                     encode_status(
@@ -1069,8 +1242,14 @@ class SpaceSyncReceiver:
                     reason="terminal_metadata_retry",
                 )
             return
-        if reply_destination is None and self._is_matching_completed_file(
-            final_path, manifest, allow_hash=self._existing_thread is None
+        if (
+            reply_destination is None
+            and manifest.file_name == manifest.published_name
+            and int(MetadataType.DESTINATION) not in manifest.metadata
+            and manifest.transfer_id not in self._transfers
+            and self._is_matching_completed_file(
+                final_path, manifest, allow_hash=self._existing_thread is None
+            )
         ):
             # This acknowledgement is terminal even when no DATA was needed.
             with self._lock:
@@ -1082,6 +1261,7 @@ class SpaceSyncReceiver:
                         file_name=manifest.file_name,
                         completed=True,
                     ),
+                    self._completed_hash_cache[final_path][0][1:],
                 )
             if self.config.enable_feedback:
                 self._sendto_best_effort(
@@ -1116,6 +1296,7 @@ class SpaceSyncReceiver:
                     return
                 existing.source_addr = source_addr
                 self._update_primary_frontier(existing, manifest)
+                existing.last_peer_activity_s = time.monotonic()
                 existing.reply_addr = self._reply_addr_for(manifest, source_addr)
                 self._maybe_advertise_receiver_state(sock, existing)
                 self._publish_transfer_update_locked(existing, force=True)
@@ -1128,6 +1309,9 @@ class SpaceSyncReceiver:
                     return
                 if previous_transfer_id != manifest.transfer_id:
                     self._remove_transfer_locked(previous_transfer_id)
+                    self._superseded_ids[previous_transfer_id] = None
+                    if len(self._superseded_ids) > _TERMINAL_TRANSFER_LIMIT:
+                        self._superseded_ids.pop(next(iter(self._superseded_ids)))
                     transfer.manifest = manifest
                     transfer.repair_pipeline = RepairPipeline()
                     transfer.primary_frontier = None
@@ -1145,14 +1329,19 @@ class SpaceSyncReceiver:
                         manifest.total_chunks,
                     )
                 transfer.source_addr = source_addr
+                transfer.last_peer_activity_s = time.monotonic()
                 self._update_primary_frontier(transfer, manifest)
                 transfer.reply_addr = self._reply_addr_for(manifest, source_addr)
                 self._maybe_advertise_receiver_state(sock, transfer)
                 self._publish_transfer_update_locked(transfer, force=True)
                 self._queue_existing_file_check(sock, transfer)
-                buffered = self._pop_pre_metadata_buffer_locked(manifest.transfer_id)
-                for index, data in buffered:
+                buffered_chunks, buffered_fec = self._pop_pre_metadata_buffer_locked(
+                    manifest.transfer_id
+                )
+                for index, data in buffered_chunks:
                     self._accept_data(sock, manifest.transfer_id, index, data, source_addr)
+                for parity in buffered_fec:
+                    self._accept_fec(sock, parity, source_addr)
                 return
             holder = next(
                 ((tid, t) for tid, t in self._transfers.items() if t.final_path == final_path),
@@ -1187,6 +1376,7 @@ class SpaceSyncReceiver:
             with stream:
                 stream.truncate(manifest.file_size)
             reply = self._reply_addr_for(manifest, source_addr)
+            now_created = time.monotonic()
             self._transfers[manifest.transfer_id] = _TransferStateData(
                 manifest=manifest,
                 part_path=part_path,
@@ -1194,16 +1384,19 @@ class SpaceSyncReceiver:
                 tracker=ChunkTracker(total_chunks=manifest.total_chunks),
                 source_addr=source_addr,
                 reply_addr=reply,
-                last_activity_s=time.monotonic(),
+                last_activity_s=now_created,
+                last_peer_activity_s=now_created,
                 last_activity_wall_s=time.time(),
-                started_s=time.monotonic(),
+                started_s=now_created,
             )
             self._transfer_ids_by_signature[self._manifest_signature(manifest)] = (
                 manifest.transfer_id
             )
             self._update_primary_frontier(self._transfers[manifest.transfer_id], manifest)
             self._ensure_mapped_file_locked(self._transfers[manifest.transfer_id])
-            buffered_chunks = self._pop_pre_metadata_buffer_locked(manifest.transfer_id)
+            buffered_chunks, buffered_fec = self._pop_pre_metadata_buffer_locked(
+                manifest.transfer_id
+            )
             if manifest.total_chunks == 0:
                 transfer_to_finalize = self._transfers[manifest.transfer_id]
             self._mark_journal_dirty_locked()
@@ -1225,11 +1418,12 @@ class SpaceSyncReceiver:
             # metadata is accepted instead of waiting for inactivity timeout.
             self._queue_finalization(sock, transfer_to_finalize, [])
             return
-        if buffered_chunks:
+        if buffered_chunks or buffered_fec:
             LOGGER.debug(
-                "transfer_id=%s replaying_pre_metadata_chunks count=%d",
+                "transfer_id=%s replaying_pre_metadata chunks=%d fec=%d",
                 manifest.transfer_id.hex(),
                 len(buffered_chunks),
+                len(buffered_fec),
             )
             for chunk_index, payload in buffered_chunks:
                 self._accept_data(
@@ -1239,6 +1433,8 @@ class SpaceSyncReceiver:
                     payload,
                     source_addr=source_addr,
                 )
+            for parity in buffered_fec:
+                self._accept_fec(sock, parity, source_addr=source_addr)
             with self._lock:
                 current = self._transfers.get(manifest.transfer_id)
                 if current is not None:
@@ -1362,26 +1558,24 @@ class SpaceSyncReceiver:
                 before = os.fstat(stream.fileno())
                 if before.st_size != manifest.file_size:
                     return False
-                identity = self._file_identity(before)
+                identity = (int(manifest.checksum_type), *self._file_identity(before))
                 if manifest.checksum_type == ChecksumType.NONE or manifest.digest_pending:
                     return False  # nothing (yet) to compare the existing bytes with
-                sha256 = manifest.checksum_type == ChecksumType.SHA256
                 with self._lock:
-                    cached = self._completed_hash_cache.get(final_path) if sha256 else None
+                    cached = self._completed_hash_cache.get(final_path)
                     if cached is not None and cached[0] == identity:
                         return cached[1] == manifest.sha256
                 if not allow_hash:
                     return False
                 digest = self._hash_stream(stream, manifest.checksum_type)
-                if identity != self._file_identity(os.fstat(stream.fileno())):
+                if identity[1:] != self._file_identity(os.fstat(stream.fileno())):
                     return False
                 # The opened descriptor may outlive a clear or replacement.
                 with self._lock, self._storage.open(relative) as current:
-                    if identity != self._file_identity(os.fstat(current.fileno())):
+                    if identity[1:] != self._file_identity(os.fstat(current.fileno())):
                         return False
-                    if sha256:
-                        self._completed_hash_cache[final_path] = (identity, digest)
-                        self._trim_completed_hash_cache()
+                    self._completed_hash_cache[final_path] = (identity, digest)
+                    self._trim_completed_hash_cache()
                 return digest == manifest.sha256
         except (OSError, ValueError):
             with self._lock:
@@ -1389,7 +1583,13 @@ class SpaceSyncReceiver:
             return False
 
     def _queue_existing_file_check(self, sock: socket.socket, transfer: _TransferStateData) -> None:
-        if self._existing_thread is None or transfer.existing_check_pending or transfer.finalized:
+        if (
+            self._existing_thread is None
+            or transfer.existing_check_pending
+            or transfer.manifest.file_name != transfer.manifest.published_name
+            or transfer.finalized
+            or int(MetadataType.DESTINATION) in transfer.manifest.metadata
+        ):
             return
         try:
             relative = str(transfer.final_path.relative_to(self.config.output_dir))
@@ -1398,7 +1598,10 @@ class SpaceSyncReceiver:
             if info.st_size != transfer.manifest.file_size:
                 return
             cached = self._completed_hash_cache.get(transfer.final_path)
-            if cached is not None and cached[0] == self._file_identity(info):
+            if cached is not None and cached[0] == (
+                int(transfer.manifest.checksum_type),
+                *self._file_identity(info),
+            ):
                 return
             self._existing_queue.put_nowait((sock, transfer))
             transfer.existing_check_pending = True
@@ -1531,17 +1734,7 @@ class SpaceSyncReceiver:
                 self._mark_journal_dirty_locked()
                 self._publish_transfer_update_locked(transfer, force=False)
                 return  # first valid chunk wins; duplicate bytes cannot overwrite it
-            if transfer.mapped_file is not None:
-                transfer.mapped_file[chunk_start : chunk_start + len(payload)] = payload
-                transfer.mmap_dirty = True
-            else:
-                with self._storage.open(
-                    str(transfer.part_path.relative_to(self.config.output_dir)),
-                    "r+b",
-                    internal=True,
-                ) as stream:
-                    stream.seek(chunk_start)
-                    stream.write(payload)
+            self._write_chunk_locked(transfer, chunk_index, payload)
             changed = transfer.tracker.add(chunk_index)
             if changed and chunk_index < transfer.highest_chunk_seen:
                 transfer.backfill_chunks += 1
@@ -1559,10 +1752,16 @@ class SpaceSyncReceiver:
                 )
             transfer.repair_suspended = False
             transfer.last_activity_s = now_data
+            transfer.last_peer_activity_s = now_data
             transfer.last_activity_wall_s = time.time()
             transfer.last_data_s = now_data
             if chunk_index > transfer.highest_chunk_seen:
                 transfer.highest_chunk_seen = chunk_index
+            if changed and transfer.fec_blocks:
+                for block_key in list(transfer.fec_blocks):
+                    bstart, bk, _ = block_key
+                    if bstart <= chunk_index < bstart + bk:
+                        self._try_decode_fec_block_locked(transfer, block_key, now_data)
             # Keep receiver->sender beacons alive even under sustained inbound
             # traffic; relying only on timeout ticks can starve beacon sends.
             self._maybe_send_beacon(sock, transfer)
@@ -1576,9 +1775,222 @@ class SpaceSyncReceiver:
             if transfer.manifest.total_chunks > 0 and (
                 transfer.tracker.received_count() >= transfer.manifest.total_chunks
             ):
+                self._clear_transfer_fec_locked(transfer)
                 finalize_transfer = transfer
                 finalize_missing_ranges = []
             if changed:
+                self._mark_journal_dirty_locked()
+                self._publish_transfer_update_locked(transfer, force=False)
+        if finalize_transfer is not None and finalize_missing_ranges is not None:
+            self._queue_finalization(sock, finalize_transfer, finalize_missing_ranges)
+
+    def _write_chunk_locked(
+        self,
+        transfer: _TransferStateData,
+        chunk_index: int,
+        payload: bytes,
+    ) -> None:
+        chunk_start = chunk_index * transfer.manifest.chunk_size
+        if transfer.mapped_file is not None:
+            transfer.mapped_file[chunk_start : chunk_start + len(payload)] = payload
+            transfer.mmap_dirty = True
+            return
+        with self._storage.open(
+            str(transfer.part_path.relative_to(self.config.output_dir)),
+            "r+b",
+            internal=True,
+        ) as stream:
+            stream.seek(chunk_start)
+            stream.write(payload)
+
+    def _read_chunk_locked(self, transfer: _TransferStateData, chunk_index: int) -> bytes:
+        chunk_start = chunk_index * transfer.manifest.chunk_size
+        expected = min(transfer.manifest.chunk_size, transfer.manifest.file_size - chunk_start)
+        if transfer.mapped_file is not None:
+            return bytes(transfer.mapped_file[chunk_start : chunk_start + expected])
+        with self._storage.open(
+            str(transfer.part_path.relative_to(self.config.output_dir)),
+            "rb",
+            internal=True,
+        ) as stream:
+            stream.seek(chunk_start)
+            return stream.read(expected)
+
+    def _drop_fec_block_locked(
+        self, transfer: _TransferStateData, block_key: tuple[int, int, int]
+    ) -> None:
+        removed = transfer.fec_blocks.pop(block_key, None)
+        if not removed:
+            return
+        freed = sum(len(data) for data in removed.values())
+        transfer.fec_buffered_bytes = max(0, transfer.fec_buffered_bytes - freed)
+        self._fec_total_buffered_bytes = max(0, self._fec_total_buffered_bytes - freed)
+
+    def _clear_transfer_fec_locked(self, transfer: _TransferStateData) -> None:
+        if transfer.fec_buffered_bytes > 0:
+            self._fec_total_buffered_bytes = max(
+                0, self._fec_total_buffered_bytes - transfer.fec_buffered_bytes
+            )
+            transfer.fec_buffered_bytes = 0
+        transfer.fec_blocks.clear()
+
+    def _try_decode_fec_block_locked(
+        self,
+        transfer: _TransferStateData,
+        block_key: tuple[int, int, int],
+        now_s: float,
+    ) -> int:
+        parities = transfer.fec_blocks.get(block_key)
+        if not parities:
+            return 0
+        block_start, block_k, scheme_raw = block_key
+        missing_offsets = [
+            off for off in range(block_k) if not transfer.tracker.contains(block_start + off)
+        ]
+        if not missing_offsets:
+            self._drop_fec_block_locked(transfer, block_key)
+            return 0
+        if len(parities) < len(missing_offsets):
+            return 0
+        chunk_size = transfer.manifest.chunk_size
+        received_data = {
+            off: self._read_chunk_locked(transfer, block_start + off)
+            for off in range(block_k)
+            if transfer.tracker.contains(block_start + off)
+        }
+        try:
+            recovered = decode_block(
+                FecScheme(scheme_raw), block_k, chunk_size, received_data, parities
+            )
+        except ValueError:
+            self._drop_fec_block_locked(transfer, block_key)
+            return 0
+        if not recovered:
+            return 0
+        recovered_count = 0
+        for off, padded in recovered.items():
+            idx = block_start + off
+            chunk_start = idx * chunk_size
+            expected = min(chunk_size, transfer.manifest.file_size - chunk_start)
+            chunk_bytes = padded[:expected]
+            self._write_chunk_locked(transfer, idx, chunk_bytes)
+            if transfer.tracker.add(idx):
+                recovered_count += 1
+                transfer.fec_recovered_chunks += 1
+                self.fec_recovered_chunks += 1
+                if idx < transfer.highest_chunk_seen:
+                    transfer.backfill_chunks += 1
+                if (
+                    self.config.repair_pipeline_batches > 1
+                    or transfer.primary_frontier is not None
+                ) and transfer.repair_pipeline.batches:
+                    transfer.repair_pipeline.received(
+                        idx, now_s, self._repair_response_timeout(transfer)
+                    )
+                if idx > transfer.highest_chunk_seen:
+                    transfer.highest_chunk_seen = idx
+        self._drop_fec_block_locked(transfer, block_key)
+        return recovered_count
+
+    def _accept_fec(
+        self,
+        sock: socket.socket,
+        parity: FecParity,
+        source_addr: tuple[str, int] | None = None,
+    ) -> None:
+        finalize_transfer: _TransferStateData | None = None
+        finalize_missing_ranges: list[tuple[int, int]] | None = None
+        with self._lock:
+            transfer_id = parity.transfer_id
+            if transfer_id in self._cancelled_ids:
+                return
+            transfer = self._transfers.get(transfer_id)
+            if transfer is None:
+                if transfer_id in self._completed:
+                    return
+                self._buffer_pre_metadata_fec_locked(parity)
+                return
+            if transfer.done or transfer.finalized:
+                return
+            if source_addr is not None and source_addr[0] != transfer.source_addr[0]:
+                return
+            total_chunks = transfer.manifest.total_chunks
+            if (
+                parity.block_start_chunk < 0
+                or parity.block_start_chunk + parity.block_k > total_chunks
+                or len(parity.payload) != transfer.manifest.chunk_size
+            ):
+                self.rejected_packets += 1
+                return
+            now_fec = time.monotonic()
+            transfer.repair_suspended = False
+            transfer.last_activity_s = now_fec
+            transfer.last_peer_activity_s = now_fec
+            transfer.last_activity_wall_s = time.time()
+            transfer.last_data_s = now_fec
+            transfer.last_arrival_s = now_fec
+            self._maybe_send_beacon(sock, transfer)
+
+            block_key = (parity.block_start_chunk, parity.block_k, int(parity.scheme))
+            has_missing = any(
+                not transfer.tracker.contains(parity.block_start_chunk + off)
+                for off in range(parity.block_k)
+            )
+            if not has_missing:
+                self._drop_fec_block_locked(transfer, block_key)
+                return
+
+            per_transfer_cap = self.config.fec_max_pending_bytes_per_transfer
+            global_cap = self.config.fec_max_pending_bytes
+            if per_transfer_cap <= 0 or global_cap <= 0 or len(parity.payload) > per_transfer_cap:
+                return
+            block_map = transfer.fec_blocks.get(block_key)
+            if block_map is not None and parity.parity_index in block_map:
+                return
+            # Evict oldest buffered blocks in this transfer if over per-transfer cap.
+            while (
+                transfer.fec_buffered_bytes + len(parity.payload) > per_transfer_cap
+                and transfer.fec_blocks
+            ):
+                oldest_key = next(iter(transfer.fec_blocks))
+                if oldest_key == block_key and len(transfer.fec_blocks) == 1:
+                    return
+                if oldest_key == block_key:
+                    oldest_key = next(k for k in transfer.fec_blocks if k != block_key)
+                self._drop_fec_block_locked(transfer, oldest_key)
+            if transfer.fec_buffered_bytes + len(parity.payload) > per_transfer_cap:
+                return
+            # Evict oldest buffered block across transfers if over global cap.
+            while (
+                self._fec_total_buffered_bytes + len(parity.payload) > global_cap
+            ):
+                evicted = False
+                for other in self._transfers.values():
+                    for candidate_key in list(other.fec_blocks):
+                        if other is transfer and candidate_key == block_key:
+                            continue
+                        self._drop_fec_block_locked(other, candidate_key)
+                        evicted = True
+                        break
+                    if evicted:
+                        break
+                if not evicted:
+                    return
+            if block_map is None:
+                block_map = {}
+                transfer.fec_blocks[block_key] = block_map
+            block_map[parity.parity_index] = parity.payload
+            transfer.fec_buffered_bytes += len(parity.payload)
+            self._fec_total_buffered_bytes += len(parity.payload)
+
+            recovered = self._try_decode_fec_block_locked(transfer, block_key, now_fec)
+            if recovered:
+                if transfer.manifest.total_chunks > 0 and (
+                    transfer.tracker.received_count() >= transfer.manifest.total_chunks
+                ):
+                    self._clear_transfer_fec_locked(transfer)
+                    finalize_transfer = transfer
+                    finalize_missing_ranges = []
                 self._mark_journal_dirty_locked()
                 self._publish_transfer_update_locked(transfer, force=False)
         if finalize_transfer is not None and finalize_missing_ranges is not None:
@@ -2168,6 +2580,10 @@ class SpaceSyncReceiver:
             transfer_id = manifest.transfer_id
             part_path = transfer.part_path
             expected_sha256 = manifest.sha256
+            needs_local_digest = manifest.checksum_type == ChecksumType.NONE and (
+                int(MetadataType.IN_REPLY_TO) in manifest.metadata
+                or bool(self._pending_landings.get(manifest.published_name))
+            )
         # A clear can unlink staging while hashing its open descriptor. Recheck
         # ownership below before any publication, journal commit or terminal event.
         actual_hash = (
@@ -2175,6 +2591,14 @@ class SpaceSyncReceiver:
             if verified_existing or missing_ranges
             else self._stream_file_digest(part_path, manifest.checksum_type)
         )
+        receipt_digest = None
+        if needs_local_digest and not missing_ranges:
+            # The peer requested checksum-free transport. Keep a local proof of
+            # the staged bytes for GET before they become publicly writable.
+            receipt_digest = (
+                ChecksumType.SHA256,
+                self._stream_file_digest(part_path, ChecksumType.SHA256),
+            )
         if (
             not missing_ranges
             and not verified_existing
@@ -2189,36 +2613,83 @@ class SpaceSyncReceiver:
                 or transfer.cancelled
             ):
                 return
-            finish = self._commit_verified_transfer(
-                sock, transfer, missing_ranges, actual_hash, verified_existing=verified_existing
+            state = self._publish_verified_file(
+                transfer, missing_ranges, actual_hash, verified_existing=verified_existing
             )
-        # Placing the file elsewhere can mean copying all of it. That is done
-        # here, outside the lock, so datagrams go on being handled meanwhile.
-        finish()
+            identity = None
+            if (
+                state == TransferState.COMPLETE
+                and self._reply_destination(manifest) is None
+                and int(MetadataType.DESTINATION) not in manifest.metadata
+            ):
+                if verified_existing:
+                    identity = self._completed_hash_cache[transfer.final_path][0][1:]
+                else:
+                    # The private staging link still names the inode we verified,
+                    # even if another publisher has already replaced the inbox path.
+                    rel = str(transfer.part_path.relative_to(self.config.output_dir))
+                    with self._storage.open(rel, internal=True) as published:
+                        identity = self._file_identity(os.fstat(published.fileno()))
+        refusal = None
+        if (
+            state == TransferState.COMPLETE
+            and int(MetadataType.DESTINATION) in manifest.metadata
+            and self.placed is None
+        ):
+            refusal = ResultCode.NOT_PERMITTED
+        elif state == TransferState.COMPLETE and self.placed is not None:
+            try:
+                self.placed(
+                    manifest,
+                    self.config.output_dir / manifest.published_name
+                    if manifest.file_name != manifest.published_name
+                    else transfer.final_path,
+                )
+            except Exception:
+                LOGGER.exception("could not place %s", transfer.final_path)
+                refusal = ResultCode.NOT_PERMITTED
+        with self._lock:
+            if self._transfers.get(transfer_id) is not transfer or transfer.cancelled:
+                return
+            self._record_outcome(
+                transfer,
+                state,
+                missing_ranges,
+                verified_existing,
+                refusal,
+                identity,
+                receipt_digest,
+            )
+            source_addr = self._effective_reply_addr(transfer)
+        if self.config.enable_feedback:
+            answer = (
+                encode_request_result(transfer_id, refusal)
+                if refusal is not None
+                else encode_status(
+                    TransferStatus(
+                        transfer_id=transfer_id,
+                        kind=StatusKind.TRANSFER,
+                        state=state,
+                        missing_ranges=missing_ranges,
+                    )
+                )
+            )
+            for _ in range(self.config.status_repeat):
+                self._sendto_best_effort(sock, answer, source_addr, reason="final_status")
 
-    def _commit_verified_transfer(
+    def _publish_verified_file(
         self,
-        sock: socket.socket,
         transfer: _TransferStateData,
         missing_ranges: list[tuple[int, int]],
         actual_hash: bytes,
         *,
         verified_existing: bool,
-    ) -> Callable[[], None]:
-        """Publish and commit while serialized with clear and destination owners.
-
-        Returns what is left to do once the lock is released: put the file where
-        its sender asked, then tell the sender how it ended.
-        """
+    ) -> TransferState:
         manifest = transfer.manifest
-        transfer_id = manifest.transfer_id
-        transfer_id_hex = transfer_id.hex()
-        source_addr = self._effective_reply_addr(transfer)
-        part_path, final_path = transfer.part_path, transfer.final_path
+        transfer_id_hex = manifest.transfer_id.hex()
+        part_path = transfer.part_path
         source_mtime = manifest.metadata.get(int(MetadataType.SOURCE_MTIME_NS))
-        file_name = manifest.file_name
         state = TransferState.INCOMPLETE
-        hash_mismatch = False
         if not missing_ranges:
             if actual_hash == manifest.sha256:
                 state = TransferState.COMPLETE
@@ -2244,85 +2715,90 @@ class SpaceSyncReceiver:
                     )
                 reply_destination = self._reply_destination(manifest)
                 if reply_destination is None:
-                    self._storage.replace(temporary, file_name)
+                    self._storage.replace(temporary, manifest.published_name)
                 else:
                     self._storage.replace(temporary, reply_destination, destination_internal=True)
             elif state != TransferState.COMPLETE:
-                hash_mismatch = True
                 state = TransferState.HASH_MISMATCH
-        with self._lock:
-            previous = transfer.done, transfer.hash_mismatch
-            transfer.done = state == TransferState.COMPLETE
-            transfer.hash_mismatch = hash_mismatch
-            self._completed_hash_cache.pop(final_path, None)
-            info = ReceivedTransferInfo(
-                transfer_id_hex=transfer_id_hex,
-                file_name=file_name,
-                completed=(state == TransferState.COMPLETE),
-                missing_ranges=missing_ranges,
-                hash_mismatch=hash_mismatch,
-            )
-            self._mark_journal_dirty_locked()
-            try:
-                self._flush_journal_locked(force=True)
-            except (OSError, ValueError):
-                # Keep staging and coverage journalable until the terminal
-                # transition commits, including integrity failures.
-                transfer.done, transfer.hash_mismatch = previous
-                raise
-            self._remember_terminal_locked(transfer.manifest, transfer.source_addr[0], info)
-            self._remove_transfer_locked(transfer_id)
+        return state
+
+    def _record_outcome(
+        self,
+        transfer: _TransferStateData,
+        state: TransferState,
+        missing_ranges: list[tuple[int, int]],
+        verified_existing: bool,
+        refusal: ResultCode | None,
+        identity: tuple[int, ...] | None,
+        digest: ReceiptDigest | None,
+    ) -> None:
+        manifest = transfer.manifest
+        transfer_id = manifest.transfer_id
+        transfer_id_hex = transfer_id.hex()
+        file_name = manifest.published_name
+        part_path, final_path = transfer.part_path, transfer.final_path
+        hash_mismatch = state == TransferState.HASH_MISMATCH
+        previous = transfer.done, transfer.hash_mismatch
+        transfer.done = state == TransferState.COMPLETE
+        transfer.hash_mismatch = hash_mismatch
+        self._completed_hash_cache.pop(final_path, None)
+        self._completed_hash_cache.pop(self.config.output_dir / file_name, None)
+        info = ReceivedTransferInfo(
+            transfer_id_hex=transfer_id_hex,
+            file_name=file_name,
+            completed=state == TransferState.COMPLETE and refusal is None,
+            missing_ranges=missing_ranges,
+            hash_mismatch=hash_mismatch,
+        )
+        self._mark_journal_dirty_locked()
+        try:
+            self._flush_journal_locked(force=True)
+        except (OSError, ValueError):
+            # Keep staging and coverage journalable until the terminal
+            # transition commits, including integrity failures.
+            transfer.done, transfer.hash_mismatch = previous
+            raise
+        self._remove_transfer_locked(transfer_id)
         if state == TransferState.HASH_MISMATCH or (
             state == TransferState.COMPLETE
             and (verified_existing or not self.config.keep_part_files_on_complete)
         ):
             try:
-                self._storage.unlink(str(part_path.relative_to(self.config.output_dir)))
+                relative = str(part_path.relative_to(self.config.output_dir))
+                if identity is not None and not verified_existing:
+                    # Removing our staging link changes ctime. Read the new
+                    # identity through the same inode, and discard the receipt
+                    # if that inode changed before the journal committed.
+                    with self._storage.open(relative, internal=True) as published:
+                        unchanged = self._file_identity(os.fstat(published.fileno())) == identity
+                        self._storage.unlink(relative)
+                        identity = (
+                            self._file_identity(os.fstat(published.fileno())) if unchanged else None
+                        )
+                else:
+                    self._storage.unlink(relative)
             except OSError:
                 LOGGER.warning("committed transfer retained staging link", exc_info=True)
-        if state == TransferState.COMPLETE and not verified_existing:
+        self._remember_terminal_locked(
+            transfer.manifest, transfer.source_addr[0], info, identity, digest
+        )
+        self._completed[transfer_id].refusal = refusal
+        if state == TransferState.COMPLETE and refusal is None and not verified_existing:
             self._deliver_reply(manifest)
         LOGGER.info(
             "transfer finalize transfer_id=%s state=%s missing=%s hash_mismatch=%s",
             transfer_id_hex,
-            state.name,
+            "REFUSED" if refusal else state.name,
             summarize_ranges(missing_ranges),
             hash_mismatch,
         )
         self._publish_transfer_terminal_event(
             transfer_id_hex=transfer_id_hex,
-            state=state.name,
+            state="REFUSED" if refusal else state.name,
             missing_ranges=missing_ranges,
             backfill_chunks=transfer.backfill_chunks,
             transfer=transfer,
         )
-
-        def finish() -> None:
-            answer = encode_status(
-                TransferStatus(
-                    transfer_id=transfer_id,
-                    kind=StatusKind.TRANSFER,
-                    state=state,
-                    missing_ranges=missing_ranges,
-                )
-            )
-            if state == TransferState.COMPLETE and self.placed is not None:
-                try:
-                    self.placed(manifest, final_path)
-                except Exception:
-                    # The file is safe where it is; only the move failed. The
-                    # sender must not be told it is where it asked.
-                    LOGGER.exception("could not place %s", final_path)
-                    with self._lock:
-                        terminal = self._completed.get(transfer_id)
-                        if terminal is not None:
-                            terminal.refusal = ResultCode.NOT_PERMITTED
-                    answer = encode_request_result(transfer_id, ResultCode.NOT_PERMITTED)
-            if self.config.enable_feedback:
-                for _ in range(self.config.status_repeat):
-                    self._sendto_best_effort(sock, answer, source_addr, reason="final_status")
-
-        return finish
 
     def _reopen_damaged_blocks(self, transfer: _TransferStateData, part_path: Path) -> bool:
         """After a whole-file mismatch, re-request only the blocks whose CRC is wrong.
@@ -2340,9 +2816,18 @@ class SpaceSyncReceiver:
             return False
         relative = str(part_path.relative_to(self.config.output_dir))
         damaged: list[int] = []
+        block_bytes = block_chunks * chunk_size
         with self._storage.open(relative, internal=True) as stream:
             for block in range(blocks):
-                crc = zlib.crc32(stream.read(block_chunks * chunk_size)).to_bytes(4, "big")
+                remaining = block_bytes
+                running_crc = 0
+                while remaining > 0:
+                    piece = stream.read(min(65536, remaining))
+                    if not piece:
+                        break
+                    running_crc = zlib.crc32(piece, running_crc)
+                    remaining -= len(piece)
+                crc = (running_crc & 0xFFFFFFFF).to_bytes(4, "big")
                 if crc != crcs[block]:
                     damaged.append(block)
         if not damaged:
@@ -2431,9 +2916,8 @@ class SpaceSyncReceiver:
             projected_total > self.config.pre_metadata_max_pending_bytes
             and self._pending_pre_metadata
         ):
-            if len(self._pending_pre_metadata) == 1 and transfer_id in self._pending_pre_metadata:
+            if not self._evict_oldest_pre_metadata_locked(exclude=transfer_id):
                 return
-            self._evict_oldest_pre_metadata_locked()
             projected_total = (
                 self._pending_pre_metadata_total_bytes
                 + len(payload)
@@ -2444,32 +2928,72 @@ class SpaceSyncReceiver:
         pending.last_update_s = now
         self._pending_pre_metadata_total_bytes = projected_total
 
+    def _buffer_pre_metadata_fec_locked(self, parity: FecParity) -> None:
+        if self.config.pre_metadata_max_pending_bytes <= 0:
+            return
+        if self.config.pre_metadata_max_pending_bytes_per_transfer <= 0:
+            return
+        if not parity.payload or len(parity.payload) > 65475:
+            return
+        if len(parity.payload) > self.config.pre_metadata_max_pending_bytes_per_transfer:
+            return
+        transfer_id = parity.transfer_id
+        pending = self._pending_pre_metadata.get(transfer_id)
+        now = time.monotonic()
+        if pending is None:
+            self._evict_expired_pre_metadata_locked()
+            while (
+                len(self._pending_pre_metadata) >= self.config.pre_metadata_max_pending_transfers
+                and self._pending_pre_metadata
+            ):
+                self._evict_oldest_pre_metadata_locked()
+            pending = _PendingPreMetadata(chunks={}, last_update_s=now)
+            self._pending_pre_metadata[transfer_id] = pending
+        if len(pending.fec) >= 1024:
+            return
+        projected_transfer_bytes = pending.buffered_bytes + len(parity.payload)
+        if projected_transfer_bytes > self.config.pre_metadata_max_pending_bytes_per_transfer:
+            return
+        projected_total = self._pending_pre_metadata_total_bytes + len(parity.payload)
+        while (
+            projected_total > self.config.pre_metadata_max_pending_bytes
+            and self._pending_pre_metadata
+        ):
+            if not self._evict_oldest_pre_metadata_locked(exclude=transfer_id):
+                return
+            projected_total = self._pending_pre_metadata_total_bytes + len(parity.payload)
+        pending.fec.append(parity)
+        pending.buffered_bytes = projected_transfer_bytes
+        pending.last_update_s = now
+        self._pending_pre_metadata_total_bytes = projected_total
+
     def _pop_pre_metadata_buffer_locked(
         self,
         transfer_id: bytes,
-    ) -> list[tuple[int, bytes]]:
+    ) -> tuple[list[tuple[int, bytes]], list[FecParity]]:
         pending = self._pending_pre_metadata.pop(transfer_id, None)
         if pending is None:
-            return []
+            return [], []
         self._pending_pre_metadata_total_bytes = max(
             0,
             self._pending_pre_metadata_total_bytes - pending.buffered_bytes,
         )
         chunks = sorted(pending.chunks.items(), key=lambda item: item[0])
-        return chunks
+        return chunks, pending.fec
 
-    def _evict_oldest_pre_metadata_locked(self) -> None:
-        if not self._pending_pre_metadata:
-            return
-        oldest_transfer_id = min(
-            self._pending_pre_metadata.items(),
-            key=lambda item: item[1].last_update_s,
-        )[0]
+    def _evict_oldest_pre_metadata_locked(self, *, exclude: bytes | None = None) -> bool:
+        candidates = [
+            item for item in self._pending_pre_metadata.items() if item[0] != exclude
+        ]
+        if not candidates:
+            return False
+        oldest_transfer_id = min(candidates, key=lambda item: item[1].last_update_s)[0]
         evicted = self._pending_pre_metadata.pop(oldest_transfer_id)
         self._pending_pre_metadata_total_bytes = max(
             0,
             self._pending_pre_metadata_total_bytes - evicted.buffered_bytes,
         )
+        return True
 
     def _evict_expired_pre_metadata_locked(self) -> None:
         if self.config.pre_metadata_ttl_s <= 0:
@@ -2583,6 +3107,7 @@ class SpaceSyncReceiver:
                 "last_beacon_rx_s": transfer.last_beacon_rx_s,
                 "last_sender_peer_age_ms": transfer.last_sender_peer_age_ms,
                 "backfill_chunks": transfer.backfill_chunks,
+                "fec_recovered_chunks": transfer.fec_recovered_chunks,
                 **self._streaming_telemetry(transfer),
                 "repair_window_batches": transfer.repair_pipeline.window.selected_batches,
                 "repair_window_chunks": transfer.repair_pipeline.window.selected_chunks,
@@ -2732,6 +3257,7 @@ class SpaceSyncReceiver:
                         self._remember_cancelled_id(tid)
                     self._mark_journal_dirty_locked()
                     for transfer in self._transfers.values():
+                        self._clear_transfer_fec_locked(transfer)
                         self._close_transfer_mmap(transfer, flush=False)
                         self._storage.unlink(
                             str(transfer.part_path.relative_to(self.config.output_dir))
@@ -2744,6 +3270,8 @@ class SpaceSyncReceiver:
                     self._completed_hash_cache.clear()
                     self._pending_pre_metadata.clear()
                     self._pending_pre_metadata_total_bytes = 0
+                    self._fec_total_buffered_bytes = 0
+                    self.fec_recovered_chunks = 0
                     clear_output_dir(
                         self.config.output_dir,
                         preserve_paths=(self.config.monitor_ipc_socket,)
@@ -2775,11 +3303,12 @@ class SpaceSyncReceiver:
 
     def _manifest_signature(self, manifest: TransferManifest) -> tuple[int, int, int, bytes, str]:
         content = manifest.sha256
-        if manifest.digest_pending:
-            # Until the digest arrives, only the same source version may resume
-            # this coverage: its mtime stands in, or nothing does.
-            mtime = manifest.metadata.get(int(MetadataType.SOURCE_MTIME_NS))
-            content = b"pending:" + (mtime if mtime else manifest.transfer_id)
+        if manifest.checksum_type == ChecksumType.NONE:
+            content = manifest.transfer_id
+        elif manifest.digest_pending:
+            # Different files can share a name, size and timestamp. Only an
+            # actual digest permits carrying coverage across transfer IDs.
+            content = b"pending:" + manifest.transfer_id
         return (
             manifest.file_size,
             manifest.chunk_size,
@@ -2978,6 +3507,7 @@ class SpaceSyncReceiver:
         transfer = self._transfers.pop(transfer_id, None)
         if transfer is None:
             return None
+        self._clear_transfer_fec_locked(transfer)
         peer = transfer.source_addr[0]
         if not any(t.source_addr[0] == peer for t in self._transfers.values()):
             self._repair_peers.pop(peer, None)
@@ -3095,6 +3625,7 @@ class SpaceSyncReceiver:
             started_s=time.monotonic(),
             received_at_start=tracker.received_count(),
             last_activity_s=time.monotonic(),
+            last_peer_activity_s=time.monotonic(),
             last_activity_wall_s=self._coerce_optional_float(
                 raw.get("last_activity_wall_s"), time.time()
             ),
@@ -3223,16 +3754,16 @@ class SpaceSyncReceiver:
                 payload, destination = self._send_queue.get(timeout=0.1)
             except queue_mod.Empty:
                 continue
-            tx = self._tx_sock
-            if tx is None:
-                continue
             with self._lock:
                 if self._return_muted:
                     continue
-                try:
-                    tx.sendto(payload, destination)
-                except OSError:
-                    continue
+                tx = self._tx_sock
+            if tx is None:
+                continue
+            try:
+                tx.sendto(payload, destination)
+            except OSError:
+                continue
             if self.control_sent is not None:
                 self.control_sent(destination, len(payload))
 

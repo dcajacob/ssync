@@ -12,12 +12,15 @@ Requests are advisory: if none arrive, a node just runs its own queue.
 
 from __future__ import annotations
 
+import fcntl
 import fnmatch
 import itertools
 import json
 import logging
 import os
+import signal
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -27,10 +30,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
+from weakref import WeakValueDictionary
 
-from .frames import Request, TransferStatus, encode_request, encode_request_result
-from .sender_session import REPLY_RESERVE, file_identity, settled
+from .claim import CLAIM_PREFIX, claim_path
+from .frames import Request, TransferStatus, encode_request, encode_request_result, encode_status
+from .manifest import fetch_landing
+from .sender_session import REPLY_RESERVE, TransferHandle, file_identity, latest, settled
 from .storage import payload_parts
 from .types import (
     TRANSFER_ID_SIZE,
@@ -42,6 +48,7 @@ from .types import (
     RequestOp,
     ResultCode,
     StatusKind,
+    TransferState,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +65,7 @@ ENDPOINT_OPERATIONS = frozenset(
         RequestOp.QUEUE_INFO,
         RequestOp.DELETE,
         RequestOp.TAKE,
+        RequestOp.FETCH_STATUS,
     }
 )
 _REPLY_KINDS = {
@@ -83,9 +91,12 @@ class RequestRefused(Exception):
 @dataclass
 class _Pending:
     op: RequestOp
+    token: bytes
     answered: threading.Event = field(default_factory=threading.Event)
     delivered: threading.Event = field(default_factory=threading.Event)
     result: ResultCode | None = None
+    related_transfer_id: bytes | None = None
+    saw_busy: bool = False
     file_info: RemoteFileInfo | None = None
     content: bytes | None = None
 
@@ -95,6 +106,7 @@ class RequestClient:
 
     def __init__(self, endpoint: Endpoint) -> None:
         self.endpoint = endpoint
+        self._probes: WeakValueDictionary[bytes, _Pending] = WeakValueDictionary()
         self._pending: dict[bytes, _Pending] = {}
         self._lock = threading.Lock()
 
@@ -116,13 +128,17 @@ class RequestClient:
     def resolve(self, status: TransferStatus) -> bool:
         """Take a STATUS answering one of our requests; False if it is not ours."""
         with self._lock:
-            pending = self._pending.get(status.transfer_id)
+            pending = self._pending.get(status.transfer_id) or self._probes.get(status.transfer_id)
         if pending is None:
             return False
         if status.kind == StatusKind.FILE_INFO_RESPONSE:
             pending.file_info, pending.result = status.file_info, ResultCode.ACCEPTED
+        elif status.kind == StatusKind.FETCH_BINDING and pending.op == RequestOp.FETCH_STATUS:
+            pending.related_transfer_id = status.related_transfer_id
+            pending.result = ResultCode.ACCEPTED
         elif status.kind == StatusKind.REQUEST_RESULT:
             if status.result == ResultCode.BUSY:
+                pending.saw_busy = True
                 return True  # not yet: keep asking
             pending.result = status.result
         else:
@@ -132,6 +148,26 @@ class RequestClient:
             pending.delivered.set()
         return True
 
+    def probe_fetch(self, token: bytes, previous: _Pending | None) -> _Pending:
+        # A local poll must return promptly. Reuse the pending token across polls
+        # so a reply arriving between them (even after several retries) is kept.
+        peer = self.endpoint.peer
+        if peer is None:
+            raise RuntimeError("no peer configured for requests")
+        pending = previous or _Pending(RequestOp.FETCH_STATUS, uuid.uuid4().bytes)
+        with self._lock:
+            self._probes[pending.token] = pending
+        raw = encode_request(
+            Request(
+                pending.token,
+                RequestOp.FETCH_STATUS,
+                RequestFlag.WANT_BINDING,
+                {int(RequestField.TRANSFER_ID): token},
+            )
+        )
+        self.endpoint.send_control(raw, peer)
+        return pending
+
     def ask(
         self,
         op: RequestOp,
@@ -139,6 +175,7 @@ class RequestClient:
         *,
         flags: int = 0,
         timeout: float = 10.0,
+        token: bytes | None = None,
     ) -> _Pending:
         """Send a request until answered; for LIST/QUEUE_INFO, until delivered."""
         peer = self.endpoint.peer
@@ -146,9 +183,9 @@ class RequestClient:
             raise RuntimeError("no peer configured for requests")
         if op in _REPLY_KINDS and self.endpoint.receiver is None:
             raise RuntimeError("receiving a listing needs this node to accept files")
-        token = uuid.uuid4().bytes
+        token = token or uuid.uuid4().bytes
         raw = encode_request(Request(token, int(op), flags, dict(fields or {})))
-        pending = _Pending(op)
+        pending = _Pending(op, token)
         with self._lock:
             self._pending[token] = pending
         config = self.endpoint.sender.config
@@ -158,6 +195,8 @@ class RequestClient:
             while not pending.answered.is_set():
                 now = time.monotonic()
                 if now >= deadline:
+                    if pending.saw_busy:
+                        raise RequestRefused(op, ResultCode.BUSY)
                     raise TimeoutError(f"no answer to {op.name} within {timeout:.1f}s")
                 self.endpoint.send_control(raw, peer)
                 pending.answered.wait(min(repeat_s, deadline - now))
@@ -205,9 +244,12 @@ class RequestClient:
         max_rate_bps: int = 0,
         rate_group: bytes = b"",
         timeout: float = 10.0,
-    ) -> None:
+        token: bytes | None = None,
+    ) -> bytes:
         """Ask for a file; it arrives later as an ordinary incoming file."""
-        self._ask_for_file(RequestOp.GET, path, now, save_as, max_rate_bps, rate_group, timeout)
+        return self._ask_for_file(
+            RequestOp.GET, path, now, save_as, max_rate_bps, rate_group, timeout, token
+        )
 
     def take(
         self,
@@ -218,9 +260,12 @@ class RequestClient:
         max_rate_bps: int = 0,
         rate_group: bytes = b"",
         timeout: float = 10.0,
-    ) -> None:
+        token: bytes | None = None,
+    ) -> bytes:
         """Ask for a file that the peer removes once this node has confirmed it."""
-        self._ask_for_file(RequestOp.TAKE, path, now, save_as, max_rate_bps, rate_group, timeout)
+        return self._ask_for_file(
+            RequestOp.TAKE, path, now, save_as, max_rate_bps, rate_group, timeout, token
+        )
 
     def _ask_for_file(
         self,
@@ -231,13 +276,16 @@ class RequestClient:
         max_rate_bps: int,
         rate_group: bytes,
         timeout: float,
-    ) -> None:
+        token: bytes | None,
+    ) -> bytes:
         fields = {int(RequestField.PATH): path.encode("utf-8")}
         if save_as:
             fields[int(RequestField.SAVE_AS)] = save_as.encode("utf-8")
         if max_rate_bps > 0:
             fields[int(RequestField.RATE_LIMIT)] = encode_rate_limit(max_rate_bps, rate_group)
-        self.ask(op, fields, flags=int(RequestFlag.NOW) if now else 0, timeout=timeout)
+        return self.ask(
+            op, fields, flags=int(RequestFlag.NOW) if now else 0, timeout=timeout, token=token
+        ).token
 
     def delete(self, path: str, *, timeout: float = 10.0) -> None:
         """Ask the peer to remove a file from its export."""
@@ -287,55 +335,145 @@ class RequestServer:
         # Whether a path starting with a slash may name any file on this machine.
         self.allow_anywhere = allow_anywhere
         self._served: OrderedDict[bytes, ResultCode] = OrderedDict()
+        self._queued_fetches: set[bytes] = set()
+        self._fetch_outcomes: OrderedDict[bytes, ResultCode] = OrderedDict()
+        self._fetch_handles: dict[bytes, TransferHandle] = {}
+        self._fetch_ids: dict[bytes, bytes] = {}
         self._lock = threading.Lock()
         self._now_priority = itertools.count(1)
         self._work = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ssync-requests")
         # Files the peer asks for wait here for room in the session. They have
         # a worker of their own so that listings are never stuck behind them.
         self._files = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ssync-request-files")
+        self._urgent_files = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ssync-request-now"
+        )
         self._spool = Path(tempfile.mkdtemp(prefix="ssync-replies-"))
 
     def close(self) -> None:
         self._work.shutdown(wait=True, cancel_futures=True)
         self._files.shutdown(wait=True, cancel_futures=True)
+        self._urgent_files.shutdown(wait=True, cancel_futures=True)
         for leftover in self._spool.glob("*"):
             leftover.unlink(missing_ok=True)
         self._spool.rmdir()
 
     def handle(self, request: Request, addr: tuple[str, int]) -> None:
+        op = RequestOp(request.op)
+        if op == RequestOp.FETCH_STATUS:
+            token = request.fields.get(int(RequestField.TRANSFER_ID), b"")
+            binding = None
+            with self._lock:
+                if len(token) != TRANSFER_ID_SIZE:
+                    result = ResultCode.BAD_REQUEST
+                elif token in self._queued_fetches:
+                    result = ResultCode.ACCEPTED
+                else:
+                    self._update_fetch_locked(token)
+                    result = self._fetch_outcomes.get(token, ResultCode.NOT_FOUND)
+                    if result == ResultCode.ACCEPTED and request.flags & RequestFlag.WANT_BINDING:
+                        binding = self._fetch_ids.get(token)
+            if binding is not None:
+                status = TransferStatus(
+                    request.token,
+                    StatusKind.FETCH_BINDING,
+                    TransferState.INCOMPLETE,
+                    [],
+                    related_transfer_id=binding,
+                )
+                self.endpoint.send_control(encode_status(status), addr)
+                return
+            self._answer(request.token, result, addr)
+            return
         with self._lock:
-            served = self._served.get(request.token)
+            served = self._fetch_outcomes.get(request.token, self._served.get(request.token))
+            if request.token in self._queued_fetches:
+                served = ResultCode.ACCEPTED
         if served is not None:
             self._answer(request.token, served, addr)  # a repeat: same answer, no new work
             return
-        op = RequestOp(request.op)
+        sends_a_file = op in {RequestOp.GET, RequestOp.TAKE}
         try:
             result, work = self._admit(op, request, addr)
+        except FileNotFoundError:
+            result, work = ResultCode.NOT_FOUND, None
+        except PermissionError:
+            result, work = ResultCode.NOT_PERMITTED, None
         except (ValueError, UnicodeDecodeError):
             result, work = ResultCode.BAD_REQUEST, None
         if result != ResultCode.BUSY:  # "not yet": the requester asks again, and may then succeed
             with self._lock:
+                if sends_a_file and work is not None:
+                    self._queued_fetches.add(request.token)
                 self._served[request.token] = result
                 while len(self._served) > _SERVED_TOKEN_LIMIT:
                     self._served.popitem(last=False)
         self._answer(request.token, result, addr)
         if work is not None:
-            sends_a_file = op in {RequestOp.GET, RequestOp.TAKE}
-            (self._files if sends_a_file else self._work).submit(self._run, op, work)
+            worker = self._work
+            if sends_a_file:
+                worker = self._urgent_files if _now(request) else self._files
+            worker.submit(self._run, op, request.token, work)
 
     def _answer(self, token: bytes, result: ResultCode, addr: tuple[str, int]) -> None:
         self.endpoint.send_control(encode_request_result(token, result), addr)
 
-    @staticmethod
-    def _run(op: RequestOp, work: Callable[[], None]) -> None:
+    def _update_fetch_locked(self, token: bytes) -> None:
+        handle = self._fetch_handles.get(token)
+        if handle is None:
+            return
+        handle = latest(handle)
+        self._fetch_ids[token] = handle.manifest.transfer_id
+        if not handle.done.is_set() or (handle.carried and not handle.resumed.is_set()):
+            return
+        if handle.result is not None:
+            reason = ResultCode.__members__.get(handle.result.reason.upper())
+            if reason is not None:
+                self._fetch_outcomes[token] = reason
+            elif handle.result.outcome == "cancelled":
+                self._fetch_outcomes[token] = ResultCode.CANCELLED
+            elif handle.result.outcome == "source_changed":
+                self._fetch_outcomes[token] = ResultCode.SUPERSEDED
+            elif handle.result.outcome not in {"verified_complete", "sent_unconfirmed"}:
+                # The sender abandoned delivery. Older v2 clients understand
+                # CANCELLED and can terminate even if no final DATA arrived.
+                self._fetch_outcomes[token] = ResultCode.CANCELLED
+        self._fetch_handles.pop(token, None)
+
+    def _run(self, op: RequestOp, token: bytes, work: Callable[[], TransferHandle | None]) -> None:
+        result = ResultCode.ACCEPTED
+        handle = None
         try:
-            work()
-        except Exception:  # The answer was ACCEPTED; failures can only be logged.
+            handle = work()
+        except FileNotFoundError:
+            result = ResultCode.NOT_FOUND
+            LOGGER.warning("source disappeared while serving %s", op.name)
+        except Exception:
+            result = ResultCode.NOT_PERMITTED
             LOGGER.exception("serving %s failed", op.name)
+        if op in {RequestOp.GET, RequestOp.TAKE}:
+            with self._lock:
+                self._queued_fetches.discard(token)
+                self._fetch_outcomes[token] = result
+                if handle is not None:
+                    self._fetch_handles[token] = handle
+                    self._fetch_ids[token] = handle.manifest.transfer_id
+                # Release finished handles, including requests whose client never polls.
+                if len(self._fetch_handles) >= 64:
+                    for previous in list(self._fetch_handles):
+                        self._update_fetch_locked(previous)
+                # Evict only terminal fetch history; never drop an active handle.
+                if len(self._fetch_outcomes) > 16_384:
+                    for candidate in list(self._fetch_outcomes):
+                        if candidate not in self._fetch_handles:
+                            self._fetch_outcomes.pop(candidate, None)
+                            self._fetch_ids.pop(candidate, None)
+                            if len(self._fetch_outcomes) <= 16_384:
+                                break
 
     def _admit(
         self, op: RequestOp, request: Request, addr: tuple[str, int]
-    ) -> tuple[ResultCode, Callable[[], None] | None]:
+    ) -> tuple[ResultCode, Callable[[], TransferHandle | None] | None]:
         """Cheap checks on the receive thread; slow work goes to the worker."""
         if op == RequestOp.CANCEL:
             return self._cancel(request, addr), None
@@ -355,7 +493,7 @@ class RequestServer:
             recursive = request.fields.get(int(RequestField.RECURSIVE), b"\x01")[:1] != b"\x00"
             pattern = _text(request, RequestField.PATTERN) or None
             return ResultCode.ACCEPTED, lambda: self._send_listing(
-                request.token, addr, target, recursive, pattern, _now(request)
+                request.token, addr, target, recursive, pattern, _now(request), absolute
             )
         # GET, TAKE and DELETE name one file in the export.
         path = _text(request, RequestField.PATH)
@@ -368,7 +506,10 @@ class RequestServer:
             return ResultCode.NOT_FOUND, None
         if op == RequestOp.DELETE:
             try:
-                source.unlink()
+                if absolute:
+                    source.unlink()
+                else:
+                    self._unlink_export_no_follow(path)
             except FileNotFoundError:
                 return ResultCode.NOT_FOUND, None
             except OSError:
@@ -378,10 +519,11 @@ class RequestServer:
             return ResultCode.ACCEPTED, None
         remote = "/".join(
             payload_parts(
-                _text(request, RequestField.SAVE_AS) or (source.name if absolute else path)
+                fetch_landing(_text(request, RequestField.SAVE_AS), request.token)
+                or (source.name if absolute else path)
             )
         )
-        if source.stat().st_size > self.endpoint.sender.config.max_live_bytes:
+        if source.lstat().st_size > self.endpoint.sender.config.max_live_bytes:
             return ResultCode.TOO_LARGE, None
         session = self.endpoint.session_if_open(addr)
         in_flight = session.find_live(remote) if session is not None else None
@@ -407,6 +549,7 @@ class RequestServer:
             take=take,
             max_rate_bps=max_rate_bps,
             rate_group=rate_group,
+            relative_export=None if absolute else path,
         )
 
     def _export_path(self, relative: str, *, directory: bool) -> Path | None:
@@ -417,6 +560,8 @@ class RequestServer:
         """
         if relative.startswith("/"):
             anywhere = Path(os.path.normpath(relative))
+            if any(part.startswith(CLAIM_PREFIX) for part in anywhere.resolve().parts):
+                return None
             try:
                 mode = os.lstat(anywhere).st_mode
             except OSError:
@@ -444,9 +589,53 @@ class RequestServer:
             return None
         return current if (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)) else None
 
-    def _listing(self, target: Path, recursive: bool, pattern: str | None) -> bytes:
+    def _walk_export_parent_fd(self, relative: str) -> tuple[int, str]:
+        """Open the parent directory of ``relative`` under ``export_dir`` without symlinks."""
+        assert self.export_dir is not None
+        parts = payload_parts(relative)
+        if any(part.startswith(".") for part in parts):
+            raise FileNotFoundError(relative)
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(self.export_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for component in parts[:-1]:
+                next_fd = os.open(component, dir_flags, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = next_fd
+            return parent_fd, parts[-1]
+        except BaseException:
+            os.close(parent_fd)
+            raise
+
+    def _open_export_no_follow(self, relative: str) -> BinaryIO:
+        parent_fd, leaf = self._walk_export_parent_fd(relative)
+        try:
+            raw = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(raw).st_mode):
+                raise FileNotFoundError(relative)
+            return cast(BinaryIO, os.fdopen(raw, "rb"))
+        except BaseException:
+            os.close(raw)
+            raise
+
+    def _unlink_export_no_follow(self, relative: str) -> None:
+        parent_fd, leaf = self._walk_export_parent_fd(relative)
+        try:
+            info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise FileNotFoundError(relative)
+            os.unlink(leaf, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+
+    def _listing(
+        self, target: Path, recursive: bool, pattern: str | None, absolute: bool = False
+    ) -> bytes:
         # Paths outside the export are listed in full, with their leading slash.
-        inside = self.export_dir is not None and target.is_relative_to(self.export_dir)
+        inside = self.export_dir is not None and target.resolve().is_relative_to(self.export_dir)
         lines: list[str] = []
         # In what the peer browses, dot-names are a writer's staging area and are
         # never offered. Elsewhere on the machine only ssync's own files are hidden.
@@ -465,7 +654,7 @@ class RequestServer:
                     continue
                 relative = (
                     full.relative_to(self.export_dir).as_posix()  # type: ignore[arg-type]
-                    if inside
+                    if inside and not absolute
                     else full.as_posix()
                 )
                 if pattern and not fnmatch.fnmatch(relative, pattern):
@@ -487,8 +676,9 @@ class RequestServer:
         recursive: bool,
         pattern: str | None,
         now: bool,
+        absolute: bool = False,
     ) -> None:
-        listing = self._listing(target, recursive, pattern)
+        listing = self._listing(target, recursive, pattern, absolute)
         self._send_reply(token, addr, ContentKind.DIRECTORY_LISTING, listing, now)
 
     def _send_queue_info(self, token: bytes, addr: tuple[str, int], now: bool) -> None:
@@ -549,10 +739,10 @@ class RequestServer:
         take: bool = False,
         max_rate_bps: int = 0,
         rate_group: bytes = b"",
-    ) -> None:
+        relative_export: str | None = None,
+    ) -> TransferHandle:
         session = self.endpoint.session_for(addr)
         priority = next(self._now_priority) if now else 0
-        version = os.lstat(source)
         live = session.find_live(remote)
         if live is not None and not _is_sending(live, source):
             live = None  # another file took the name meanwhile: this one waits its turn
@@ -560,6 +750,14 @@ class RequestServer:
             if now:
                 session.prioritize(live, priority)  # already going: just move it up
         else:
+            open_source: Callable[[], BinaryIO] | None = None
+            if relative_export is not None:
+                rel = relative_export
+
+                def _open_rel() -> BinaryIO:
+                    return self._open_export_no_follow(rel)
+
+                open_source = _open_rel
             live = session.submit(
                 source,
                 remote_name=remote,
@@ -568,33 +766,42 @@ class RequestServer:
                 max_rate_bps=max_rate_bps,
                 rate_group=rate_group,
                 reserve=0 if now else REPLY_RESERVE,  # an urgent file takes any place
+                open_source=open_source,
             )
         if take:
             threading.Thread(
                 target=self._remove_once_confirmed,
-                args=(live, source, version),
+                args=(live, source),
                 name="ssync-take",
                 daemon=True,
             ).start()
+        return live
 
     @staticmethod
-    def _remove_once_confirmed(handle: Any, source: Path, version: os.stat_result) -> None:
-        """A taken file goes only after the requester has verified its copy."""
-        if not settled(handle).wait().completed:
+    def _remove_once_confirmed(handle: TransferHandle, source: Path) -> None:
+        """Remove only the version actually verified on the final sending attempt."""
+        final = settled(handle)
+        if not final.wait().completed:
             LOGGER.info("take of %s not confirmed; the file stays", source)
             return
         try:
-            current = os.lstat(source)
-            same = (current.st_ino, current.st_size, current.st_mtime_ns) == (
-                version.st_ino,
-                version.st_size,
-                version.st_mtime_ns,
-            )
-            if same:
-                source.unlink()
-                LOGGER.info("removed %s after the peer took it", source)
-            else:
-                LOGGER.info("%s changed while it was taken; the file stays", source)
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                expected = os.fstat(fd)
+                if file_identity(expected) != final.identity:
+                    LOGGER.info("%s changed while it was taken; the file stays", source)
+                    return
+                # A lease excludes in-place writers, including a same-size rewrite
+                # that resets mtime while rename is changing the inode's ctime.
+                _read_lease(fd)
+                with claim_path(source, expected) as remove:
+                    if remove is not None and fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_RDLCK:
+                        remove()
+                        LOGGER.info("removed %s after the peer took it", source)
+            finally:
+                os.close(fd)  # also releases the lease
+        except FileNotFoundError:
+            return
         except OSError:
             LOGGER.warning("could not remove taken file %s", source, exc_info=True)
 
@@ -608,13 +815,35 @@ class RequestServer:
             return ResultCode.BAD_REQUEST
         if transfer_id is None and not path:
             return ResultCode.BAD_REQUEST
+        normalized = "/".join(payload_parts(path)) if path else ""
         for handle in session.live_handles():
             if handle.manifest.transfer_id == transfer_id or (
-                path and handle.manifest.file_name == "/".join(payload_parts(path))
+                normalized
+                and normalized in {handle.manifest.file_name, handle.manifest.published_name}
             ):
                 session.cancel_transfer(handle)
                 return ResultCode.ACCEPTED
         return ResultCode.NOT_FOUND
+
+
+_F_OWNER_TID = getattr(fcntl, "F_OWNER_TID", 0)
+_F_SETOWN_EX = getattr(fcntl, "F_SETOWN_EX", 15)
+
+
+def _read_lease(fd: int) -> None:
+    """Acquire a Linux read lease without changing process-wide signal handling."""
+    # Linux sets the lease owner on acquisition. Direct its initial SIGIO to
+    # this thread alone and block it until notifications have been disabled.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+    try:
+        owner = struct.pack("ii", _F_OWNER_TID, threading.get_native_id())
+        fcntl.fcntl(fd, _F_SETOWN_EX, owner)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        fcntl.fcntl(fd, fcntl.F_SETOWN, 0)  # F_GETLEASE reports any later break
+    finally:
+        if signal.SIGIO not in previous:
+            signal.sigtimedwait({signal.SIGIO}, 0)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGIO})
 
 
 def _now(request: Request) -> bool:
@@ -634,12 +863,15 @@ def _is_sending(handle: Any, source: Path) -> bool:
 _RATE_GROUP_MAX = 16
 # The slowest a transfer can be told to go: below this a limit is a stall.
 MIN_RATE_LIMIT_BPS = 1000
+MAX_RATE_LIMIT_BPS = (1 << 64) - 1
 
 
 def encode_rate_limit(max_rate_bps: int, group: bytes = b"") -> bytes:
     """A RATE_LIMIT field: bits per second, then the label of those sharing it."""
-    if max_rate_bps <= 0 or len(group) > _RATE_GROUP_MAX:
-        raise ValueError("a rate limit is positive and its label at most 16 bytes")
+    if not 0 < max_rate_bps <= MAX_RATE_LIMIT_BPS or len(group) > _RATE_GROUP_MAX:
+        raise ValueError(
+            "rate must fit a positive unsigned 64-bit integer and label must fit 16 bytes"
+        )
     return max_rate_bps.to_bytes(8, "big") + group
 
 

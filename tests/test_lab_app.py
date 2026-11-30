@@ -142,7 +142,6 @@ def test_dashboard_clickable_controls_and_validation(tmp_path: Path) -> None:
             assert message["direction"] == "down"
             assert message["changes"] == {
                 "rate": "500kbit",
-                "delay": "120ms",
                 "loss": "2%",
                 "jitter": "0ms",
                 "corrupt": "0%",
@@ -157,6 +156,7 @@ def test_dashboard_clickable_controls_and_validation(tmp_path: Path) -> None:
             await pilot.pause(0.3)
             assert not app.query_one("#apply-down", Button).disabled
             assert "500kbit" in str(app.query_one("#down-effective", Static).render())
+            assert "delay 120ms" in str(app.query_one("#down-effective", Static).render())
             assert "distribution" not in str(app.query_one("#down-effective", Static).render())
             assert app.query_one("#profile-select", Select).value == "custom"
             assert app.query_one("#apply-profile", Button).disabled
@@ -729,5 +729,32 @@ def test_dashboard_counts_downlink_traffic_when_repeats_add_no_new_data(tmp_path
             sample(13, 14_000_000, handle="83c8:")
             app.update_dashboard()
             assert "Downlink traffic —" in str(summary.render())
+
+    asyncio.run(exercise())
+
+
+def test_lab_app_hides_transient_verified_repeat_rows(tmp_path: Path) -> None:
+    app = LabApp(_config(tmp_path))
+
+    async def exercise() -> None:
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app._update_completed_replays(
+                [
+                    {
+                        "type": "completed_arrival",
+                        "transfer_id_hex": "aa" * 16,
+                        "file_name": "done.bin",
+                        "file_size": 1200,
+                        "chunk_size": 1200,
+                        "total_chunks": 1,
+                        "arrival_cursor_chunk": 0,
+                        "ts_s": 100.0,
+                    }
+                ],
+                100.0,
+            )
+            assert not app.snapshots
+            assert not app._completed_replays
 
     asyncio.run(exercise())

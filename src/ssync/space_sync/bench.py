@@ -90,37 +90,39 @@ def receive_rate(
     payload = os.urandom(chunk_size)
     peer = ("127.0.0.1", 9)
     accepted, busy = 0, 0.0
+    previous_disable = logging.root.manager.disable
     logging.disable(logging.WARNING)
     try:
         while busy < seconds:
-            with (
-                tempfile.TemporaryDirectory(prefix="ssync-bench-", dir=scratch_dir) as scratch,
-                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock,
-            ):
+            with tempfile.TemporaryDirectory(
+                prefix="ssync-bench-", dir=scratch_dir
+            ) as scratch, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 receiver = SpaceSyncReceiver(
                     "127.0.0.1",
                     0,
                     ReceiverConfig(Path(scratch), max_file_size_bytes=total * chunk_size),
                 )
-                manifest = TransferManifest(
-                    uuid.uuid4().bytes,
-                    "bench.bin",
-                    total * chunk_size,
-                    chunk_size,
-                    total,
-                    b"\0" * 32,
-                )
-                receiver._prepare_transfer(sock, manifest, peer)
-                index, started = 0, time.perf_counter()
-                while index < per_file and busy + time.perf_counter() - started < seconds:
-                    receiver._accept_data(sock, manifest.transfer_id, index, payload, peer)
-                    index += 1
-                busy += time.perf_counter() - started
-                accepted += index
-                receiver.stop()
+                try:
+                    manifest = TransferManifest(
+                        uuid.uuid4().bytes,
+                        "bench.bin",
+                        total * chunk_size,
+                        chunk_size,
+                        total,
+                        b"\0" * 32,
+                    )
+                    receiver._prepare_transfer(sock, manifest, peer)
+                    index, started = 0, time.perf_counter()
+                    while index < per_file and busy + time.perf_counter() - started < seconds:
+                        receiver._accept_data(sock, manifest.transfer_id, index, payload, peer)
+                        index += 1
+                    busy += time.perf_counter() - started
+                    accepted += index
+                finally:
+                    receiver.stop()
         return accepted / busy
     finally:
-        logging.disable(logging.NOTSET)
+        logging.disable(previous_disable)
 
 
 def loopback_rate(
@@ -130,6 +132,7 @@ def loopback_rate(
     from .endpoint import Endpoint
     from .sender import SpaceSyncSender
 
+    previous_disable = logging.root.manager.disable
     logging.disable(logging.WARNING)
     try:
         with tempfile.TemporaryDirectory(prefix="ssync-bench-", dir=scratch_dir) as scratch:
@@ -143,21 +146,19 @@ def loopback_rate(
                     chunk_size=chunk_size, enable_feedback=True, auto_feedback_discovery=False
                 )
             )
-            with (
-                Endpoint("127.0.0.1", 0, sender=sender) as near,
-                Endpoint(
+            with Endpoint("127.0.0.1", 0, sender=sender) as near:
+                with Endpoint(
                     "127.0.0.1",
                     0,
                     sender=SpaceSyncSender(),
                     receiver_config=ReceiverConfig(
                         root / "received", enable_feedback=True, max_file_size_bytes=size_mb << 21
                     ),
-                ) as far,
-                near.open_session("127.0.0.1", far.bind_port) as session,
-            ):
-                started = time.perf_counter()
-                result = session.submit(source).wait(max(60.0, size_mb * 2.0))
-                elapsed = time.perf_counter() - started
+                ) as far:
+                    with near.open_session("127.0.0.1", far.bind_port) as session:
+                        started = time.perf_counter()
+                        result = session.submit(source).wait(max(60.0, size_mb * 2.0))
+                        elapsed = time.perf_counter() - started
             if result.outcome != "verified_complete":
                 raise RuntimeError(f"loopback transfer ended {result.outcome}")
             return {
@@ -166,7 +167,7 @@ def loopback_rate(
                 "repaired_chunks": float(result.repaired_chunks),
             }
     finally:
-        logging.disable(logging.NOTSET)
+        logging.disable(previous_disable)
 
 
 def main(argv: list[str] | None = None) -> int:

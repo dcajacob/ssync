@@ -438,3 +438,235 @@ def test_repair_rate_wait_can_be_stopped() -> None:
     event.set()
     worker.join(timeout=1)
     assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_destination_placement_precedes_every_completion(
+    rx: SpaceSyncReceiver,
+    peer: socket.socket,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refuse: bool,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ssync.space_sync.frames import decode_status
+    from ssync.space_sync.types import ResultCode, TransferState
+
+    target = tmp_path / "placed"
+    m = manifest(b"data")
+    m.metadata[int(MetadataType.DESTINATION)] = os.fsencode(target)
+    entered, release = Event(), Event()
+    feedback, terminal = Mock(), Mock()
+    monkeypatch.setattr(rx, "_sendto_best_effort", feedback)
+    monkeypatch.setattr(rx, "_publish_transfer_terminal_event", terminal)
+    rx.config.enable_feedback = True
+
+    def place(_manifest: TransferManifest, holding: Path) -> None:
+        entered.set()
+        if not release.wait(5) or refuse:
+            raise OSError("placement refused")
+        holding.replace(target)
+
+    rx.placed = place
+    rx._prepare_transfer(peer, m, ADDR)
+    with ThreadPoolExecutor(1) as worker:
+        delivery = worker.submit(rx._accept_data, peer, m.transfer_id, 0, b"data")
+        try:
+            assert entered.wait(3)
+            feedback.reset_mock()
+            rx._prepare_transfer(peer, m, ADDR)  # retransmitted EOF
+            assert not target.exists() and not rx.completed_transfers
+            terminal.assert_not_called()
+            assert all(
+                decode_status(decode_frame(c.args[1]).payload).state != TransferState.COMPLETE
+                for c in feedback.call_args_list
+            )
+            assert json.loads(rx._journal_path().read_text())["transfers"][0]["finalizing"]
+        finally:
+            release.set()
+        delivery.result()
+    assert rx.completed_transfers[0].completed is (not refuse)
+    assert terminal.call_args.kwargs["state"] == ("REFUSED" if refuse else "COMPLETE")
+    assert target.exists() is (not refuse)
+    for retry in (False, True):
+        if retry:
+            rx._prepare_transfer(peer, m, ADDR)
+        answer = decode_status(decode_frame(feedback.call_args.args[1]).payload)
+        if refuse:
+            assert answer.result == ResultCode.NOT_PERMITTED
+        else:
+            assert answer.state == TransferState.COMPLETE
+
+
+def test_checksum_free_versions_never_share_chunks(
+    rx: SpaceSyncReceiver, peer: socket.socket
+) -> None:
+    from ssync.space_sync.types import ChecksumType
+
+    old, new = manifest(b"old-OLD!"), manifest(b"new-NEW!")
+    for stamp, offer in enumerate((old, new), start=1):
+        offer.sha256 = b""
+        offer.checksum_type = ChecksumType.NONE
+        offer.metadata[int(MetadataType.SOURCE_MTIME_NS)] = stamp.to_bytes(8)
+    rx._prepare_transfer(peer, old, ADDR)
+    rx._accept_data(peer, old.transfer_id, 0, b"old-")
+    rx._prepare_transfer(peer, new, ADDR)
+    rx._accept_data(peer, new.transfer_id, 1, b"NEW!")
+    output = rx.config.output_dir / new.file_name
+    assert not output.exists()
+    rx._accept_data(peer, new.transfer_id, 0, b"new-")
+    assert output.read_bytes() == b"new-NEW!"
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_abandoned_digest_releases_complete_bitmap(
+    rx: SpaceSyncReceiver, peer: socket.socket, expire: bool
+) -> None:
+    first, second = manifest(b"aaaa"), manifest(b"bbbbcccc")
+    first.sha256 = b""
+    for stamp, offer in enumerate((first, second), start=1):
+        offer.metadata[int(MetadataType.SOURCE_MTIME_NS)] = stamp.to_bytes(8)
+    rx._prepare_transfer(peer, first, ADDR)
+    rx._accept_data(peer, first.transfer_id, 0, b"aaaa")
+    assert not rx.completed_transfers
+    if expire:
+        with rx._lock:
+            rx._transfers[first.transfer_id].last_activity_wall_s -= (
+                rx.config.incomplete_retention_s + 1
+            )
+            rx._expire_incomplete_locked()
+        assert first.transfer_id not in rx._transfers
+    rx._prepare_transfer(peer, second, ADDR)
+    rx._accept_data(peer, second.transfer_id, 0, b"bbbb")
+    rx._accept_data(peer, second.transfer_id, 1, b"cccc")
+    assert (rx.config.output_dir / second.file_name).read_bytes() == b"bbbbcccc"
+
+
+def test_existing_crc_file_completes_without_data(
+    rx: SpaceSyncReceiver, peer: socket.socket
+) -> None:
+    import zlib
+
+    from ssync.space_sync.types import ChecksumType
+
+    raw = b"same file bytes"
+    offer = manifest(raw)
+    offer.sha256 = zlib.crc32(raw).to_bytes(4)
+    offer.checksum_type = ChecksumType.CRC32
+    (rx.config.output_dir / offer.file_name).write_bytes(raw)
+    rx.start()
+    rx._prepare_transfer(peer, offer, ADDR)
+    deadline = time.monotonic() + 3
+    while not rx.completed_transfers and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert [entry.completed for entry in rx.completed_transfers] == [True]
+
+
+def test_receipt_uses_verified_inode_when_inbox_is_replaced_during_placement(
+    rx: SpaceSyncReceiver, peer: socket.socket
+) -> None:
+    from ssync.space_sync.storage import file_identity
+
+    token = bytes(range(16))
+    incoming = manifest(b"good")
+    incoming.metadata[int(MetadataType.IN_REPLY_TO)] = token
+    target = rx.config.output_dir / incoming.file_name
+    replacement = target.with_name("replacement")
+    replacement.write_bytes(b"evil")
+    watch = rx.watch_arrival(incoming.file_name, token)
+
+    def replace_after_publication(_manifest: TransferManifest, published: Path) -> None:
+        assert published.read_bytes() == b"good"
+        replacement.replace(published)
+
+    rx.placed = replace_after_publication
+    rx._prepare_transfer(peer, incoming, ADDR)
+    rx._accept_data(peer, incoming.transfer_id, 0, b"good")
+    assert watch.verified and target.read_bytes() == b"evil"
+    assert watch.identity != file_identity(target.stat())
+
+
+def test_missing_digest_does_not_reuse_equal_timestamp_chunks(
+    rx: SpaceSyncReceiver, peer: socket.socket
+) -> None:
+    from dataclasses import replace
+
+    old, new = manifest(b"old-OLD!"), manifest(b"new-NEW!")
+    for offer in (old, new):
+        offer.metadata[int(MetadataType.SOURCE_MTIME_NS)] = (12345).to_bytes(8)
+    rx._prepare_transfer(peer, replace(old, sha256=b""), ADDR)
+    for index, data in enumerate((b"old-", b"OLD!")):
+        rx._accept_data(peer, old.transfer_id, index, data)
+    rx._prepare_transfer(peer, replace(new, sha256=b""), ADDR)
+    assert rx._transfers[new.transfer_id].tracker.received_count() == 0
+    for index, data in enumerate((b"new-", b"NEW!")):
+        rx._accept_data(peer, new.transfer_id, index, data)
+    rx._prepare_transfer(peer, new, ADDR)
+    rx._queue_finalization(peer, rx._transfers[new.transfer_id], [])
+    assert (rx.config.output_dir / new.file_name).read_bytes() == b"new-NEW!"
+
+
+def test_join_receipt_outlives_unrelated_terminal_history(
+    rx: SpaceSyncReceiver, peer: socket.socket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssync.space_sync.storage import file_identity
+
+    monkeypatch.setattr("ssync.space_sync.receiver._TERMINAL_TRANSFER_LIMIT", 1)
+    first, other = manifest(b"join"), manifest(b"misc", "other.bin")
+    watch = rx.watch_arrival(first.file_name, bytes(range(16)))
+    for item, data in ((first, b"join"), (other, b"misc")):
+        rx._prepare_transfer(peer, item, ADDR)
+        rx._accept_data(peer, item.transfer_id, 0, data)
+    assert first.transfer_id not in rx._completed
+    assert watch.verified is None
+    rx.bind_arrival(first.file_name, first.transfer_id, watch)
+    assert watch.verified and watch.size == 4
+    assert watch.identity == file_identity((rx.config.output_dir / first.file_name).stat())
+
+
+def test_checksum_free_fetch_retains_local_digest_before_publication(
+    rx: SpaceSyncReceiver, peer: socket.socket
+) -> None:
+    from ssync.space_sync.types import ChecksumType
+
+    incoming = manifest(b"data")
+    incoming.checksum_type = ChecksumType.NONE
+    incoming.sha256 = b""
+    token = bytes(range(16))
+    incoming.metadata[int(MetadataType.IN_REPLY_TO)] = token
+    watch = rx.watch_arrival(incoming.file_name, token)
+    rx._prepare_transfer(peer, incoming, ADDR)
+    rx._accept_data(peer, incoming.transfer_id, 0, b"data")
+    assert watch.verified and watch.digest == (
+        ChecksumType.SHA256,
+        hashlib.sha256(b"data").digest(),
+    )
+
+
+@pytest.mark.parametrize("capacity", [1, 4])
+def test_delayed_join_never_accepts_a_later_same_name_publication(
+    rx: SpaceSyncReceiver, peer: socket.socket, monkeypatch: pytest.MonkeyPatch, capacity: int
+) -> None:
+    from ssync.space_sync.storage import check_file_version
+    from ssync.space_sync.types import ResultCode
+
+    monkeypatch.setattr("ssync.space_sync.receiver._TERMINAL_TRANSFER_LIMIT", 1)
+    monkeypatch.setattr("ssync.space_sync.receiver._ARRIVAL_CANDIDATE_LIMIT", capacity)
+    first, newer, elsewhere = manifest(b"have"), manifest(b"next"), manifest(b"else", "other")
+    watch = rx.watch_arrival(first.file_name, bytes(range(16)))
+    for item, payload in ((first, b"have"), (newer, b"next"), (elsewhere, b"else")):
+        rx._prepare_transfer(peer, item, ADDR)
+        rx._accept_data(peer, item.transfer_id, 0, payload)
+    landed = rx.config.output_dir / first.file_name
+    assert landed.read_bytes() == b"next"
+    assert first.transfer_id not in rx._completed
+    result = rx.bind_arrival(first.file_name, first.transfer_id, watch)
+    if capacity == 1:
+        assert result == ResultCode.SUPERSEDED
+        assert watch.verified is None
+    else:
+        assert result is None and watch.verified and watch.identity is not None
+        with pytest.raises(OSError, match="changed"):
+            check_file_version(landed, watch.identity, watch.digest)

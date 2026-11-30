@@ -62,7 +62,10 @@ counts as success.
 A node holds only so many files in flight at once. Any number can be sent in
 one command: the rest wait in the node, shown as `queued`, and the command does
 not wait for room unless it was asked to follow them. A get that the peer has
-stopped sending ends with an error instead of waiting.
+stopped sending ends with an error. If the peer loses a queued source before
+it can start a GET or TAKE, a peer supporting `FETCH_STATUS` reports the
+failure to the waiting client. With an older peer, `--timeout SECONDS` bounds
+the wait.
 
 Because `-h` is the size option, help is `ssync --help`.
 
@@ -121,6 +124,19 @@ A local name that could be mistaken for a tool (`lab`, `monitor`, `bench`,
   would leave it. It refuses `--rm` and `--remove-source` if it was started
   with `--no-allow-delete`, and everything here if started with
   `--no-allow-browse`.
+
+### Recovering an interrupted TAKE
+
+After delivery the sending node checks the identity of the file the peer received.
+It briefly takes a Linux read lease and moves the matching directory entry into
+a private sibling directory before removing it. An open writer, a changed source,
+or a filesystem that cannot grant the lease leaves the source in place.
+
+If the node stops during cleanup, or another publisher reuses the source name
+during recovery, inspect the hidden directory named `.ssync-claim-*` beside
+the source. A retained entry keeps its original basename. Compare it with any
+current publication before restoring it. The node logs a restore conflict and
+excludes these private entries from browsing.
 
 ### Anywhere on the peer
 
@@ -202,6 +218,7 @@ unless the node was started with `--control-group`.
 
 ## Other tools
 
-`ssync monitor` (the dashboard), [`ssync lab`](local-lab.md) (a simulated link),
+[`ssync monitor`](monitor.md) (transfers, the peer's files and the link on
+screen), [`ssync lab`](local-lab.md) (a simulated link),
 `ssync bench` (hashing and packet speed on this machine) and `ssync config`
 (the node's effective settings).

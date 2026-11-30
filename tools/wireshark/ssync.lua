@@ -22,14 +22,17 @@ local ssync = Proto("ssync", "Space Sync")
 
 -- Enumerations (src/ssync/space_sync/types.py) --------------------------------
 
-local FRAME_METADATA, FRAME_DATA, FRAME_REQUEST, FRAME_STATUS, FRAME_BEACON = 1, 2, 3, 4, 10
+local FRAME_METADATA, FRAME_DATA, FRAME_REQUEST, FRAME_STATUS, FRAME_FEC, FRAME_BEACON =
+    1, 2, 3, 4, 5, 10
 local frame_types = {
     [FRAME_METADATA] = "METADATA",
     [FRAME_DATA] = "DATA",
     [FRAME_REQUEST] = "REQUEST",
     [FRAME_STATUS] = "STATUS",
+    [FRAME_FEC] = "FEC",
     [FRAME_BEACON] = "BEACON",
 }
+local fec_schemes = { [0] = "NONE", [1] = "RS_GF256", [2] = "XOR" }
 local checksum_types = { [0] = "NONE", [1] = "CRC32", [2] = "SHA256" }
 local checksum_sizes = { [0] = 0, [1] = 4, [2] = 32 }
 local content_kinds = { [0] = "FILE", [1] = "DIRECTORY_LISTING", [2] = "QUEUE_LISTING" }
@@ -44,6 +47,7 @@ local metadata_tags = {
     [8] = "BLOCK_CHUNKS",
     [9] = "BLOCK_CRCS",
     [10] = "DESTINATION",
+    [11] = "FEC_SCHEME",
 }
 local request_ops = {
     [1] = "FILE_INFO",
@@ -53,6 +57,7 @@ local request_ops = {
     [5] = "QUEUE_INFO",
     [6] = "DELETE",
     [7] = "TAKE",
+    [8] = "FETCH_STATUS",
 }
 local request_tags = {
     [1] = "PATH",
@@ -63,11 +68,12 @@ local request_tags = {
     [6] = "TRANSFER_ID",
     [7] = "RATE_LIMIT",
 }
-local STATUS_TRANSFER, STATUS_FILE_INFO, STATUS_RESULT = 0, 1, 2
+local STATUS_TRANSFER, STATUS_FILE_INFO, STATUS_RESULT, STATUS_BINDING = 0, 1, 2, 3
 local status_kinds = {
     [STATUS_TRANSFER] = "TRANSFER",
     [STATUS_FILE_INFO] = "FILE_INFO_RESPONSE",
     [STATUS_RESULT] = "REQUEST_RESULT",
+    [STATUS_BINDING] = "FETCH_BINDING",
 }
 local transfer_states = {
     [0] = "INCOMPLETE",
@@ -156,15 +162,35 @@ local f = {
         "ssync.metadata.block_crcs.count", "Block digests in this frame", base.DEC
     ),
     md_block_crc = ProtoField.uint32("ssync.metadata.block_crc", "Block CRC-32", base.HEX),
+    md_fec_scheme = ProtoField.uint8(
+        "ssync.metadata.fec.scheme", "FEC scheme", base.DEC, fec_schemes
+    ),
+    md_fec_k = ProtoField.uint8("ssync.metadata.fec.data_shards", "FEC data shards (k)", base.DEC),
+    md_fec_m = ProtoField.uint8(
+        "ssync.metadata.fec.parity_shards", "FEC parity shards (m)", base.DEC
+    ),
 
     -- DATA
     data_chunk_index = ProtoField.uint32("ssync.data.chunk_index", "Chunk index", base.DEC),
     data_length = ProtoField.uint16("ssync.data.length", "Chunk payload length", base.DEC),
     data_payload = ProtoField.bytes("ssync.data.payload", "Chunk payload"),
 
+    -- FEC
+    fec_block_start = ProtoField.uint32(
+        "ssync.fec.block_start_chunk", "Block start chunk", base.DEC
+    ),
+    fec_scheme = ProtoField.uint8("ssync.fec.scheme", "FEC scheme", base.DEC, fec_schemes),
+    fec_block_k = ProtoField.uint8("ssync.fec.block_k", "Block data chunks (k)", base.DEC),
+    fec_parity_index = ProtoField.uint8("ssync.fec.parity_index", "Parity index", base.DEC),
+    fec_length = ProtoField.uint16("ssync.fec.length", "Parity payload length", base.DEC),
+    fec_payload = ProtoField.bytes("ssync.fec.payload", "Parity payload"),
+
     -- REQUEST
     req_op = ProtoField.uint8("ssync.request.op", "Operation", base.DEC, request_ops),
     req_flags = ProtoField.uint8("ssync.request.flags", "Request flags", base.HEX),
+    req_flag_binding = ProtoField.bool(
+        "ssync.request.flags.want_binding", "WANT_BINDING (return transfer ID)", 8, nil, 0x02
+    ),
     req_flag_now = ProtoField.bool(
         "ssync.request.flags.now", "NOW (pre-empt current work)", 8, nil, 0x01
     ),
@@ -177,6 +203,10 @@ local f = {
     req_recursive = ProtoField.bool("ssync.request.recursive", "Recursive"),
     req_pattern = ProtoField.string("ssync.request.pattern", "Pattern"),
     req_save_as = ProtoField.string("ssync.request.save_as", "Save as"),
+    req_rate_limit_bps = ProtoField.uint64(
+        "ssync.request.rate_limit_bps", "Rate limit (bps)", base.DEC
+    ),
+    req_rate_limit_group = ProtoField.bytes("ssync.request.rate_limit_group", "Rate limit group"),
 
     -- STATUS
     st_kind = ProtoField.uint8("ssync.status.kind", "Kind", base.DEC, status_kinds),
@@ -218,6 +248,10 @@ local f = {
     bc_cap_serves = ProtoField.bool(
         "ssync.beacon.capabilities.serves_requests", "SERVES_REQUESTS (answers LIST and GET)",
         16, nil, 0x0008
+    ),
+    bc_cap_calling = ProtoField.bool(
+        "ssync.beacon.capabilities.calling", "CALLING (transmitting on its own account)",
+        16, nil, 0x0010
     ),
     bc_peer_age = ProtoField.uint32(
         "ssync.beacon.peer_age_ms", "Time since peer's last beacon (ms)", base.DEC
@@ -348,8 +382,16 @@ local function decode_metadata_tlv(tag, value, len, tree)
         end
         return hex(value)
     elseif tag == 10 then
-        tree:add(f.md_destination, value)
-        return '"' .. value:string() .. '"'
+        add_text(tree, f.md_destination, value)
+        return '"' .. text(value) .. '"'
+    elseif tag == 11 and len == 4 then
+        local scheme = value(0, 1):uint()
+        local k = value(1, 1):uint()
+        local m = value(2, 1):uint()
+        tree:add(f.md_fec_scheme, value(0, 1))
+        tree:add(f.md_fec_k, value(1, 1))
+        tree:add(f.md_fec_m, value(2, 1))
+        return string.format("%s %d+%d", name_of(fec_schemes, scheme), k, m)
     elseif tag == 3 and len == 8 then
         tree:add(f.md_mtime_ns, value)
         local ns = value:uint64()
@@ -486,6 +528,39 @@ local function dissect_data(tvb, pinfo, tree, offset, length)
     end
 end
 
+-- FEC -------------------------------------------------------------------------
+
+local function dissect_fec(tvb, pinfo, tree, offset, length)
+    local id = tvb(offset, ID_LEN)
+    tree:add(f.transfer_id, id)
+    local block_start = tvb(offset + 16, 4):uint()
+    local scheme = tvb(offset + 20, 1):uint()
+    local block_k = tvb(offset + 21, 1):uint()
+    local parity_index = tvb(offset + 22, 1):uint()
+    local parity_len = tvb(offset + 23, 2):uint()
+    tree:add(f.fec_block_start, tvb(offset + 16, 4))
+    tree:add(f.fec_scheme, tvb(offset + 20, 1))
+    tree:add(f.fec_block_k, tvb(offset + 21, 1))
+    tree:add(f.fec_parity_index, tvb(offset + 22, 1))
+    local len_item = tree:add(f.fec_length, tvb(offset + 23, 2))
+    pinfo.cols.info:set(string.format(
+        "FEC %s %s block=%d (k=%d) parity=%d (%s)",
+        id_prefix(id), name_of(fec_schemes, scheme), block_start, block_k,
+        parity_index, plural(parity_len, "byte")
+    ))
+    local remaining = length - 25
+    if parity_len ~= remaining then
+        len_item:add_proto_expert_info(
+            e.length,
+            string.format("Parity length is %d, but %d bytes follow", parity_len, remaining)
+        )
+        parity_len = math.min(parity_len, remaining)
+    end
+    if parity_len > 0 then
+        tree:add(f.fec_payload, tvb(offset + 25, parity_len))
+    end
+end
+
 -- REQUEST ---------------------------------------------------------------------
 
 local function first_byte_set(value)
@@ -498,13 +573,16 @@ local function dissect_request(tvb, pinfo, tree, offset, length)
     tree:add(f.req_op, tvb(offset + 16, 1))
     local flags = tree:add(f.req_flags, tvb(offset + 17, 1))
     flags:add(f.req_flag_now, tvb(offset + 17, 1))
+    flags:add(f.req_flag_binding, tvb(offset + 17, 1))
     local fields_item = tree:add(f.req_fields_length, tvb(offset + 18, 2))
     local op = tvb(offset + 16, 1):uint()
-    local now = tvb(offset + 17, 1):uint() % 2 == 1
+    local flags_val = tvb(offset + 17, 1):uint()
+    local now = flags_val % 2 == 1
+    local want_binding = math.floor(flags_val / 2) % 2 == 1
     local fields_len = tvb(offset + 18, 2):uint()
     local details = {}
 
-    local function decode(tag, value, _, sub)
+    local function decode(tag, value, len, sub)
         if tag == 1 then
             add_text(sub, f.req_path, value)
             details[#details + 1] = "path=" .. text(value)
@@ -531,10 +609,21 @@ local function dissect_request(tvb, pinfo, tree, offset, length)
             add_text(sub, f.req_save_as, value)
             details[#details + 1] = "save_as=" .. text(value)
             return text(value)
-        elseif tag == 6 then
+        elseif tag == 6 and len == ID_LEN then
             sub:add(f.transfer_id, value)
             details[#details + 1] = "transfer=" .. id_prefix(value)
             return hex(value)
+        elseif tag == 7 and len >= 8 and len <= 24 then
+            local bps = value(0, 8)
+            sub:add(f.req_rate_limit_bps, bps)
+            local summary = tostring(bps:uint64()) .. " bps"
+            if len > 8 then
+                local grp = value(8, len - 8)
+                sub:add(f.req_rate_limit_group, grp)
+                summary = summary .. " group=" .. hex(grp)
+            end
+            details[#details + 1] = "rate=" .. tostring(bps:uint64()) .. "bps"
+            return summary
         end
         return nil
     end
@@ -551,6 +640,9 @@ local function dissect_request(tvb, pinfo, tree, offset, length)
     local info = string.format("REQUEST %s %s", id_prefix(id), name_of(request_ops, op))
     if now then
         info = info .. " NOW"
+    end
+    if want_binding then
+        info = info .. " WANT_BINDING"
     end
     if #details > 0 then
         info = info .. " " .. table.concat(details, " ")
@@ -607,7 +699,7 @@ local function dissect_status(tvb, pinfo, tree, offset, length)
     local tail = offset + 20
     local tail_len = length - 20
 
-    if kind == STATUS_FILE_INFO then
+    if kind == STATUS_FILE_INFO or kind == STATUS_BINDING then
         tree:add(f.token, id)
     elseif kind == STATUS_RESULT then
         -- Either the token of the request being answered, or the ID of the
@@ -681,6 +773,13 @@ local function dissect_status(tvb, pinfo, tree, offset, length)
             body = tree:add(ssync, tvb(tail, tail_len), "File info")
         end
         info = info .. dissect_file_info(tvb, body, tail, tail_len)
+    elseif kind == STATUS_BINDING then
+        info = info .. "FETCH_BINDING"
+        if range_count ~= 0 or state ~= 0 or tail_len ~= ID_LEN then
+            kind_item:add_proto_expert_info(e.malformed, "Malformed fetch binding")
+        else
+            tree:add(f.transfer_id, tvb(tail, ID_LEN))
+        end
     elseif kind == STATUS_RESULT then
         info = info .. "RESULT " .. name_of(result_codes, state)
         if range_count ~= 0 or tail_len ~= 0 then
@@ -708,6 +807,7 @@ local function dissect_beacon(tvb, pinfo, tree, offset)
     caps_item:add(f.bc_cap_feedback, caps_range)
     caps_item:add(f.bc_cap_sends, caps_range)
     caps_item:add(f.bc_cap_serves, caps_range)
+    caps_item:add(f.bc_cap_calling, caps_range)
     local names = {}
     for _, cap in ipairs(capabilities) do
         if math.floor(caps / cap[1]) % 2 == 1 then
@@ -739,6 +839,7 @@ local minimum_payload = {
     [FRAME_DATA] = 22,
     [FRAME_REQUEST] = 20,
     [FRAME_STATUS] = 20,
+    [FRAME_FEC] = 25,
     [FRAME_BEACON] = 24,
 }
 
@@ -827,6 +928,8 @@ local function dissect(tvb, pinfo, root)
         dissect_request(tvb, pinfo, body, HEADER_LEN, actual)
     elseif frame_type == FRAME_STATUS then
         dissect_status(tvb, pinfo, body, HEADER_LEN, actual)
+    elseif frame_type == FRAME_FEC then
+        dissect_fec(tvb, pinfo, body, HEADER_LEN, actual)
     else
         dissect_beacon(tvb, pinfo, body, HEADER_LEN)
     end

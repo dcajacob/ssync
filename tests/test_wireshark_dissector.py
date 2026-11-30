@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from ssync.space_sync.fec import FecScheme, FecSpec, encode_fec_metadata
 from ssync.space_sync.frames import (
     BEACON_PEER_AGE_NEVER,
     NodeBeacon,
@@ -23,6 +24,7 @@ from ssync.space_sync.frames import (
     TransferStatus,
     encode_beacon,
     encode_data_chunk,
+    encode_fec_parity,
     encode_frame,
     encode_manifest,
     encode_request,
@@ -88,18 +90,31 @@ FIELDS = [
     "ssync.metadata.block_chunks",
     "ssync.metadata.block_crcs.first_block",
     "ssync.metadata.block_crc",
+    "ssync.metadata.destination",
+    "ssync.metadata.fec.scheme",
+    "ssync.metadata.fec.data_shards",
+    "ssync.metadata.fec.parity_shards",
     "ssync.data.chunk_index",
     "ssync.data.length",
     "ssync.data.payload",
+    "ssync.fec.block_start_chunk",
+    "ssync.fec.scheme",
+    "ssync.fec.block_k",
+    "ssync.fec.parity_index",
+    "ssync.fec.length",
+    "ssync.fec.payload",
     "ssync.request.op",
     "ssync.request.flags",
     "ssync.request.flags.now",
+    "ssync.request.flags.want_binding",
     "ssync.request.field",
     "ssync.request.path",
     "ssync.request.include_checksum",
     "ssync.request.recursive",
     "ssync.request.pattern",
     "ssync.request.save_as",
+    "ssync.request.rate_limit_bps",
+    "ssync.request.rate_limit_group",
     "ssync.status.kind",
     "ssync.status.state",
     "ssync.status.result",
@@ -119,6 +134,7 @@ FIELDS = [
     "ssync.beacon.capabilities.feedback",
     "ssync.beacon.capabilities.sends",
     "ssync.beacon.capabilities.serves_requests",
+    "ssync.beacon.capabilities.calling",
     "ssync.beacon.peer_age_ms",
     "ssync.beacon.sending_transfers",
     "ssync.unsupported_version",
@@ -148,6 +164,8 @@ def _frames() -> dict[str, tuple[int, int, bytes]]:
             int(MetadataType.BLOCK_CHUNKS): (3495).to_bytes(4, "big"),
             int(MetadataType.BLOCK_CRCS): (7).to_bytes(4, "big")
             + b"".join(crc.to_bytes(4, "big") for crc in BLOCK_CRCS),
+            int(MetadataType.DESTINATION): b"/tmp/pass-042.bin",
+            int(MetadataType.FEC_SCHEME): encode_fec_metadata(FecSpec(FecScheme.RS_GF256, 32, 8)),
         },
     )
     pending = TransferManifest(
@@ -183,6 +201,8 @@ def _frames() -> dict[str, tuple[int, int, bytes]]:
         "metadata_pending": (*to_node, encode_manifest(pending)),
         "metadata_crc": (*to_node, encode_manifest(crc)),
         "data": (*to_node, encode_data_chunk(TID, 5, CHUNK)),
+        "fec_rs": (*to_node, encode_fec_parity(TID, 32, FecScheme.RS_GF256, 16, 2, CHUNK)),
+        "fec_xor": (*to_node, encode_fec_parity(TID, 0, FecScheme.XOR, 8, 0, CHUNK)),
         "get": (
             *from_node,
             encode_request(
@@ -240,6 +260,38 @@ def _frames() -> dict[str, tuple[int, int, bytes]]:
         "take": (
             *from_node,
             encode_request(Request(TOKEN, RequestOp.TAKE, 0, {int(RequestField.PATH): b"old"})),
+        ),
+        "fetch_status": (
+            *from_node,
+            encode_request(
+                Request(TOKEN, RequestOp.FETCH_STATUS, RequestFlag.WANT_BINDING)
+            ),
+        ),
+        "get_rate_limited": (
+            *from_node,
+            encode_request(
+                Request(
+                    TOKEN,
+                    RequestOp.GET,
+                    RequestFlag.WANT_BINDING,
+                    {
+                        int(RequestField.PATH): b"logs/today.txt",
+                        int(RequestField.RATE_LIMIT): (500_000).to_bytes(8, "big") + b"grp1",
+                    },
+                )
+            ),
+        ),
+        "fetch_binding": (
+            *to_node,
+            encode_status(
+                TransferStatus(
+                    TOKEN,
+                    StatusKind.FETCH_BINDING,
+                    TransferState.INCOMPLETE,
+                    [],
+                    related_transfer_id=TID,
+                )
+            ),
         ),
         "incomplete": (
             *from_node,
@@ -407,7 +459,7 @@ def test_metadata_fixed_fields_and_digest(decoded: Decoded) -> None:
 
 
 def test_metadata_tagged_fields(decoded: Decoded) -> None:
-    assert decoded.values("metadata", "ssync.metadata.tag") == [str(n) for n in range(1, 10)]
+    assert decoded.values("metadata", "ssync.metadata.tag") == [str(n) for n in range(1, 12)]
     assert decoded.value("metadata", "ssync.metadata.mission_tag") == "0102"
     assert decoded.value("metadata", "ssync.metadata.user_note") == b"note".hex()
     assert decoded.value("metadata", "ssync.metadata.source_mtime_ns") == str(MTIME_NS)
@@ -420,9 +472,15 @@ def test_metadata_tagged_fields(decoded: Decoded) -> None:
     assert decoded.value("metadata", "ssync.metadata.block_crcs.first_block") == "7"
     crcs = [int(text, 16) for text in decoded.values("metadata", "ssync.metadata.block_crc")]
     assert crcs == BLOCK_CRCS
+    assert decoded.value("metadata", "ssync.metadata.destination") == "/tmp/pass-042.bin"
+    assert decoded.value("metadata", "ssync.metadata.fec.scheme") == str(int(FecScheme.RS_GF256))
+    assert decoded.value("metadata", "ssync.metadata.fec.data_shards") == "32"
+    assert decoded.value("metadata", "ssync.metadata.fec.parity_shards") == "8"
     detail = decoded.detail["metadata"]
     assert "Content kind: DIRECTORY_LISTING (1)" in detail
     assert "Tag: IN_REPLY_TO (6)" in detail
+    assert "Tag: FEC_SCHEME (11)" in detail
+    assert "FEC_SCHEME: RS_GF256 32+8" in detail
     assert "Block 9 CRC-32: 0x12345678" in detail
     assert "Source mtime: " in detail and "2023" in detail
 
@@ -446,6 +504,33 @@ def test_data(decoded: Decoded) -> None:
     assert "DATA 00010203 chunk 5 (200 bytes)" in decoded.summary["data"]
 
 
+def test_fec(decoded: Decoded) -> None:
+    assert decoded.value("fec_rs", "ssync.type") == str(int(FrameType.FEC))
+    assert decoded.value("fec_rs", "ssync.transfer_id") == TID.hex()
+    assert decoded.value("fec_rs", "ssync.fec.block_start_chunk") == "32"
+    assert decoded.value("fec_rs", "ssync.fec.scheme") == str(int(FecScheme.RS_GF256))
+    assert decoded.value("fec_rs", "ssync.fec.block_k") == "16"
+    assert decoded.value("fec_rs", "ssync.fec.parity_index") == "2"
+    assert decoded.value("fec_rs", "ssync.fec.length") == str(len(CHUNK))
+    assert decoded.value("fec_rs", "ssync.fec.payload") == CHUNK.hex()
+    assert "Frame type: FEC (5)" in decoded.detail["fec_rs"]
+    assert "FEC scheme: RS_GF256 (1)" in decoded.detail["fec_rs"]
+    summary_rs = decoded.summary["fec_rs"]
+    assert "FEC 00010203 RS_GF256 block=32 (k=16) parity=2 (200 bytes)" in summary_rs
+
+    assert decoded.value("fec_xor", "ssync.type") == str(int(FrameType.FEC))
+    assert decoded.value("fec_xor", "ssync.transfer_id") == TID.hex()
+    assert decoded.value("fec_xor", "ssync.fec.block_start_chunk") == "0"
+    assert decoded.value("fec_xor", "ssync.fec.scheme") == str(int(FecScheme.XOR))
+    assert decoded.value("fec_xor", "ssync.fec.block_k") == "8"
+    assert decoded.value("fec_xor", "ssync.fec.parity_index") == "0"
+    assert decoded.value("fec_xor", "ssync.fec.length") == str(len(CHUNK))
+    assert decoded.value("fec_xor", "ssync.fec.payload") == CHUNK.hex()
+    assert "FEC scheme: XOR (2)" in decoded.detail["fec_xor"]
+    summary_xor = decoded.summary["fec_xor"]
+    assert "FEC 00010203 XOR block=0 (k=8) parity=0 (200 bytes)" in summary_xor
+
+
 def test_requests(decoded: Decoded) -> None:
     for name, op in [
         ("file_info", RequestOp.FILE_INFO),
@@ -455,6 +540,7 @@ def test_requests(decoded: Decoded) -> None:
         ("queue_info", RequestOp.QUEUE_INFO),
         ("delete", RequestOp.DELETE),
         ("take", RequestOp.TAKE),
+        ("fetch_status", RequestOp.FETCH_STATUS),
     ]:
         assert decoded.value(name, "ssync.type") == str(int(FrameType.REQUEST))
         assert decoded.value(name, "ssync.token") == TOKEN.hex()
@@ -468,6 +554,16 @@ def test_requests(decoded: Decoded) -> None:
     assert decoded.values("get", "ssync.request.field") == ["1", "5"]
     assert "GET NOW path=logs/today.txt save_as=fetched/today.txt" in decoded.summary["get"]
     assert "Field: SAVE_AS (5)" in decoded.detail["get"]
+
+    assert decoded.flag("fetch_status", "ssync.request.flags.want_binding")
+    assert not decoded.flag("fetch_status", "ssync.request.flags.now")
+    assert "FETCH_STATUS WANT_BINDING" in decoded.summary["fetch_status"]
+
+    assert decoded.flag("get_rate_limited", "ssync.request.flags.want_binding")
+    assert decoded.value("get_rate_limited", "ssync.request.rate_limit_bps") == "500000"
+    assert decoded.value("get_rate_limited", "ssync.request.rate_limit_group") == b"grp1".hex()
+    summary = decoded.summary["get_rate_limited"]
+    assert "GET WANT_BINDING path=logs/today.txt rate=500000bps" in summary
 
     assert not decoded.flag("list", "ssync.request.flags.now")
     assert decoded.flag("list", "ssync.request.recursive")
@@ -514,6 +610,13 @@ def test_file_info_response(decoded: Decoded) -> None:
     assert "FILE_INFO_RESPONSE path=images/pass-042.bin size=3000" in decoded.summary[name]
 
 
+def test_fetch_binding_identifies_exact_transfer(decoded: Decoded) -> None:
+    assert decoded.value("fetch_binding", "ssync.status.kind") == "3"
+    assert decoded.value("fetch_binding", "ssync.token") == TOKEN.hex()
+    assert decoded.value("fetch_binding", "ssync.transfer_id") == TID.hex()
+    assert "FETCH_BINDING" in decoded.summary["fetch_binding"]
+
+
 def test_request_results_are_named(decoded: Decoded) -> None:
     assert [int(code) for code in ResultCode] == list(range(9))
     assert ResultCode.CANCELLED == 8
@@ -537,6 +640,7 @@ def test_beacon(decoded: Decoded) -> None:
     assert decoded.flag("beacon", "ssync.beacon.capabilities.feedback")
     assert not decoded.flag("beacon", "ssync.beacon.capabilities.sends")
     assert decoded.flag("beacon", "ssync.beacon.capabilities.serves_requests")
+    assert not decoded.flag("beacon", "ssync.beacon.capabilities.calling")
     assert decoded.value("beacon", "ssync.beacon.peer_age_ms") == "1500"
     assert decoded.value("beacon", "ssync.beacon.sending_transfers") == "2"
     summary = decoded.summary["beacon"]

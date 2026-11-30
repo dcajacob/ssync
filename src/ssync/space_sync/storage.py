@@ -9,18 +9,139 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
 import sys
+import tempfile
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, cast
+
+from .checksums import stream_digest
+from .types import ChecksumType
+
+ReceiptDigest = tuple[ChecksumType, bytes]
 
 STATE_DIR = ".ssync-state"
 # sockaddr_un holds the path and its terminator: 108 bytes on Linux, 104 on BSDs.
 UNIX_SOCKET_PATH_MAX = 107 if sys.platform.startswith("linux") else 103
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _STAGING_NAME = re.compile(r"\.[0-9a-f]{32}\.(?:part|tmp)$")
+
+
+def file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def check_file_version(
+    path: Path, expected: tuple[int, ...] | None, digest: ReceiptDigest | None = None
+) -> None:
+    if digest is None:
+        if expected is not None and file_identity(path.stat()) != expected:
+            raise OSError(f"{path} changed after the requested file arrived")
+        return
+    algorithm, checksum = digest
+    with path.open("rb") as stream:
+        identity = file_identity(os.fstat(stream.fileno()))
+        if expected is not None and identity != expected:
+            raise OSError(f"{path} changed after the requested file arrived")
+        if stream_digest(stream, algorithm) != checksum:
+            raise OSError(f"{path} no longer has the contents of the requested file")
+        if file_identity(path.stat()) != identity:
+            raise OSError(f"{path} changed while its contents were being checked")
+
+
+def copy_file_atomic(
+    source: Path,
+    destination: Path,
+    expected: tuple[int, ...] | None = None,
+    digest: ReceiptDigest | None = None,
+) -> None:
+    """Publish a complete copy while preserving an existing destination on failure."""
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent, prefix=".ssync-copy-", delete=False
+    ) as f:
+        staging = Path(f.name)
+    try:
+        with source.open("rb") as opened:
+            # copy2 also takes the metadata from this exact inode. A pathname
+            # replacement while it copies cannot substitute another file.
+            pinned = Path(f"/proc/self/fd/{opened.fileno()}")
+            check_file_version(pinned, expected)
+            shutil.copy2(pinned, staging)
+            check_file_version(pinned, expected)
+        check_file_version(staging, None, digest)
+        os.replace(staging, destination)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def copy_file_atomic_in_dir(
+    source: Path,
+    root: Path,
+    relative_parts: tuple[str, ...],
+    expected: tuple[int, ...] | None = None,
+    digest: ReceiptDigest | None = None,
+) -> None:
+    """Publish a verified copy strictly inside ``root`` without following symlinks.
+
+    Every intermediate directory under ``root`` is opened with ``O_NOFOLLOW``,
+    and the final ``os.replace`` replaces the leaf entry in that pinned parent
+    directory rather than following a leaf symlink outside ``root``.
+    """
+    if not relative_parts or any(part in ("", ".", "..") or "/" in part for part in relative_parts):
+        raise ValueError("invalid relative destination path")
+    root.mkdir(parents=True, exist_ok=True)
+    parent_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    staging_name: str | None = None
+    try:
+        for component in relative_parts[:-1]:
+            try:
+                os.mkdir(component, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(component, _DIRECTORY, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = next_fd
+        leaf = relative_parts[-1]
+        staging_name = f".ssync-copy-{uuid.uuid4().hex[:12]}"
+        raw_fd = os.open(
+            staging_name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        try:
+            with source.open("rb") as opened:
+                src_stat = os.fstat(opened.fileno())
+                if expected is not None and file_identity(src_stat) != expected:
+                    raise OSError(f"{source} changed after the requested file arrived")
+                with os.fdopen(os.dup(raw_fd), "wb") as dst_stream:
+                    shutil.copyfileobj(opened, dst_stream)
+                    dst_stream.flush()
+                if expected is not None and file_identity(os.fstat(opened.fileno())) != expected:
+                    raise OSError(f"{source} changed after the requested file arrived")
+                os.utime(raw_fd, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+                os.fchmod(raw_fd, stat.S_IMODE(src_stat.st_mode))
+            if digest is not None:
+                algorithm, checksum = digest
+                os.lseek(raw_fd, 0, os.SEEK_SET)
+                with os.fdopen(os.dup(raw_fd), "rb") as check_stream:
+                    if stream_digest(check_stream, algorithm) != checksum:
+                        raise OSError(f"{source} no longer has the contents of the requested file")
+        finally:
+            os.close(raw_fd)
+        os.replace(staging_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        staging_name = None
+    finally:
+        if staging_name is not None:
+            try:
+                os.unlink(staging_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
 
 
 def unix_socket_path_problem(path: Path) -> str | None:

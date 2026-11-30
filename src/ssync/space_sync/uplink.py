@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+
+from .compat import slotted_dataclass
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class UplinkHealth:
     loss_after_s: float = 5
     repeat_after_s: float = 30

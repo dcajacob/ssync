@@ -10,9 +10,10 @@ share one node ID, so a peer sees one node whichever way a file is moving.
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import logging
 import os
-import shutil
 import socket
 import threading
 import time
@@ -20,7 +21,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .compat import SOCKET_TIMEOUT
 from .frames import (
+    DATA_FIXED_STRUCT,
+    FEC_FIXED_STRUCT,
+    HEADER_STRUCT,
     NodeBeacon,
     decode_beacon,
     decode_frame,
@@ -37,6 +42,7 @@ from .receiver import SpaceSyncReceiver
 from .repair_window import RepairLink
 from .sender import SpaceSyncSender
 from .sender_session import SenderSession, TransferHandle
+from .storage import copy_file_atomic
 from .types import (
     FrameType,
     MetadataType,
@@ -72,12 +78,31 @@ class _GatedSocket(socket.socket):
     remembering to check.
     """
 
-    silent: Callable[[], bool] = staticmethod(lambda: False)
+    silent: Callable[[], bool]
+
+    def __init__(self, family: int, kind: int) -> None:
+        super().__init__(family, kind)
+        self.silent = lambda: False
+        self.sent_data_bytes = 0
+        self._counter_lock = threading.Lock()
 
     def sendto(self, data: Any, *args: Any) -> int:
         if self.silent():
             return len(data)
-        return super().sendto(data, *args)
+        sent = super().sendto(data, *args)
+        if len(data) >= 4:
+            frame_kind = data[3]
+            if frame_kind == FrameType.DATA:
+                overhead = HEADER_STRUCT.size + DATA_FIXED_STRUCT.size
+                if sent >= overhead:
+                    with self._counter_lock:
+                        self.sent_data_bytes += sent - overhead
+            elif frame_kind == FrameType.FEC:
+                overhead = HEADER_STRUCT.size + FEC_FIXED_STRUCT.size
+                if sent >= overhead:
+                    with self._counter_lock:
+                        self.sent_data_bytes += sent - overhead
+        return sent
 
 
 class Endpoint:
@@ -116,7 +141,7 @@ class Endpoint:
         self.sender = sender
         self.receiver_config = receiver_config
         self.receiver: SpaceSyncReceiver | None = None
-        self.sock: socket.socket | None = None
+        self.sock: _GatedSocket | None = None
         self.failure: BaseException | None = None
         self.control_bytes_charged = 0
         self.peer: tuple[str, int] | None = None
@@ -141,6 +166,9 @@ class Endpoint:
         self.foreign_last: tuple[str, int] | None = None
         self._foreign_seen: set[tuple[str, int]] = set()
         self.rejected_datagrams = 0
+        self._lock = threading.Lock()
+        self._peer_listing_digest = "none"
+        self._remote_node_id: bytes | None = None
         if peer is not None:
             self.set_peer(*peer)
         self.export_dir = export_dir
@@ -167,7 +195,7 @@ class Endpoint:
         self._next_idle_beacon_s = 0.0
         self._beacon_answered_s: dict[tuple[str, int], float] = {}
         self._sessions: dict[tuple[str, int], SenderSession] = {}
-        self._lock = threading.Lock()
+        self._withdrawn_by_peer: dict[tuple[str, int], dict[bytes, str]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -200,6 +228,7 @@ class Endpoint:
                     shared_socket=sock,
                     repair_link=self._repair_link,
                 )
+                self.receiver.placed = self._place
                 self.receiver.start()
                 # One node, one identity: both sides advertise the same ID and abilities.
                 self.sender.node_id = self.receiver.node_id
@@ -211,7 +240,6 @@ class Endpoint:
                 self.receiver.control_sent = self._control_sent
                 self.receiver.reply_expected = self.requests.expects
                 self.receiver.reply_received = self.requests.deliver
-                self.receiver.placed = self._place
             if self.export_dir is not None:
                 self.sender.extra_capabilities |= NodeCapability.SERVES_REQUESTS
                 if self.receiver is not None:
@@ -328,7 +356,32 @@ class Endpoint:
             old.resumed.set()
 
     def set_peer(self, host: str, port: int) -> None:
-        self.peer = (socket.gethostbyname(host), port)
+        addr = (socket.gethostbyname(host), port)
+        with self._lock:
+            if self.peer != addr:
+                self._remote_node_id = None
+                self._peer_listing_digest = "none"
+            self.peer = addr
+
+    def update_peer_listing(self, files: list[dict[str, Any]]) -> None:
+        """Store a fresh full peer listing and update its content fingerprint."""
+        encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()[:16]
+        now = time.time()
+        with self._lock:
+            self.peer_listing_at_s = now
+            self.peer_listing = files
+            self._peer_listing_digest = digest
+
+    def peer_listing_snapshot(self) -> tuple[list[dict[str, Any]] | None, float]:
+        with self._lock:
+            return self.peer_listing, self.peer_listing_at_s
+
+    def peer_context_tag(self) -> str:
+        """Identity tag for the configured peer: remote node ID and listing digest."""
+        with self._lock:
+            remote = self._remote_node_id.hex() if self._remote_node_id is not None else "unknown"
+            return f"{remote}/{self._peer_listing_digest}"
 
     def send_control(self, raw: bytes, destination: tuple[str, int]) -> None:
         """Send a small control frame now; it is charged to the DATA budget."""
@@ -346,23 +399,34 @@ class Endpoint:
         with self._lock:
             return self._sessions.get(addr)
 
+    def _remember_withdrawn_locked(
+        self, addr: tuple[str, int], withdrawn: dict[bytes, str]
+    ) -> None:
+        if not withdrawn:
+            return
+        stored = self._withdrawn_by_peer.setdefault(addr, {})
+        stored.update(withdrawn)
+        while len(stored) > 1024:
+            stored.pop(next(iter(stored)))
+
     def session_for(self, addr: tuple[str, int]) -> SenderSession:
         """The session to a peer, opened on first use (e.g. to answer a request)."""
-        session = self.session_if_open(addr)
-        if session is not None and session.failed:
-            # Its writer died of something unexpected. Left in place it would
-            # refuse every file from now on; a new one takes over.
-            LOGGER.error("replacing the failed session to %s:%d", *addr)
-            session.close()
-            session = None
-        if session is not None:
-            return session
-        try:
-            return self.open_session(*addr)
-        except ValueError:  # opened concurrently
+        while True:
             session = self.session_if_open(addr)
-            assert session is not None
-            return session
+            if session is not None and session.failed:
+                # Its writer died of something unexpected. Left in place it would
+                # refuse every file from now on; a new one takes over.
+                LOGGER.error("replacing the failed session to %s:%d", *addr)
+                with self._lock:
+                    self._remember_withdrawn_locked(addr, session.withdrawn_ids())
+                session.close()
+                session = None
+            if session is not None:
+                return session
+            try:
+                return self.open_session(*addr)
+            except ValueError:  # opened concurrently; loop to pick it up or retry
+                continue
 
     def open_session(
         self,
@@ -375,8 +439,14 @@ class Endpoint:
             raise InterruptedError("endpoint is not running")
         destination = (socket.gethostbyname(host), port)
         with self._lock:
+            if self.sock is None or self._stop.is_set():
+                raise InterruptedError("endpoint is not running")
             if destination in self._sessions:
                 raise ValueError(f"a session to {host}:{port} is already open")
+            carried_withdrawn = dict(self._withdrawn_by_peer.get(destination, ()))
+            def _heard_for(dest: tuple[str, int] = destination) -> float:
+                return self._peer_heard_s.get(dest, 0.0)
+
             session = SenderSession(
                 self.sender,
                 host,
@@ -384,6 +454,8 @@ class Endpoint:
                 stop_requested,
                 shared_socket=self.sock,
                 on_close=self._forget,
+                withdrawn=carried_withdrawn or None,
+                peer_heard=_heard_for,
             )
             self._sessions[destination] = session
         return session
@@ -411,6 +483,8 @@ class Endpoint:
 
     def _forget(self, session: SenderSession) -> None:
         with self._lock:
+            if session.failed:
+                self._remember_withdrawn_locked(session.destination, session.withdrawn_ids())
             if self._sessions.get(session.destination) is session:
                 del self._sessions[session.destination]
 
@@ -441,16 +515,22 @@ class Endpoint:
     def _run(self) -> None:
         assert self.sock is not None
         sock = self.sock
+        last_idle_s = time.monotonic()
         try:
             while not self._stop.is_set():
                 self._update_quiet()
                 self._maybe_idle_beacon()
                 self._maybe_reap()
+                now = time.monotonic()
+                if self.receiver is not None and now - last_idle_s >= 0.25:
+                    self.receiver.idle()
+                    last_idle_s = now
                 try:
                     raw, addr = sock.recvfrom(65535)
-                except TimeoutError:
+                except SOCKET_TIMEOUT:
                     if self.receiver is not None:
                         self.receiver.idle()
+                        last_idle_s = time.monotonic()
                     continue
                 except OSError:
                     if self._stop.is_set():
@@ -511,18 +591,24 @@ class Endpoint:
             if session is not None:
                 session.handle_datagram(raw, addr)
             self._heard_beacon(frame.payload, addr)
-        if (
-            frame.frame_type == FrameType.METADATA
-            and self.receiver is not None
-            and not self.allow_anywhere
-        ):
-            # A file bound for an absolute path here needs this node's permission.
+        if frame.frame_type == FrameType.METADATA and self.receiver is not None:
+            # A file bound for an absolute path here needs this node's permission
+            # and a valid absolute UTF-8 destination path before downloading data.
             bound = try_decode_manifest(frame.payload)
             if bound is not None and int(MetadataType.DESTINATION) in bound.metadata:
-                self.send_control(
-                    encode_request_result(bound.transfer_id, ResultCode.NOT_PERMITTED), addr
-                )
-                return
+                dest_raw = bound.metadata[int(MetadataType.DESTINATION)]
+                allowed = self.allow_anywhere
+                if allowed:
+                    try:
+                        dest_path = Path(dest_raw.decode("utf-8"))
+                        allowed = dest_path.is_absolute()
+                    except UnicodeDecodeError:
+                        allowed = False
+                if not allowed:
+                    self.send_control(
+                        encode_request_result(bound.transfer_id, ResultCode.NOT_PERMITTED), addr
+                    )
+                    return
         if self.receiver is not None:
             self.receiver.handle_datagram(raw, addr)
         elif frame.frame_type == FrameType.METADATA:
@@ -536,8 +622,10 @@ class Endpoint:
     def _place(self, manifest: Any, arrived: Path) -> None:
         """Move a finished file to the absolute path its sender asked for."""
         raw = manifest.metadata.get(int(MetadataType.DESTINATION))
-        if raw is None or not self.allow_anywhere:
+        if raw is None:
             return
+        if not self.allow_anywhere:
+            raise PermissionError("absolute destinations are disabled on this node")
         destination = Path(raw.decode("utf-8"))
         if not destination.is_absolute():
             raise ValueError(f"destination {destination} is not absolute")
@@ -551,9 +639,7 @@ class Endpoint:
                 raise
             # Another filesystem: copy beside the destination first, so the
             # file appears there complete.
-            partial = destination.with_name(f".{destination.name}.ssync-part")
-            shutil.copy2(arrived, partial)
-            os.replace(partial, destination)
+            copy_file_atomic(arrived, destination)
             arrived.unlink()
         try:
             arrived.parent.rmdir()  # its one-file holding directory
@@ -626,13 +712,21 @@ class Endpoint:
         if beacon.node_id == self.sender.node_id:
             return
         now = time.monotonic()
+        if addr == self.peer:
+            with self._lock:
+                if self._remote_node_id != beacon.node_id:
+                    self._remote_node_id = beacon.node_id
         link_was_quiet = now - self._peer_heard_s.get(addr, 0.0) >= _TWO_WAY_WINDOW_S
         self._peer_heard_s[addr] = now
+        if len(self._peer_heard_s) > 1024:
+            self._peer_heard_s.pop(next(iter(self._peer_heard_s)))
         peer_cannot_hear_us = beacon.peer_age_ms >= _TWO_WAY_WINDOW_S * 1000
         if (link_was_quiet or peer_cannot_hear_us) and (
             now - self._beacon_answered_s.get(addr, 0.0) >= 1.0
         ):
             self._beacon_answered_s[addr] = now
+            if len(self._beacon_answered_s) > 1024:
+                self._beacon_answered_s.pop(next(iter(self._beacon_answered_s)))
             self.send_control(self.node_beacon(addr), addr)
         if not peer_cannot_hear_us:
             if addr == self.peer:
@@ -657,7 +751,7 @@ class Endpoint:
             LOGGER.info("automatic listing of the peer failed: %s", exc)
             self._next_auto_list_s = time.monotonic() + min(10.0, self.auto_list_interval_s)
         else:
-            self.peer_listing, self.peer_listing_at_s = listing, time.time()
+            self.update_peer_listing(listing)
             self._next_auto_list_s = time.monotonic() + self.auto_list_interval_s
             if self.on_peer_listing is not None:
                 self.on_peer_listing(listing)

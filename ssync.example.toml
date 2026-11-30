@@ -34,6 +34,10 @@ peer = "192.0.2.10"
 # File bytes per packet; 1200 fits a 1500-byte MTU.
 # chunk_size = 1200
 # checksum_type = "sha256"     # or "crc32", "none"
+# Optional protocol-level packet FEC (off by default): "none", "xor", "light"
+# (rs:32+4), "medium" (rs:32+8), "heavy" (rs:16+8), "extreme" (rs:16+16), or
+# custom "rs:K+M" / "xor:K". Useful for small antennas and open-loop links.
+# fec = "none"
 # hash_first = false
 
 # With nobody confirming (a one-way link), send each outbox file this many

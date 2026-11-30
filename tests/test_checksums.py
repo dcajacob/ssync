@@ -207,16 +207,18 @@ def test_receiver_waits_for_a_late_digest_before_publishing(tmp_path: Path, righ
         receiver.stop()
 
 
-def test_pending_digest_resumes_only_the_same_source_version(tmp_path: Path) -> None:
+def test_pending_digest_resumes_only_the_same_transfer_id(tmp_path: Path) -> None:
     import socket
+    from dataclasses import replace
 
     receiver = SpaceSyncReceiver("127.0.0.1", 0, ReceiverConfig(tmp_path / "rx"))
     peer = ("127.0.0.1", 40000)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, receiver._lock:
         first = pending_manifest(b"a" * 50, mtime=7)
         receiver._prepare_transfer(sock, first, peer)
-        same_version = pending_manifest(b"a" * 50, mtime=7)
-        assert receiver._find_transfer_by_manifest_locked(same_version) is not None
+        assert receiver._find_transfer_by_manifest_locked(replace(first)) is not None
+        same_timestamp = pending_manifest(b"a" * 50, mtime=7)
+        assert receiver._find_transfer_by_manifest_locked(same_timestamp) is None
         other_version = pending_manifest(b"b" * 50, mtime=8)
         assert receiver._find_transfer_by_manifest_locked(other_version) is None
         unknown = pending_manifest(b"c" * 50, mtime=None)

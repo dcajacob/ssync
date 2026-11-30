@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import field
 
+from .compat import slotted_dataclass
 from .frames import HEADER_STRUCT, STATUS_FIXED_STRUCT
 from .ranges import RANGE_STRUCT
 
 
-@dataclass(frozen=True, slots=True)
+@slotted_dataclass(frozen=True)
 class RepairLink:
     payload_bps: float = 0
     round_trip_s: float = 0
@@ -24,7 +25,7 @@ class RepairLink:
             raise ValueError("repair link rates and delay must be finite and nonnegative")
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class RepairWindow:
     rate_bps: float = 0
     selected_batches: int = 8

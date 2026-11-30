@@ -8,7 +8,7 @@ The kernel releases the temporary networks when their processes exit.
 
 ## Start the lab
 
-Install the ground profile into a Python 3.13/3.14 environment, and install your
+Install the ground profile into a Python 3.11–3.15 environment, and install your
 distribution's `iproute2` and `util-linux` tools if needed. Textual is included
 in the ground profile and the checkout's default development dependencies.
 
@@ -56,9 +56,13 @@ The installer creates a root-owned, **non-setuid** helper at
 `/usr/local/libexec/ssync-lab-netns` and an AppArmor profile at
 `/etc/apparmor.d/ssync-lab-netns`. The profile grants user namespace permission to
 that helper and its lab children using Ubuntu's documented per-application
-policy model. It does not grant host root privileges, modify the terminal/Python
-profiles, or disable the system-wide restriction. Administrator approval is
-required once to install the system policy; ordinary runs need no sudo.
+policy model. It does not grant host root privileges or modify the
+terminal/Python profiles; however, because the helper runs `unshare --user
+--map-root-user --net -- "$@"`, any local user permitted to execute it can
+create an unprivileged user/network namespace. On multi-user hosts, pass
+`--group GROUP` (mode `0750`) to restrict execution to a dedicated group.
+Administrator approval is required once to install the system policy; ordinary
+runs need no sudo.
 
 Preview the policy compilation without installing, or remove this setup later:
 
@@ -77,21 +81,23 @@ or the shortcuts shown in the footer:
 
 | Control | Behavior |
 |---|---|
-| Send trial / F5 | Send the selected payload to a fresh trial directory; disabled while sending |
+| Send one / F5 | Send the selected payload once to a fresh trial directory (keeps received files and link settings) |
 | Payload selector / F6 | Choose the startup file, a generated random file size, a random size each trial, or the nested-folder test |
-| Stop transfer / F8 | Cancel active manual transfers and background repairs; keep the lab running |
+| Cancel / F8 | Cancel the active single transfer and its repairs; keeps received files and link settings |
+| Reset test / F11 | Stop active transfers/cycle, delete all received files, clear the transfer ledger, and zero all counters; keeps your current link profile and FEC setting |
 | Get file now / F9 | Node mode: ask the spacecraft for the selected file in **Spacecraft files**, ahead of everything it is sending |
 | Refresh / F10 | Node mode: ask the spacecraft for its file list now |
-| Start cycle / Stop cycle / F7 | Repeat all six sizes and the nested-folder test; stop cancels all active transfers |
+| Start cycle / Stop cycle / F7 | Send all six sizes and the nested-folder test (one confirmed pass in bidirectional mode; repeats in unidirectional mode); stop cancels active transfers without deleting received files |
 | Transfer table | Select a file to inspect its progress and hole map |
-| Profile selector / Apply profile | Replace both directions with Clean, LEO nominal, LEO stressed, or Open-loop harsh without restarting workers |
+| Link profile / Apply profile | Replace both directions and feedback mode with Clean, LEO nominal, LEO stressed, LEO harsh, or Open-loop harsh without restarting workers |
+| Protocol FEC / Apply FEC | Choose optional packet-level FEC (`none`, `xor`, `light` 32+4, `medium` 32+8, `heavy` 16+8, `extreme` 16+16, or custom `--fec rs:K+M`) for subsequent transfers |
 | Forward / Return forms | Edit bandwidth and its unit, one-way delay, jitter, loss, and corruption |
-| Apply forward / Apply return | Apply that form immediately; errors appear inline and successful updates are acknowledged |
-| Both off / Return off | Disable both directions or just the feedback path |
-| Restore | Bring the link back with the latest edited settings |
-| Reset link | Restore startup link settings and reset the forms |
-| Reset backfill counter | Reset the session's late/retransmitted-chunk counter without changing files or link settings |
-| Stop lab / F12 / Ctrl-Q | Stop transport workers and close the dashboard |
+| Apply forward / Apply return | Apply that direction's link impairments immediately; errors appear inline |
+| Cut both / Cut return | Simulate a total blackout or a return-link (feedback) outage |
+| Resume link | End an outage and restore your current edited link settings |
+| Startup link | Revert link impairments back to startup defaults (does not clear received files or test ledger) |
+| Zero backfills | Zero only the backfill counter without clearing files or other counters |
+| Quit lab / F12 / Ctrl-Q | Stop transport workers and close the dashboard |
 
 F4 focuses the forward bandwidth field. Text inputs retain unsaved edits during
 background refresh. The live settings below each form show the last applied
@@ -131,11 +137,14 @@ and an empty file. A single trial sends all five files with their relative paths
 Verification checks each file's SHA-256 and the complete path/size/hash manifest,
 and reports unexpected files. Per-file results are retained with the trial.
 
-Click **Start cycle** or press **F7** to repeatedly send **1 KiB → 64 KiB →
-1 MiB → 16 MiB → 64 MiB → 256 MiB → Nested folders**, then start again at
-1 KiB. The lab prepares the next payload while the current one sends. It starts
-the next pass as soon as the sender is ready, while verification runs in the
-background. The dashboard shows the pass, step, and passed/failed trial counts.
+Click **Start cycle** or press **F7** to send **1 KiB → 64 KiB →
+1 MiB → 16 MiB → 64 MiB → 256 MiB → Nested folders**. The lab prepares the next
+payload while the current one sends, while verification runs in the background.
+On a **bidirectional** link (feedback enabled), the cycle sends one pass, waits
+until every payload in that pass is confirmed down, and then stops automatically.
+On a **unidirectional** (open-loop) link, it keeps repeating passes from 1 KiB
+until you stop it so the receiver can fill holes across passes. The dashboard
+shows the pass, step, and passed/failed trial counts.
 
 In open loop, each repeat of an unchanged payload uses the original transfer IDs
 and destination directory. The receiver keeps its existing chunks, so each pass
@@ -171,68 +180,20 @@ counter counts chunks arriving behind later chunks, including reordered arrivals
 and retransmissions across trials; it is not a packet-loss counter. Actual sender
 retransmissions are recorded per trial in `sender-NNN.json` and `result-NNN.json`.
 
-Feedback uses an adaptive pipeline of outstanding chunks per transfer. It starts
-with eight small batches when the link is unknown, then targets 1.5 times the
-payload bandwidth × feedback round-trip budget, including a 50 ms scheduling
-allowance. The window ranges from one to 64 batches. Each batch covers different missing chunks;
-receiving unrelated data does not acknowledge it. Received chunks immediately
-free capacity for new requests, while lost
-requests and partially received batches repeat only their remaining holes at
-the adaptive retry interval, without exponential backoff. STATUS payloads stay
-at or below 1,200 bytes, including when holes are scattered, to avoid fragmenting feedback packets on the lab's 1,500-byte link.
-Both original DATA and repair DATA share the sender's pacing budget. This is a
-bounded window. Individual STATUS packets remain small as the window grows.
+Feedback uses a bounded adaptive repair pipeline (1–64 small batches, sized
+from the live link's bandwidth, delay, and return capacity) with adaptive
+per-batch retry timing and sender-side duplicate suppression. The TUI shows the
+current window, feedback RTT budget, and retry timeout. For the underlying
+scheduling and timing rules, see [Streaming repairs](streaming-repairs.md).
 
-The lab reads the acknowledged live bandwidth, delay, jitter, return bandwidth,
-and explicit sender cap, so rate and profile edits resize the window during a
-transfer. It accounts for the return path's capacity and the encoded feedback
-cost. Ordinary receivers estimate bandwidth from the forward stream and delay
-from the first DATA response to a request, excluding ambiguous retransmissions.
-The TUI shows the current window, feedback RTT budget, and base retry timeout.
-A slow return channel and the final few missing chunks can still limit effective
-downlink throughput.
+Two comparison flags disable individual pieces of that adaptation in the lab:
 
-Repair retry timing also adapts by default. The receiver measures the first DATA
-response to each batch that has not been retransmitted, then uses smoothed delay
-plus four times its variation. The UDP repair timer has a 100 ms minimum and a
-50 ms scheduling margin; slow chunk transmission and the live lab RTT budget can
-raise that minimum. Before a usable sample arrives, the configured 1.5 s timeout
-remains the fallback. Existing requests adopt updated timing without resetting
-their timer origins. Return-queue allowances remain in effect, and actual
-progress restarts a batch's timer so a draining response is
-not repeatedly requested. When return bandwidth is known, estimated feedback
-queueing is accounted for separately so a large initial request burst does not
-inflate retries for the sparse tail. That queue estimate drains with time even
-when feedback is lost, and follows live return-rate changes. These estimates
-are per transfer.
+- `uv run ssync lab --no-adaptive-repair-timeout`: fixed retry-timeout floor
+  with the adaptive window.
+- `uv run ssync lab --no-adaptive-repair-window`: fixed eight-batch window.
 
-The ground receiver keeps repeating unanswered requests without increasing their
-interval after loss. The space sender de-duplicates identical whole requests,
-including interleaved copies already queued, active, or recently completed.
-Different missing-range requests remain eligible immediately; there is no
-per-chunk de-duplication state. The recent-request window is configurable through
-`repair_duplicate_suppression_s` (default 1 s, previously 0.2 s) and starts when
-service finishes, so copies queued during a slow send do not immediately replay
-it. Failed, partial, or cancelled service remains retryable. The recent cache is
-bounded to 1,024 requests per transfer. Skipped duplicates do not consume repair
-rounds; useful DATA continues to share the configured sender pacing budget.
-
-Run `uv run ssync lab --no-adaptive-repair-timeout` to compare with the previous
-fixed timeout floor while keeping the adaptive window. Standalone receivers and
-`ssyncd` accept the same advanced option. This timer is independent of the sender's
-overall transfer deadline and feedback idle timeout.
-
-Run `uv run ssync lab --no-adaptive-repair-window` for the fixed eight-batch
-comparison. This changes window sizing, not packet sizes or the link profile.
-
-The lab uses this pipeline by default. Standalone receivers expose the advanced
-`--repair-pipeline-batches` initial/fixed setting (1–64); `1` selects the previous serial repair
-scheduler for comparison. `receiver-ready.json` records the lab receiver settings.
-Standalone receivers also support `--no-adaptive-repair-window` and the hard
-`--repair-pipeline-max-batches` cap.
-The default sender repair-round allowance is 64 to accommodate the smaller
-feedback packets; explicit limits remain authoritative. The lab retains its
-existing allowance of 256 rounds per trial.
+The lab records all receiver settings in `receiver-ready.json` and uses a
+per-trial allowance of 256 repair rounds (`ssyncd` defaults to unlimited, `0`).
 
 The default demo is 16 MiB with 1200-byte DATA chunks. Sender pacing follows
 the live downlink bandwidth by default, including profile changes. A source
@@ -362,8 +323,8 @@ so the receiver de-duplicates received chunks. The dashboard shows uplink loss,
 the replay countdown and repeated chunks.
 
 During an outage, a cycle sends the rest of its current pass. The sender then
-replays the retained transfers until feedback recovers and the cycle can start
-its next pass.
+replays the retained transfers until feedback recovers and every file in the
+pass is confirmed down (at which point a bidirectional cycle finishes).
 
 Use `--uplink-loss-timeout-s`, `--uplink-repeat-after-s`, and
 `--uplink-recovery-hold-s` to adjust these intervals, or `--no-adaptive-feedback`

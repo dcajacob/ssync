@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .endpoint import Endpoint
+from .fec import parse_fec_spec
 from .lab_feedback import LabFeedback
 from .lab_pacing import WIRE_OVERHEAD_BYTES, LabPacer
 from .sender import SpaceSyncSender
@@ -52,6 +53,7 @@ def run(config: Any) -> int:
         uplink_max_repeat_passes=0,
         # Open-loop trials repeat until the supervisor reports the payload received.
         open_loop_passes=0 if getattr(config, "open_loop_repeat", True) else 1,
+        fec=getattr(config, "fec", "none"),
     )
     pacer = LabPacer(config.root, config.down, config.rate_bps, lambda: stopped)
     feedback_mode = LabFeedback(config.root, config.effective_feedback)
@@ -110,6 +112,17 @@ def _serve_trials(
             if not stopped:
                 for path in sorted(queue.glob("*.json")):
                     command = json.loads(path.read_text())
+                    if command.get("action") == "fec":
+                        try:
+                            settings.fec = parse_fec_spec(command.get("fec", "none")).name
+                        except ValueError:
+                            pass
+                        path.unlink()
+                        continue
+                    if command.get("action") == "reset-counters":
+                        session.reset_counters()
+                        path.unlink()
+                        continue
                     trial = int(command["trial"])
                     if command.get("action") == "cancel":
                         cancelled_trials.add(trial)
@@ -174,6 +187,7 @@ def _serve_trials(
                                 # the existing DATA writer frees admission.
                                 time.sleep(0.02)
                                 continue
+                            cycle_pass = int(state["source"].get("cycle", {}).get("pass", 1))
                             handle = session.submit(
                                 path,
                                 remote_name=remote_name,
@@ -187,6 +201,7 @@ def _serve_trials(
                                 if item.get("source_identity")
                                 else None,
                                 previously_sent_chunks=int(item.get("previously_sent_chunks", 0)),
+                                fec_parity_pass=max(0, cycle_pass - 1),
                             )
                         except InterruptedError:
                             stopped = interrupted = True

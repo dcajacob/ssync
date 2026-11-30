@@ -3,8 +3,9 @@ from __future__ import annotations
 import struct
 from bisect import bisect_right
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import field
 
+from .compat import slotted_dataclass
 from .types import Range
 
 RANGE_STRUCT = struct.Struct("!II")
@@ -103,7 +104,7 @@ def decode_ranges(payload: bytes) -> list[Range]:
     return merge_ranges(ranges)
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class ChunkTracker:
     total_chunks: int
     _received_ranges: list[Range] = field(default_factory=list)

@@ -29,17 +29,10 @@ publication failures retain recovery state for retry. The service's private
 state directory must stay on the same filesystem as payloads for atomic
 publication. Cross-filesystem mounted subdirectories are not supported targets.
 
-On upgrade, stop the receiver and back up the entire root. The new receiver reads
-legacy root-level `.ssync-journal.json` only when its new journal does not exist,
-validates referenced paths, and imports staging files. Old artifacts are retained
-for rollback; remove them offline after verifying recovery. Do not copy a journal
-without its corresponding staging files. Unknown/damaged records are not trusted.
-
-Recovery is designed for process termination/restart. It is not a guarantee
-against power loss or filesystem/hardware corruption. `.ssync-state/journal.json`
-includes pending finalization until verified publication commits. Tests exercise
-interruption and injected hash/rename/journal failures; validate on the target
-filesystem before operational use.
+Before upgrading, stop the node and back up its root directory. Recovery is
+designed for process termination/restart, not power loss or filesystem/hardware
+corruption; see [Recovery and limits](recovery.md) for journal and staging
+details.
 
 ## Running a node as a service
 
@@ -60,21 +53,9 @@ With systemd:
 
 ```bash
 sudo install -D -m 0644 packaging/systemd/ssync.sysusers.conf /usr/lib/sysusers.d/ssync.conf
-```
-
-```bash
 sudo systemd-sysusers
-```
-
-```bash
 sudo install -D -m 0640 -g ssync packaging/node.example.toml /etc/ssync/node.toml
-```
-
-```bash
 sudo install -m 0644 packaging/systemd/ssync-node.service /etc/systemd/system/
-```
-
-```bash
 sudo systemctl daemon-reload && sudo systemctl enable --now ssync-node
 ```
 
@@ -97,9 +78,9 @@ What the units do:
   (`RestartPreventExitStatus=2`). A stop on request exits 0. The supervisord
   program uses the same codes (`exitcodes=0,2`, `autorestart=unexpected`).
 - **Where it can write:** `ProtectSystem=strict` leaves only `/var/lib/ssync`
-  (`StateDirectory=`) and `/run/ssync` writable. The example config sets
-  `root = "/var/lib/ssync"`, which puts `inbox` and `outbox` there, or add `ReadWritePaths=` for each directory
-  elsewhere.
+  (`StateDirectory=`) and `/run/ssync` writable. Each instance uses its assigned `STATE_DIRECTORY`
+  for its inbox and outbox. An explicit root elsewhere also needs a matching
+  `ReadWritePaths=` entry.
 - **Logs:** the node logs to standard error, which goes to the journal
   (`journalctl -u ssync-node`) or supervisord's log file.
 
@@ -107,7 +88,23 @@ The control socket is `/run/ssync/node-PORT.sock`. The `ssync` command looks
 there when the user has no node of their own, so on the service host `ssync -c
 status` works for root and for members of `control_group` (the example config
 sets it to `ssync`; add operators with `usermod -aG ssync NAME`). Without
-`control_group`, only the `ssync` user can use the socket.
+`control_group`, only the `ssync` user can use the socket. A directory created by the node
+records its identity in `.ssync-control-directory`, so enabling a control
+group on restart grants that group traversal. For an existing administrator-owned
+directory, give the group traversal on the socket path and its parents.
+
+Note the boundary of `control_group` under the hardened systemd unit:
+
+- Socket-only commands (`ssync -c status`, `ssync :`, `ssync pass start|stop`,
+  `ssync --rm`, and `ssync --no-wait :path .`) work for any member of `ssync`.
+- `inbox/` (`0700`) and received files (`0600`) remain private to the `ssync`
+  service user, and `ProtectHome=yes` / `PrivateTmp=yes` hide operator home
+  directories and `/tmp` from the daemon. Run `ssync :path DEST`, `ssync monitor`,
+  and local pushes as the `ssync` user (for example `sudo -u ssync ssync ...`),
+  or stage files in a directory readable by `ssync`.
+- Because the unit drops all capabilities (`CapabilityBoundingSet=`), `control_group`
+  must be a group the `ssync` user belongs to (default `ssync`; add
+  `SupplementaryGroups=` if you use another group).
 
 UDP buffers larger than the kernel's default cap need
 `net.core.rmem_max`/`wmem_max` raised (for example in `/etc/sysctl.d/`); the

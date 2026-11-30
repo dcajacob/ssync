@@ -20,6 +20,7 @@ getting-started
 installation
 nodes
 client
+monitor
 outcomes
 recovery
 configuration
@@ -43,17 +44,3 @@ development
 draft-space-sync-transport-00
 streaming-repairs
 ```
-
-```{toctree}
-:caption: Project history
-:maxdepth: 1
-
-space-sync-design
-architecture-evaluation-roadmap
-announcement-readiness-2026-09-28
-announcement-implementation
-release-checklist
-```
-
-The pages under *Project history* are kept as a record. They describe earlier
-designs and reviews, not the current behaviour.

@@ -17,17 +17,26 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Hashable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
 from .checksums import Hasher, file_digest, new_hasher
+from .compat import SOCKET_TIMEOUT, slotted_dataclass
+from .fec import (
+    FEC_NONE,
+    FecSpec,
+    encode_fec_metadata,
+    encode_parity,
+    parse_fec_spec,
+)
 from .frames import (
     NodeBeacon,
     decode_beacon,
     decode_frame,
     encode_beacon,
     encode_data_chunk,
+    encode_fec_parity,
     encode_metadata,
     encode_request_result,
     peer_age_ms,
@@ -37,6 +46,7 @@ from .manifest import TransferManifest
 from .pacing import mark_packets, set_send_buffer
 from .ranges import iter_range_chunks, merge_ranges
 from .repair_dedup import RepairRequestDeduplicator
+from .storage import file_identity as file_identity
 from .storage import payload_parts
 from .types import (
     CHECKSUM_DIGEST_SIZES,
@@ -98,7 +108,7 @@ class DataScheduler:
         return False
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class _Request:
     ranges: list[Range]
     indexes: Iterator[int]
@@ -108,7 +118,7 @@ class _Request:
     during_primary: bool = False
 
 
-@dataclass(slots=True)
+@slotted_dataclass
 class TransferHandle:
     manifest: TransferManifest
     source: Path
@@ -175,6 +185,12 @@ class TransferHandle:
     repeat_passes: int = 0
     outage_repeat_passes: int = 0
     next_repeat_s: float = 0
+    fec_spec: FecSpec = FEC_NONE
+    fec_parity_pass: int = 0
+    fec_pending_parities: deque[tuple[int, int, int]] = field(default_factory=deque)
+    fec_block_start: int = -1
+    fec_block_chunks: list[bytes] = field(default_factory=list)
+    fec_packets_sent: int = 0
     dropped_chunks: set[int] = field(default_factory=set)
     # Set by release_unconfirmed: end now rather than wait for a replay.
     released: bool = False
@@ -197,10 +213,6 @@ class TransferHandle:
                 return False
             self.primary_done.wait(0.01)
         return self.primary_done.is_set()
-
-
-def file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
-    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
 
 
 def latest(handle: TransferHandle) -> TransferHandle:
@@ -236,6 +248,8 @@ class SenderSession:
         *,
         shared_socket: socket.socket | None = None,
         on_close: Callable[[SenderSession], None] | None = None,
+        withdrawn: dict[bytes, str] | None = None,
+        peer_heard: Callable[[], float] | None = None,
     ) -> None:
         """With ``shared_socket``, a node endpoint owns the socket and feeds this
         session its peer's frames through ``handle_datagram``; feedback then
@@ -263,7 +277,9 @@ class SenderSession:
         )
         self._recent_ids: dict[bytes, None] = {}
         # Transfers cancelled on purpose, and when the receiver was last told so.
-        self._withdrawn: dict[bytes, float] = {}
+        self._withdrawn_names: dict[bytes, str] = dict(withdrawn or {})
+        self._withdrawn: dict[bytes, float] = {tid: 0.0 for tid in self._withdrawn_names}
+        self._peer_heard_provider = peer_heard
         self._peer_heard_s = 0.0
         self._auto_feedback_active = False
         self._repeat_rotation = 0
@@ -296,6 +312,7 @@ class SenderSession:
         self.scheduler = DataScheduler(self.config.repair_policy, self.config.repair_share)
         self._primary_total = 0
         self._repair_total = 0
+        self._fec_total = 0
         self._beacon_ready_s = 0.0
         self._rotation = 0
         self._repair_context: TransferHandle | None = None
@@ -340,6 +357,8 @@ class SenderSession:
         rate_group: bytes = b"",
         start_chunk: int = 0,
         reserve: int = 0,
+        open_source: Callable[[], BinaryIO] | None = None,
+        fec_parity_pass: int = 0,
     ) -> TransferHandle:
         """Hand a file over for sending; waits while the session is full.
 
@@ -352,49 +371,82 @@ class SenderSession:
             raise ValueError("a transfer's rate limit cannot be negative")
         if start_chunk < 0:
             raise ValueError("a first pass cannot start before the file does")
-        source = file_path.resolve()
-        stat = source.stat()
-        if expected_source_identity is not None and file_identity(stat) != expected_source_identity:
-            raise OSError("source changed since payload preparation")
-        if stat.st_size > self.config.max_live_bytes:
-            raise ValueError("file exceeds sender session allocation limit")
-        checksum_type = self.config.checksum_type
-        # A digest the caller already has is used when it is of this file's type.
-        checksum = (
-            local_sha256_override
-            if checksum_type != ChecksumType.NONE
-            and local_sha256_override is not None
-            and len(local_sha256_override) == CHECKSUM_DIGEST_SIZES[checksum_type]
-            else None
-        )
-        total_chunks = math.ceil(stat.st_size / self.config.chunk_size)
-        # A file sent from its start is hashed as it goes, so its first byte
-        # leaves at once; a revisit (no first pass) needs the digest up front.
-        hash_while_sending = (
-            self.config.hash_while_sending
-            and checksum is None
-            and send_initial_data
-            and total_chunks > 0
-            and checksum_type != ChecksumType.NONE
-        )
-        if hash_while_sending:
-            checksum = b""
-        elif checksum is None:
-            checksum = file_digest(source, checksum_type)
-        stream = source.open("rb")
+        if open_source is not None:
+            stream = open_source()
+            try:
+                source = file_path
+                stat = os.fstat(stream.fileno())
+            except BaseException:
+                stream.close()
+                raise
+        else:
+            source = file_path.resolve()
+            stat = source.stat()
+            stream = source.open("rb")
         try:
-            if file_identity(stat) != file_identity(os.fstat(stream.fileno())):
+            if expected_source_identity is not None and (
+                file_identity(stat) != expected_source_identity
+            ):
+                raise OSError("source changed since payload preparation")
+            if stat.st_size > self.config.max_live_bytes:
+                raise ValueError("file exceeds sender session allocation limit")
+            if open_source is None and file_identity(stat) != file_identity(
+                os.fstat(stream.fileno())
+            ):
                 raise OSError("source changed while preparing transfer")
-            total = math.ceil(stat.st_size / self.config.chunk_size)
+            checksum_type = self.config.checksum_type
+            # A digest the caller already has is used when it is of this file's type.
+            checksum = (
+                local_sha256_override
+                if checksum_type != ChecksumType.NONE
+                and local_sha256_override is not None
+                and len(local_sha256_override) == CHECKSUM_DIGEST_SIZES[checksum_type]
+                else None
+            )
+            total_chunks = math.ceil(stat.st_size / self.config.chunk_size)
+            if start_chunk > total_chunks:
+                raise ValueError("start_chunk must be within the file")
+            # A file sent from its start is hashed as it goes, so its first byte
+            # leaves at once; a revisit (no first pass) needs the digest up front.
+            hash_while_sending = (
+                self.config.hash_while_sending
+                and checksum is None
+                and send_initial_data
+                and total_chunks > 0
+                and checksum_type != ChecksumType.NONE
+            )
+            if hash_while_sending:
+                checksum = b""
+            elif checksum is None:
+                if open_source is not None:
+                    if checksum_type == ChecksumType.NONE:
+                        checksum = b""
+                    else:
+                        hasher = new_hasher(checksum_type)
+                        offset = 0
+                        fd = stream.fileno()
+                        while True:
+                            chunk = os.pread(fd, 65536, offset)
+                            if not chunk:
+                                break
+                            hasher.update(chunk)
+                            offset += len(chunk)
+                        checksum = hasher.digest()
+                else:
+                    checksum = file_digest(source, checksum_type)
+            total = total_chunks
             if not 0 <= previously_sent_chunks <= total:
                 raise ValueError("previously sent frontier must be within the file")
             if total > 0xFFFFFFFF:
                 raise ValueError("file has too many chunks for the wire format")
+            fec_spec = parse_fec_spec(self.config.fec)
             metadata = dict(metadata or {})
             if self.rx is not None:
                 metadata[int(MetadataType.REPLY_PORT)] = self.rx.getsockname()[1].to_bytes(2, "big")
             if 0 <= stat.st_mtime_ns < 2**64:
                 metadata[int(MetadataType.SOURCE_MTIME_NS)] = stat.st_mtime_ns.to_bytes(8, "big")
+            if fec_spec.enabled:
+                metadata[int(MetadataType.FEC_SCHEME)] = encode_fec_metadata(fec_spec)
             manifest = TransferManifest(
                 transfer_id or uuid.uuid4().bytes,
                 "/".join(payload_parts(remote_name or file_path.name)),
@@ -431,6 +483,8 @@ class SenderSession:
                 if max_feedback_seconds_override is None
                 else max_feedback_seconds_override,
                 feedback_active=self.config.enable_feedback or self._auto_feedback_active,
+                fec_spec=fec_spec,
+                fec_parity_pass=max(0, fec_parity_pass),
             )
             if send_initial_data and 0 < start_chunk < total:
                 self._skip_ahead(handle, start_chunk)
@@ -465,6 +519,7 @@ class SenderSession:
                 if manifest.transfer_id in self.live:
                     raise ValueError("transfer ID already active")
                 self._withdrawn.pop(manifest.transfer_id, None)  # sent again after all
+                self._withdrawn_names.pop(manifest.transfer_id, None)
                 if not self.live:
                     self.uplink.begin(time.monotonic())
                 self.paths.add(manifest.file_name)
@@ -492,9 +547,9 @@ class SenderSession:
     def resume(self, old: TransferHandle) -> TransferHandle:
         """Send an interrupted file again from where it stopped, under the same
         identity, so the receiver adds to what it already holds."""
-        first_pass_done = bool(old.manifest.sha256) and (
-            old.resume_from >= old.manifest.total_chunks
-        )
+        first_pass_done = (
+            old.manifest.checksum_type == ChecksumType.NONE or bool(old.manifest.sha256)
+        ) and (old.resume_from >= old.manifest.total_chunks)
         keep = {k: v for k, v in old.manifest.metadata.items() if k not in _SET_BY_SUBMIT}
         return self.submit(
             old.source,
@@ -562,6 +617,11 @@ class SenderSession:
                 ):
                     break
                 try:
+                    keep = {
+                        k: v
+                        for k, v in original.manifest.metadata.items()
+                        if k not in _SET_BY_SUBMIT
+                    }
                     handle = self.submit(
                         original.source,
                         remote_name=original.manifest.file_name,
@@ -573,6 +633,10 @@ class SenderSession:
                         budget_started_s_override=original.started_s,
                         max_feedback_total_rounds_override=max(0, remaining_rounds),
                         expected_path_version=original.manifest.transfer_id,
+                        metadata=keep or None,
+                        priority=original.priority,
+                        max_rate_bps=original.max_rate_bps,
+                        rate_group=original.rate_group,
                     )
                 except (OSError, ValueError, InterruptedError):
                     break
@@ -626,7 +690,19 @@ class SenderSession:
         """The budget a rate-limited transfer draws on, and its rate."""
         if h.max_rate_bps <= 0:
             return None
-        return (self.destination, h.rate_group or h.manifest.transfer_id), h.max_rate_bps
+        if h.rate_group:
+            # Multiple live transfers sharing a group label must agree on one
+            # effective cap (the tightest) so they do not oscillate the bucket.
+            effective = min(
+                (
+                    o.max_rate_bps
+                    for o in self.live.values()
+                    if o.max_rate_bps > 0 and o.rate_group == h.rate_group
+                ),
+                default=h.max_rate_bps,
+            )
+            return (self.destination, h.rate_group), min(effective, h.max_rate_bps)
+        return (self.destination, h.manifest.transfer_id), h.max_rate_bps
 
     @staticmethod
     def _limit_burst(h: TransferHandle) -> int:
@@ -750,12 +826,21 @@ class SenderSession:
             handle.repeat_cancel_event.set()
             self.cv.notify_all()
 
+    def withdrawn_ids(self) -> dict[bytes, str]:
+        """Withdrawn transfer IDs and their remote file names, for handoff across replacement."""
+        with self.cv:
+            return dict(self._withdrawn_names)
+
     def cancel_transfer(self, handle: TransferHandle) -> None:
         """Stop sending a file on purpose: the receiver is told to drop it."""
         with self.cv:
-            self._withdrawn[handle.manifest.transfer_id] = 0.0
+            tid = handle.manifest.transfer_id
+            self._withdrawn[tid] = 0.0
+            self._withdrawn_names[tid] = handle.manifest.file_name
             while len(self._withdrawn) > 1024:
-                self._withdrawn.pop(next(iter(self._withdrawn)))
+                evicted = next(iter(self._withdrawn))
+                self._withdrawn.pop(evicted, None)
+                self._withdrawn_names.pop(evicted, None)
             handle.cancelled = True
             handle.cancel_event.set()
             handle.repair_cancel_event.set()
@@ -847,6 +932,7 @@ class SenderSession:
             ]
             self._primary_total += sum(h.primary_chunks for h in retired)
             self._repair_total += sum(h.repaired_chunks for h in retired)
+            self._fec_total += sum(h.fec_packets_sent for h in retired)
             self._repeated_total += sum(h.repeated_chunks for h in retired)
             self._repeat_passes_total += sum(h.repeat_passes for h in retired)
             retired_ids = {id(h) for h in retired}
@@ -855,6 +941,22 @@ class SenderSession:
             self._path_versions = {
                 name: tid for name, tid in self._path_versions.items() if name in retained_names
             }
+
+    def reset_counters(self) -> None:
+        """Zero cumulative session counters (for clean back-to-back lab runs)."""
+        with self.cv:
+            self._primary_total = 0
+            self._repair_total = 0
+            self._fec_total = 0
+            self._repeated_total = 0
+            self._repeat_passes_total = 0
+            self.handles[:] = [h for h in self.handles if not h.done.is_set()]
+            for h in self.handles:
+                h.primary_chunks = 0
+                h.repaired_chunks = 0
+                h.fec_packets_sent = 0
+                h.repeated_chunks = 0
+                h.repeat_passes = 0
 
     def snapshot(self) -> dict[str, object]:
         with self.cv:
@@ -905,6 +1007,8 @@ class SenderSession:
                 ),
                 "primary_chunks": self._primary_total + sum(h.primary_chunks for h in self.handles),
                 "repair_chunks": self._repair_total + sum(h.repaired_chunks for h in self.handles),
+                "fec_packets_sent": self._fec_total + sum(h.fec_packets_sent for h in self.handles),
+                "fec": parse_fec_spec(self.config.fec).name,
             }
 
     def _finish(self, h: TransferHandle, outcome: str, reason: str = "") -> None:
@@ -914,6 +1018,9 @@ class SenderSession:
         for request in h.requests:
             h.dedup.release(request.ranges)
         h.requests.clear()
+        h.fec_pending_parities.clear()
+        h.fec_block_chunks.clear()
+        h.fec_block_start = -1
         h.stream.close()
         h.result = SendResult(
             h.manifest.transfer_id.hex(),
@@ -923,13 +1030,28 @@ class SenderSession:
             outcome == "verified_complete",
             outcome,
             repeated_chunks=h.repeated_chunks,
+            fec_packets_sent=h.fec_packets_sent,
             reason=reason,
         )
         h.done.set()
         self.live.pop(h.manifest.transfer_id, None)
         limit = self._rate_limit(h)
-        if limit is not None and all(self._rate_limit(o) != limit for o in self.live.values()):
+        if limit is not None and all(
+            (other := self._rate_limit(o)) is None or other[0] != limit[0]
+            for o in self.live.values()
+        ):
             self.sender._pacing.forget(limit[0])
+        if outcome in {"verified_complete", "hash_mismatch"}:
+            # Receiver has accepted and completed a newer transfer for this path;
+            # older abandoned IDs for it no longer hold the path.
+            stale = [
+                tid
+                for tid, name in self._withdrawn_names.items()
+                if name == h.manifest.file_name
+            ]
+            for tid in stale:
+                self._withdrawn_names.pop(tid, None)
+                self._withdrawn.pop(tid, None)
         self._recent_ids[h.manifest.transfer_id] = None
         while len(self._recent_ids) > 1024:
             self._recent_ids.pop(next(iter(self._recent_ids)))
@@ -951,7 +1073,7 @@ class SenderSession:
                 self._tick_uplink(time.monotonic())
             try:
                 raw, addr = self.rx.recvfrom(65535)
-            except TimeoutError:
+            except SOCKET_TIMEOUT:
                 continue
             except OSError:
                 return
@@ -1040,16 +1162,29 @@ class SenderSession:
                     h.requests.append(_Request(ranges, indexes, next(indexes), h.last_activity_s))
             self.cv.notify_all()
 
-    def _tell_withdrawn(self, tid: bytes, addr: tuple[str, int]) -> None:
-        """Answer feedback for a cancelled transfer, at most once a second."""
+    def _tell_withdrawn(
+        self, tid: bytes, addr: tuple[str, int], *, min_interval: float = 1.0
+    ) -> None:
+        """Answer feedback for a cancelled transfer, at most once per interval."""
         now = time.monotonic()
-        if now - self._withdrawn[tid] < 1.0:
+        if now - self._withdrawn[tid] < min_interval:
             return
         self._withdrawn[tid] = now
         try:
             self.tx.sendto(encode_request_result(tid, ResultCode.CANCELLED), addr)
         except OSError:
             LOGGER.debug("cancellation notice for %s not sent", tid.hex(), exc_info=True)
+
+    def _tell_withdrawn_for_path(
+        self, file_name: str, addr: tuple[str, int], *, min_interval: float = 0.25
+    ) -> None:
+        """Re-send cancellation for any abandoned IDs that may still hold ``file_name``."""
+        matching = [
+            tid for tid, name in self._withdrawn_names.items() if name == file_name
+        ]
+        for tid in matching:
+            if tid in self._withdrawn:
+                self._tell_withdrawn(tid, addr, min_interval=min_interval)
 
     def _heard_beacon(self, beacon: NodeBeacon) -> None:
         """A peer beacon is evidence the return path works, not about one transfer."""
@@ -1066,18 +1201,26 @@ class SenderSession:
             self.cv.notify_all()
 
     def _node_beacon(self, now: float) -> bytes:
+        heard = self._peer_heard_s
+        if self._peer_heard_provider is not None:
+            heard = max(heard, self._peer_heard_provider())
         return encode_beacon(
             NodeBeacon(
                 self.sender.node_id,
                 int(NodeCapability.SENDS | self.sender.extra_capabilities),
-                peer_age_ms(self._peer_heard_s, now),
+                peer_age_ms(heard, now),
                 len(self.live),
             )
         )
 
     def _refused(self, h: TransferHandle, result: ResultCode | None) -> None:
         """End a transfer the receiver will not take; BUSY only means not yet."""
-        if result in {None, ResultCode.ACCEPTED, ResultCode.BUSY}:
+        if result == ResultCode.BUSY:
+            self._tell_withdrawn_for_path(
+                h.manifest.file_name, self.destination, min_interval=0.2
+            )
+            return
+        if result in {None, ResultCode.ACCEPTED}:
             return
         assert result is not None
         LOGGER.warning(
@@ -1110,6 +1253,9 @@ class SenderSession:
         return deadline
 
     def _metadata(self, h: TransferHandle, now: float) -> None:
+        # Retire any abandoned transfer of the same path before offering the new one
+        # (e.g. after a crashed writer whose withdrawal notices were lost in an outage).
+        self._tell_withdrawn_for_path(h.manifest.file_name, self.destination, min_interval=0.5)
         h.manifest.metadata[int(MetadataType.PRIMARY_FRONTIER)] = max(
             h.cursor, h.repair_frontier
         ).to_bytes(4, "big")
@@ -1287,6 +1433,9 @@ class SenderSession:
             self._closed = True
             self.failed = True  # the endpoint replaces a session that ended this way
             for h in list(self.live.values()):
+                # A replacement session allocates new IDs. Retire the abandoned
+                # receiver state before exposing this handle's terminal result.
+                self.cancel_transfer(h)
                 self._finish(h, "cancelled" if self._stopping() else outcome)
 
     def _tick_uplink(self, now: float) -> None:
@@ -1376,7 +1525,12 @@ class SenderSession:
                 # A file waiting on its own rate limit is passed over meanwhile, so
                 # a slow transfer does not leave the link idle with others queued.
                 primary = next(
-                    (h for h in pending if h.cursor >= h.manifest.total_chunks), None
+                    (
+                        h
+                        for h in pending
+                        if h.cursor >= h.manifest.total_chunks and not h.fec_pending_parities
+                    ),
+                    None,
                 ) or max(
                     [h for h in pending if not self._held(h)],
                     key=lambda h: h.priority,
@@ -1418,6 +1572,7 @@ class SenderSession:
                     primary is not None
                     and not repeating
                     and primary.cursor >= primary.manifest.total_chunks
+                    and not primary.fec_pending_parities
                 ):
                     if not self._source_valid(primary):
                         self._finish(primary, "source_changed")
@@ -1434,7 +1589,8 @@ class SenderSession:
                     primary.last_metadata_s = float("-inf")
                     self._metadata(primary, now)
                     if not primary.feedback_active and not primary.automatic_open_loop:
-                        self._open_loop_tail(primary)
+                        if not primary.fec_spec.enabled:
+                            self._open_loop_tail(primary)
                         primary.next_repeat_s = (
                             time.monotonic() + self.config.open_loop_pass_interval_s
                         )
@@ -1456,7 +1612,9 @@ class SenderSession:
                     self._rotation += 1
                     self._repair_context, self._quantum = repair, 0
                 pbytes = (
-                    self._chunk_bytes(
+                    (primary.manifest.chunk_size + WIRE_OVERHEAD)
+                    if (primary is not None and primary.fec_pending_parities)
+                    else self._chunk_bytes(
                         primary, primary.repeat_cursor if repeating else primary.cursor
                     )
                     if primary
@@ -1472,8 +1630,26 @@ class SenderSession:
                 if h.started_s == 0:
                     h.started_s = time.monotonic()
                 request = h.requests[0] if use_repair else None
+                fec_item = (
+                    h.fec_pending_parities[0]
+                    if (not use_repair and h.fec_pending_parities)
+                    else None
+                )
+                cached_fec_block = (
+                    list(h.fec_block_chunks)
+                    if fec_item is not None
+                    and h.fec_block_start == fec_item[0]
+                    and len(h.fec_block_chunks) == fec_item[1]
+                    else None
+                )
                 index = (
-                    request.next_chunk if request else h.repeat_cursor if repeating else h.cursor
+                    request.next_chunk
+                    if request
+                    else fec_item[0]
+                    if fec_item is not None
+                    else h.repeat_cursor
+                    if repeating
+                    else h.cursor
                 )
                 if request and not request.started:
                     request.started = True
@@ -1489,6 +1665,100 @@ class SenderSession:
             if not self._source_valid(h):
                 with self.cv:
                     self._finish(h, "source_changed")
+                continue
+            if fec_item is not None:
+                block_start, block_k, parity_index = fec_item
+                chunk_size = h.manifest.chunk_size
+                if cached_fec_block is not None:
+                    block_chunks = cached_fec_block
+                else:
+                    try:
+                        block_raw = os.pread(
+                            h.stream.fileno(),
+                            block_k * chunk_size,
+                            block_start * chunk_size,
+                        )
+                    except OSError:
+                        with self.cv:
+                            self._finish(h, "source_changed")
+                        continue
+                    expected_total = min(
+                        block_k * chunk_size,
+                        h.manifest.file_size - block_start * chunk_size,
+                    )
+                    if len(block_raw) != expected_total:
+                        with self.cv:
+                            self._finish(h, "source_changed")
+                        continue
+                    block_chunks = [
+                        block_raw[i * chunk_size : (i + 1) * chunk_size]
+                        for i in range(block_k)
+                    ]
+                parity_bytes = encode_parity(
+                    h.fec_spec.scheme, block_chunks, parity_index, chunk_size
+                )
+                limit = self._rate_limit(h)
+                if limit is not None and not self.sender._pacing.take(
+                    limit[0], len(parity_bytes), limit[1], self._limit_burst(h)
+                ):
+                    continue
+                sent = self.sender._sendto_with_interrupt(
+                    sock=self.tx,
+                    payload=encode_fec_parity(
+                        h.manifest.transfer_id,
+                        block_start,
+                        h.fec_spec.scheme,
+                        block_k,
+                        parity_index,
+                        parity_bytes,
+                    ),
+                    destination=self.destination,
+                    stop_requested=self._stopping,
+                    data_bytes=len(parity_bytes),
+                    stop_event=stop_event,
+                    deadline=h.started_s + h.max_seconds
+                    if repeating and h.max_seconds > 0
+                    else None,
+                )
+                with self.cv:
+                    if not sent:
+                        if h.interrupted and not self._stopping():
+                            self._finish(h, "interrupted")
+                        elif self._stopping() or h.cancelled:
+                            self._finish(h, "cancelled")
+                        continue
+                    h.last_activity_s = time.monotonic()
+                    if h.fec_pending_parities and h.fec_pending_parities[0] == fec_item:
+                        h.fec_pending_parities.popleft()
+                    h.fec_packets_sent += 1
+                    if not h.fec_pending_parities:
+                        h.fec_block_chunks.clear()
+                        h.fec_block_start = -1
+                    if repeating:
+                        self._repeat_quantum += 1
+                        if (
+                            h.repeat_cursor >= h.manifest.total_chunks
+                            and not h.fec_pending_parities
+                        ):
+                            h.repeat_cursor = 0
+                            h.repeat_passes += 1
+                            if h.automatic_open_loop:
+                                h.outage_repeat_passes += 1
+                            else:
+                                h.next_repeat_s = (
+                                    h.last_activity_s + self.config.open_loop_pass_interval_s
+                                )
+                    self.cv.notify_all()
+                if self.config.inter_packet_delay_s > 0:
+                    end = time.monotonic() + self.config.inter_packet_delay_s
+                    if repeating and h.max_seconds > 0:
+                        end = min(end, h.started_s + h.max_seconds)
+                    with self.cv:
+                        while not self._stopping() and not stop_event.is_set():
+                            remaining = end - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            self.cv.wait(min(0.05, remaining))
                 continue
             try:
                 payload = os.pread(
@@ -1579,7 +1849,12 @@ class SenderSession:
                     h.repeated_chunks += 1
                     h.repeat_cursor += 1
                     self._repeat_quantum += 1
-                    if h.repeat_cursor >= h.manifest.total_chunks:
+                    if h.fec_spec.enabled:
+                        self._queue_fec_if_block_end(h, index, payload, repeating=True)
+                    if (
+                        h.repeat_cursor >= h.manifest.total_chunks
+                        and not h.fec_pending_parities
+                    ):
                         h.repeat_cursor = 0
                         h.repeat_passes += 1
                         if h.automatic_open_loop:
@@ -1591,6 +1866,8 @@ class SenderSession:
                 else:
                     h.cursor += 1
                     h.primary_chunks += int(not dropped)
+                    if h.fec_spec.enabled:
+                        self._queue_fec_if_block_end(h, index, payload, repeating=False)
                 self.cv.notify_all()
             if self.config.inter_packet_delay_s > 0:
                 end = time.monotonic() + self.config.inter_packet_delay_s
@@ -1605,6 +1882,31 @@ class SenderSession:
         with self.cv:
             for h in list(self.live.values()):
                 self._finish(h, "cancelled")
+
+    @staticmethod
+    def _queue_fec_if_block_end(
+        h: TransferHandle,
+        index: int,
+        payload: bytes,
+        *,
+        repeating: bool,
+    ) -> None:
+        k = h.fec_spec.data_shards
+        block_start = (index // k) * k
+        block_k = min(k, h.manifest.total_chunks - block_start)
+        if h.fec_block_start != block_start:
+            if index == block_start:
+                h.fec_block_start = block_start
+                h.fec_block_chunks = [payload]
+            else:
+                h.fec_block_start = -1
+                h.fec_block_chunks.clear()
+        elif len(h.fec_block_chunks) == index - block_start:
+            h.fec_block_chunks.append(payload)
+        if index == block_start + block_k - 1:
+            pass_index = h.fec_parity_pass + h.repeat_passes + (1 if repeating else 0)
+            for parity_index in h.fec_spec.parity_indices_for_pass(block_k, pass_index):
+                h.fec_pending_parities.append((block_start, block_k, parity_index))
 
     @staticmethod
     def _chunk_bytes(h: TransferHandle | None, index: int) -> int:

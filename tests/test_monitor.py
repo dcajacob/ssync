@@ -14,6 +14,7 @@ from textual.widgets import Button, DataTable, Static
 
 from ssync.space_sync.monitor import (
     _FILE_COLUMN_WIDTH,
+    ConfirmDialog,
     FinishedTransfer,
     MonitorApp,
     TransferSnapshot,
@@ -755,16 +756,20 @@ def test_textual_monitor_clear_requires_confirmation(
 
     async def scenario() -> None:
         app = MonitorApp(tmp_path, refresh_interval_s=60)
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(120, 40)) as pilot:
             await pilot.press("x")
-            assert requests == []
-            assert "Press x again" in str(app.query_one("#status", Static).render())
-            app.clear_armed_until_s = 0  # Expired confirmation must re-arm.
+            assert isinstance(app.screen, ConfirmDialog) and requests == []
+            # The safe answer has the focus, and Escape or a click outside also keeps.
+            await pilot.press("enter")
+            assert not isinstance(app.screen, ConfirmDialog) and requests == []
+            await pilot.press("x", "escape")
+            assert not isinstance(app.screen, ConfirmDialog) and requests == []
+            await pilot.press("x", "x", "r", "q")  # keys do not reach the monitor behind it
+            assert isinstance(app.screen, ConfirmDialog) and app.is_running
+            await pilot.click(offset=(1, 1))
+            assert not isinstance(app.screen, ConfirmDialog) and requests == []
             await pilot.press("x")
-            assert requests == []
-            await pilot.press("r", "x")  # Reset disarms pending confirmation.
-            assert requests == []
-            await pilot.press("x")
+            await pilot.click("#yes")
             assert requests == [tmp_path]
             assert "Clear requested" in str(app.query_one("#status", Static).render())
             app.status_message_until_s = 0
@@ -784,10 +789,10 @@ def test_textual_monitor_clear_failure(tmp_path: Path, monkeypatch: pytest.Monke
         _write_monitor_journal(tmp_path, [3])
         app = MonitorApp(tmp_path, refresh_interval_s=60)
         async with app.run_test() as pilot:
-            await pilot.press("x", "x")
+            await pilot.press("x")
+            await pilot.click("#yes")
             assert app.query_one(DataTable).row_count == 1
             assert "Clear failed" in str(app.query_one("#status", Static).render())
-            assert app.clear_armed_until_s == 0
 
     asyncio.run(scenario())
 
@@ -811,8 +816,7 @@ def test_clear_waits_for_ack_and_counts_reused_transfer_from_zero(
         app = MonitorApp(tmp_path, refresh_interval_s=60)
         async with app.run_test():
             app.retired_backfill_by_id["id0"] = 10
-            app.action_clear_received()
-            app.action_clear_received()
+            app.clear_received()
             _write_monitor_journal(tmp_path, [10])
             events.append(
                 {
@@ -903,8 +907,7 @@ def test_clear_retry_preserves_post_cutoff_terminal_repairs(
         app = MonitorApp(tmp_path, refresh_interval_s=60)
         async with app.run_test():
             if origin == "local":
-                app.action_clear_received()
-                app.action_clear_received()
+                app.clear_received()
             else:
                 write_clear_request(tmp_path)
             events.append(
@@ -971,8 +974,7 @@ def test_clear_retry_filters_buffered_totals_against_the_newest_generation(
         _write_monitor_journal(tmp_path, [])
         app = MonitorApp(tmp_path, refresh_interval_s=60)
         async with app.run_test():
-            app.action_clear_received()
-            app.action_clear_received()
+            app.clear_received()
             first = read_clear_request(tmp_path)
             assert first is not None
             acknowledge_clear_request(tmp_path, generation=first)
@@ -1031,8 +1033,7 @@ def test_pending_clear_terminal_buffer_is_bounded_and_ignores_progress_floods(
         _write_monitor_journal(tmp_path, [])
         app = MonitorApp(tmp_path, refresh_interval_s=60)
         async with app.run_test():
-            app.action_clear_received()
-            app.action_clear_received()
+            app.clear_received()
             generation = read_clear_request(tmp_path)
             assert generation is not None
             cutoff = time.monotonic()
@@ -1604,15 +1605,15 @@ def test_textual_monitor_shows_rates_and_recently_finished(
         _write_monitor_journal(tmp_path, [1, 1])
         app = MonitorApp(tmp_path, refresh_interval_s=60)
         async with app.run_test(size=(140, 50)):
-            assert "rate: in 0 bps" in shown(app, "#summary")
-            assert "out" not in shown(app, "#summary").split("rate:")[1].split("\n")[0]
+            assert "in 0 bps" in shown(app, "#linkbar")
+            assert " out " not in shown(app, "#linkbar")
             assert "Nothing has finished" in shown(app, "#finished")
 
             await asyncio.sleep(0.02)
             _write_monitor_journal(tmp_path, [3, 5])
             app.refresh_transfers()
             assert app.incoming_bps == sum(app.throughput_bps.values()) > 0
-            assert "rate: in 0 bps" not in shown(app, "#summary")
+            assert "in 0 bps" not in shown(app, "#linkbar")
 
             # The file finishes: its row leaves the table and stays on record.
             _write_monitor_journal(tmp_path, [3])
@@ -1634,7 +1635,7 @@ def test_textual_monitor_shows_rates_and_recently_finished(
             app._update_outgoing_rate({"sending": [{"transfer_id": "t", "sent_data_bytes": 4000}]})
             assert app.outgoing_bps is not None and app.outgoing_bps > 0
             app.update_dashboard()
-            assert "   out " in shown(app, "#summary")
+            assert " · out " in shown(app, "#linkbar")
             app._update_outgoing_rate(None)  # the node went away
             assert app.outgoing_bps is None
 

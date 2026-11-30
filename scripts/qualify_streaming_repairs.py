@@ -213,6 +213,7 @@ def run_case(parent: Path, profile: str, mode: str, seed: int = 42) -> dict[str,
         streaming,
         policy,
         share,
+        nodes=False,
     )
     lab._write_json(root / "config.json", dataclasses.asdict(config))
     lab._write_json(
@@ -294,6 +295,7 @@ def run_case(parent: Path, profile: str, mode: str, seed: int = 42) -> dict[str,
 
 
 def main() -> None:
+    Path("artifacts").mkdir(parents=True, exist_ok=True)
     parent = Path(tempfile.mkdtemp(prefix="streaming-qualification-", dir="artifacts")).resolve()
     shutil.copyfile(__file__, parent / "harness.py")
     lab._write_json(parent / "code-start.json", hashes())

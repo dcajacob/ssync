@@ -3,7 +3,10 @@
 Space Sync is an experimental Linux/Python transport. Small, testable changes
 and reproducible interoperability or impairment reports are welcome.
 
-Use Python 3.13 or 3.14 and `uv sync --locked --dev`. Before submitting a change:
+Use Python 3.11–3.15 (3.13 default) and `uv sync --locked --dev`. The `space`
+core (`ssyncd` and the `ssync` client) targets Python 3.9–3.15 with zero
+third-party runtime dependencies; the monitor and local lab require Python
+3.11+. Before submitting a change:
 
 ```bash
 uv run --locked ruff check .

@@ -40,11 +40,12 @@ staging quotas; you manage total disk capacity and retention.
 
 ## Clearing the receiver from the monitor
 
-The monitor's double-confirm clear command queues a local request for the
-running receiver; the monitor does not delete files itself. If the receiver is
+**Clear received…** in the monitor's More menu (or `x`) asks first, then queues
+a local request for the running receiver; the monitor does not delete files
+itself. If the receiver is
 stopped, the request is applied when it next starts. It clears **all payloads**
 in the root, so use a dedicated directory. The live monitor socket and its
 updates are preserved.
 
-A second monitor does not replace an existing monitor socket. Remove a stale
-socket only after checking that no monitor owns it.
+A second monitor does not replace an active monitor socket. Abandoned sockets
+left behind by a crashed monitor are detected and cleaned up automatically.
