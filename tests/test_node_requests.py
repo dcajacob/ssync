@@ -498,7 +498,8 @@ def test_a_take_never_removes_a_file_other_than_the_one_sent(tmp_path: Path) -> 
         assert session.find_live("log.bin") is in_flight
         # The other file is told "not yet" until the name is free, then sent.
         ground.requests.take("second.bin", save_as="log.bin")
-        assert not (export / "first.bin").exists()  # the first was confirmed and taken
+        # The first was confirmed and taken asynchronously once its handle settled.
+        wait_for(lambda: not (export / "first.bin").exists(), timeout=10)
         assert (export / "second.bin").read_bytes() == second  # not removed with it
         wait_for(lambda: not (export / "second.bin").exists(), timeout=30)
     # What arrived last is the second file itself: it was sent, not just removed.
