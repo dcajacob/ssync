@@ -36,10 +36,10 @@ jobs:
       - name: Ruff
         run: uv run --locked ruff check .
 
-      - name: Mypy (full ground/dev target: Python 3.11+)
+      - name: "Mypy (full ground/dev target: Python 3.11+)"
         run: uv run --locked mypy
 
-      - name: Mypy (space core target: Python 3.9+)
+      - name: "Mypy (space core target: Python 3.9+)"
         run: |
           mapfile -t space_files < <(find src -name '*.py' ! -name 'monitor.py' ! -name 'chunk_bitmap.py' ! -name 'lab.py' ! -name 'lab_*.py' | sort)
           uv run --locked mypy --python-version 3.9 --follow-imports=silent "${space_files[@]}"
