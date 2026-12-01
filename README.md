@@ -144,6 +144,17 @@ No sudo is needed on most hosts. See [the local link lab](docs/local-lab.md).
 The same pages build into a site for Read the Docs; see
 [docs/index.md](docs/index.md).
 
+## Background and inspiration
+
+Space Sync grew out of rebuilding similar reliable-UDP file-transfer protocols
+across multiple space missions and wanting a single open-source implementation
+anyone can inspect and reuse. Its design is inspired in part by **Saratoga**,
+the UDP-based space file-transfer protocol originally developed at Surrey
+Satellite Technology Ltd (SSTL) and documented in
+[`draft-wood-tsvwg-saratoga`](https://datatracker.ietf.org/doc/draft-wood-tsvwg-saratoga/)
+(Lloyd Wood et al.). Space Sync v2 defines its own independent wire format and
+is not wire-compatible with Saratoga.
+
 ## Contributing and license
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).

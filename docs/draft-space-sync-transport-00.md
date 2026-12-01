@@ -13,6 +13,13 @@ BEACON describes a node rather than a transfer, and a node can carry files in
 both directions over one UDP port. The first deployment is a direct link
 between two nodes, such as one spacecraft and one ground station.
 
+Space Sync is inspired in part by **Saratoga**, the UDP-based space
+file-transfer protocol originally developed at Surrey Satellite Technology Ltd
+(SSTL) and documented in
+[`draft-wood-tsvwg-saratoga`](https://datatracker.ietf.org/doc/draft-wood-tsvwg-saratoga/)
+(Lloyd Wood et al.). Space Sync v2 is an independent protocol and is not
+wire-compatible with Saratoga.
+
 ## Encapsulation and common header
 
 One frame occupies one IPv4 UDP datagram. All integers are unsigned, network
