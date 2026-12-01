@@ -12,17 +12,25 @@ intermittent links**, such as one spacecraft and one ground station.
   list, fetch, prioritise, take or delete files on the other.
 - **No runtime dependencies** for the transport. The optional ground profile
   adds a terminal monitor.
+- **1 Gbps+ capable.** Sustained ~1.06 Gbps over standard Ethernet MTU
+  (1440 B chunks, 923 Mbps at the 1200 B default) and 3–4+ Gbps with
+  jumbo/large frames (8940 B–32 KB) in two-process local loopback tests with
+  SHA-256 verification; run `ssync bench` to measure your target hardware.
 
 It runs on **Linux** with **Python 3.9–3.15** for nodes and the CLI (`space`
 profile, zero dependencies), and **Python 3.11–3.15** for the monitor and local
 lab (`ground` profile).
 
-> **Experimental, and not secure on its own.** There is no authentication,
-> encryption, or congestion control. Protocol-level packet FEC is available as
-> an optional setting (`--fec`). A peer can read a node's outbox and,
-> by default, delete files in it. Use it only on a private,
-> access-controlled network; never expose it to the public Internet. It is not
-> flight-qualified. See [SECURITY.md](SECURITY.md).
+> **Experimental, and not secure on its own.** There is no built-in
+> authentication, encryption, or congestion control. ssync is intended to be
+> wrapped by link-layer security (such as CCSDS SDLS or a link encryptor),
+> network-layer security (IPsec or another authenticated tunnel), or both, on a
+> private, access-controlled network — never expose it to the public Internet.
+> Space/RF links usually already include one or more physical/link-layer FEC
+> layers, so protocol-level packet FEC (`--fec`) is off by default and acts as an
+> optional outer erasure-coding layer for open-loop passes or residual frame
+> erasures. A peer can read a node's outbox and, by default, delete files in it.
+> It is not flight-qualified. See [SECURITY.md](SECURITY.md).
 
 ## How it works
 

@@ -73,6 +73,7 @@ ordinary operation should stay well below it and within path MTU.
 | 8 | Block size for block CRCs, 4-byte count of chunks per block |
 | 9 | Block CRCs: 4-byte first block index, then a 4-byte CRC-32 per block |
 | 10 | Optional absolute destination path (UTF-8) when both nodes permit `--allow-anywhere` |
+| 11 | Optional packet-level `FEC_SCHEME` (4 bytes: `scheme`, `data_shards`, `parity_shards`, `0`) |
 
 The whole-file digest is SHA-256 by default; CRC-32 (zlib, big-endian) and none
 are selectable. With none, the receiver checks only that every chunk arrived,
@@ -143,8 +144,13 @@ not permission to publish unknown or unverified data.
 
 ## FEC (type 5)
 
-Optional systematic packet-level erasure parity. Original `DATA` frames are
-unchanged so receivers that do not implement FEC ignore `FEC` frames cleanly.
+Optional systematic packet-level erasure parity. Space and RF links normally
+already carry one or more physical- or link-layer FEC codes (such as CCSDS LDPC,
+Turbo, Reed-Solomon, or DVB-S2(X)), so packet-level `FEC` is off by default
+and acts as an optional outer erasure-coding layer for burst fades or open-loop
+passes where residual frame erasures survive lower-layer decoding. Original
+`DATA` frames are unchanged so receivers that do not implement FEC ignore `FEC`
+frames cleanly.
 `METADATA` may advertise the sender's FEC configuration in TLV tag 11
 (`FEC_SCHEME`, 4 bytes: `scheme`, `data_shards`, `parity_shards`, `0`).
 
@@ -463,7 +469,9 @@ directories is outside the supported deployment boundary.
 
 Private control/staging/journal files occupy `.ssync-state/`, which remote payloads
 cannot address. A root lock permits one writer. Incomplete transfers have admission
-and retention limits. Finalizing transfers remain recoverable across process
-interruption; this is not a power-loss durability guarantee. Whole-file hashes
-are not peer authentication; spoofing, replay, and confidentiality require an
-external authenticated channel. Congestion control remains future work.
+and retention limits. Finalizing transfers remain recoverable across process interruption; this is
+not a power-loss durability guarantee. Whole-file hashes are not peer
+authentication; authentication, anti-replay protection, and confidentiality are
+expected to be provided by wrapping Space Sync in link-layer security (such as
+CCSDS SDLS or a link encryptor), IPsec, or both. Congestion control remains
+future work.

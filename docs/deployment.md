@@ -3,7 +3,8 @@
 Run the node as an unprivileged dedicated user, with a root directory owned by
 that user and mode 0700. Other local users must not be able to replace or rename
 directories in that tree. Use an access-controlled network or authenticated
-encapsulation; source-address matching and transfer IDs are not authentication.
+encapsulation — link-layer security (such as CCSDS SDLS or a link encryptor),
+IPsec, or both; source-address matching and transfer IDs are not authentication.
 The peer can read the outbox and, unless `allow_delete = false`, delete files in
 it. Leave `allow_anywhere` off unless the link is trusted as far as a shell.
 
